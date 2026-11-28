@@ -8,6 +8,31 @@ import (
 	"time"
 )
 
+// associateAndCheck calls AssociateActivities and requires a non-error result
+// with exactly wantCount associations. It returns the associations so each test
+// can assert on per-association details.
+func associateAndCheck(t *testing.T, activities []*ActivityRecord, samples []TimedDeviceSample, window AssociationWindow, wantCount int) []ActivityDeviceAssociation {
+	t.Helper()
+	result, err := AssociateActivities(activities, samples, window)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(result) != wantCount {
+		t.Fatalf("expected %d associations, got %d", wantCount, len(result))
+	}
+	return result
+}
+
+// associateExpectError calls AssociateActivities and requires a non-nil error.
+// msg labels the invalid input being validated.
+func associateExpectError(t *testing.T, activities []*ActivityRecord, samples []TimedDeviceSample, window AssociationWindow, msg string) {
+	t.Helper()
+	_, err := AssociateActivities(activities, samples, window)
+	if err == nil {
+		t.Fatal(msg)
+	}
+}
+
 func TestAssociationDefaultWindow(t *testing.T) {
 	w := DefaultAssociationWindow()
 	if w.Before != 2*time.Second || w.After != 2*time.Second {
@@ -24,10 +49,7 @@ func TestAssociationTimestampRangeAndDeclaredWindow(t *testing.T) {
 		{BackendID: "backend", Epoch: 1, DeviceID: "gpu-abcd", Timestamp: at},
 		{BackendID: "backend", Epoch: 1, DeviceID: "gpu-abcd", Timestamp: at.Add(time.Second)},
 	}
-	rows, err := AssociateActivities([]*ActivityRecord{activity}, samples, DefaultAssociationWindow())
-	if err != nil || len(rows) != 1 {
-		t.Fatalf("association count=%d, error=%v", len(rows), err)
-	}
+	rows := associateAndCheck(t, []*ActivityRecord{activity}, samples, DefaultAssociationWindow(), 1)
 	r := rows[0]
 	if r.MatchedSampleCount != 2 || r.ObservedMinIntervalMS == nil || *r.ObservedMinIntervalMS != 1000 {
 		t.Fatal("lost source timestamps or observed cadence")
@@ -48,13 +70,7 @@ func TestAssociationSameBackendEpochWithinWindow(t *testing.T) {
 		{BackendID: "backend-1", Epoch: 1, DeviceID: "gpu-1", Timestamp: sampleTime},
 	}
 
-	result, err := AssociateActivities(activities, samples, DefaultAssociationWindow())
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if len(result) != 1 {
-		t.Fatalf("expected 1 association, got %d", len(result))
-	}
+	result := associateAndCheck(t, activities, samples, DefaultAssociationWindow(), 1)
 	if result[0].Kind != "approximate_time_window" {
 		t.Fatalf("kind = %q, want approximate_time_window", result[0].Kind)
 	}
@@ -100,13 +116,7 @@ func TestAssociationDifferentBackend(t *testing.T) {
 		{BackendID: "backend-2", Epoch: 1, DeviceID: "gpu-1", Timestamp: sampleTime},
 	}
 
-	result, err := AssociateActivities(activities, samples, DefaultAssociationWindow())
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if len(result) != 0 {
-		t.Fatalf("expected 0 associations (different backend), got %d", len(result))
-	}
+	associateAndCheck(t, activities, samples, DefaultAssociationWindow(), 0)
 }
 
 func TestAssociationDifferentEpoch(t *testing.T) {
@@ -120,13 +130,7 @@ func TestAssociationDifferentEpoch(t *testing.T) {
 		{BackendID: "backend-1", Epoch: 2, DeviceID: "gpu-1", Timestamp: sampleTime},
 	}
 
-	result, err := AssociateActivities(activities, samples, DefaultAssociationWindow())
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if len(result) != 0 {
-		t.Fatalf("expected 0 associations (different epoch), got %d", len(result))
-	}
+	associateAndCheck(t, activities, samples, DefaultAssociationWindow(), 0)
 }
 
 func TestAssociationOutOfOrderAndDuplicates(t *testing.T) {
@@ -144,13 +148,7 @@ func TestAssociationOutOfOrderAndDuplicates(t *testing.T) {
 		{BackendID: "backend-1", Epoch: 1, DeviceID: "gpu-1", Timestamp: t2},
 	}
 
-	result, err := AssociateActivities(activities, samples, DefaultAssociationWindow())
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if len(result) != 1 {
-		t.Fatalf("expected 1 association, got %d", len(result))
-	}
+	result := associateAndCheck(t, activities, samples, DefaultAssociationWindow(), 1)
 	if result[0].MatchedSampleCount != 2 {
 		t.Fatalf("matched count = %d, want 2 (deduped)", result[0].MatchedSampleCount)
 	}
@@ -182,13 +180,7 @@ func TestAssociationMultipleActivitiesDeviceAmbiguity(t *testing.T) {
 		{BackendID: "backend-1", Epoch: 1, DeviceID: "gpu-1", Timestamp: t2},
 	}
 
-	result, err := AssociateActivities(activities, samples, DefaultAssociationWindow())
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if len(result) != 2 {
-		t.Fatalf("expected 2 associations, got %d", len(result))
-	}
+	result := associateAndCheck(t, activities, samples, DefaultAssociationWindow(), 2)
 	if result[0].ActivityID != "act-1" || result[1].ActivityID != "act-2" {
 		t.Fatalf("unexpected order: %v/%v", result[0].ActivityID, result[1].ActivityID)
 	}
@@ -205,13 +197,7 @@ func TestAssociationOneSampleNilIntervalStats(t *testing.T) {
 		{BackendID: "backend-1", Epoch: 1, DeviceID: "gpu-1", Timestamp: sampleTime},
 	}
 
-	result, err := AssociateActivities(activities, samples, DefaultAssociationWindow())
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if len(result) != 1 {
-		t.Fatalf("expected 1 association, got %d", len(result))
-	}
+	result := associateAndCheck(t, activities, samples, DefaultAssociationWindow(), 1)
 	if result[0].ObservedMinIntervalMS != nil || result[0].ObservedMaxIntervalMS != nil {
 		t.Fatal("interval stats should be nil with 1 sample")
 	}
@@ -223,13 +209,7 @@ func TestAssociationZeroSamples(t *testing.T) {
 	}
 	samples := []TimedDeviceSample{}
 
-	result, err := AssociateActivities(activities, samples, DefaultAssociationWindow())
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if len(result) != 0 {
-		t.Fatalf("expected 0 associations with no samples, got %d", len(result))
-	}
+	associateAndCheck(t, activities, samples, DefaultAssociationWindow(), 0)
 }
 
 func TestAssociationIdentityConflict(t *testing.T) {
@@ -243,13 +223,7 @@ func TestAssociationIdentityConflict(t *testing.T) {
 		{BackendID: "backend-1", Epoch: 1, DeviceID: "gpu-1", Timestamp: sampleTime},
 	}
 
-	result, err := AssociateActivities(activities, samples, DefaultAssociationWindow())
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if len(result) != 1 {
-		t.Fatalf("expected 1 association, got %d", len(result))
-	}
+	result := associateAndCheck(t, activities, samples, DefaultAssociationWindow(), 1)
 	if result[0].Kind != "unavailable" {
 		t.Fatalf("kind = %q, want unavailable (identity conflict)", result[0].Kind)
 	}
@@ -257,78 +231,42 @@ func TestAssociationIdentityConflict(t *testing.T) {
 
 func TestAssociationInputValidation(t *testing.T) {
 	// Nil activity.
-	_, err := AssociateActivities([]*ActivityRecord{nil}, nil, DefaultAssociationWindow())
-	if err == nil {
-		t.Fatal("expected error for nil activity")
-	}
+	associateExpectError(t, []*ActivityRecord{nil}, nil, DefaultAssociationWindow(), "expected error for nil activity")
 
 	// Empty backend ID.
-	_, err = AssociateActivities([]*ActivityRecord{{BackendID: "", Epoch: 1, ActivityID: "act-1", Timestamp: fixtureTime}}, nil, DefaultAssociationWindow())
-	if err == nil {
-		t.Fatal("expected error for empty backend ID")
-	}
+	associateExpectError(t, []*ActivityRecord{{BackendID: "", Epoch: 1, ActivityID: "act-1", Timestamp: fixtureTime}}, nil, DefaultAssociationWindow(), "expected error for empty backend ID")
 
 	// Empty activity ID.
-	_, err = AssociateActivities([]*ActivityRecord{{BackendID: "backend-1", Epoch: 1, ActivityID: "", Timestamp: fixtureTime}}, nil, DefaultAssociationWindow())
-	if err == nil {
-		t.Fatal("expected error for empty activity ID")
-	}
+	associateExpectError(t, []*ActivityRecord{{BackendID: "backend-1", Epoch: 1, ActivityID: "", Timestamp: fixtureTime}}, nil, DefaultAssociationWindow(), "expected error for empty activity ID")
 
 	// Zero timestamp.
-	_, err = AssociateActivities([]*ActivityRecord{{BackendID: "backend-1", Epoch: 1, ActivityID: "act-1", Timestamp: time.Time{}}}, nil, DefaultAssociationWindow())
-	if err == nil {
-		t.Fatal("expected error for zero timestamp")
-	}
+	associateExpectError(t, []*ActivityRecord{{BackendID: "backend-1", Epoch: 1, ActivityID: "act-1", Timestamp: time.Time{}}}, nil, DefaultAssociationWindow(), "expected error for zero timestamp")
 
 	// Non-positive epoch.
-	_, err = AssociateActivities([]*ActivityRecord{{BackendID: "backend-1", Epoch: 0, ActivityID: "act-1", Timestamp: fixtureTime}}, nil, DefaultAssociationWindow())
-	if err == nil {
-		t.Fatal("expected error for non-positive epoch")
-	}
+	associateExpectError(t, []*ActivityRecord{{BackendID: "backend-1", Epoch: 0, ActivityID: "act-1", Timestamp: fixtureTime}}, nil, DefaultAssociationWindow(), "expected error for non-positive epoch")
 
 	// Invalid device ID (not gpu- prefix).
-	_, err = AssociateActivities(nil, []TimedDeviceSample{{BackendID: "backend-1", Epoch: 1, DeviceID: "invalid", Timestamp: fixtureTime}}, DefaultAssociationWindow())
-	if err == nil {
-		t.Fatal("expected error for invalid device ID")
-	}
+	associateExpectError(t, nil, []TimedDeviceSample{{BackendID: "backend-1", Epoch: 1, DeviceID: "invalid", Timestamp: fixtureTime}}, DefaultAssociationWindow(), "expected error for invalid device ID")
 
 	// Zero sample timestamp.
-	_, err = AssociateActivities(nil, []TimedDeviceSample{{BackendID: "backend-1", Epoch: 1, DeviceID: "gpu-1", Timestamp: time.Time{}}}, DefaultAssociationWindow())
-	if err == nil {
-		t.Fatal("expected error for zero sample timestamp")
-	}
+	associateExpectError(t, nil, []TimedDeviceSample{{BackendID: "backend-1", Epoch: 1, DeviceID: "gpu-1", Timestamp: time.Time{}}}, DefaultAssociationWindow(), "expected error for zero sample timestamp")
 
 	// Non-positive sample epoch.
-	_, err = AssociateActivities(nil, []TimedDeviceSample{{BackendID: "backend-1", Epoch: 0, DeviceID: "gpu-1", Timestamp: fixtureTime}}, DefaultAssociationWindow())
-	if err == nil {
-		t.Fatal("expected error for non-positive sample epoch")
-	}
+	associateExpectError(t, nil, []TimedDeviceSample{{BackendID: "backend-1", Epoch: 0, DeviceID: "gpu-1", Timestamp: fixtureTime}}, DefaultAssociationWindow(), "expected error for non-positive sample epoch")
 }
 
 func TestAssociationPolicyValidation(t *testing.T) {
 	// Negative before.
-	_, err := AssociateActivities(nil, nil, AssociationWindow{Before: -time.Second, After: 2 * time.Second})
-	if err == nil {
-		t.Fatal("expected error for negative before")
-	}
+	associateExpectError(t, nil, nil, AssociationWindow{Before: -time.Second, After: 2 * time.Second}, "expected error for negative before")
 
 	// Negative after.
-	_, err = AssociateActivities(nil, nil, AssociationWindow{Before: 2 * time.Second, After: -time.Second})
-	if err == nil {
-		t.Fatal("expected error for negative after")
-	}
+	associateExpectError(t, nil, nil, AssociationWindow{Before: 2 * time.Second, After: -time.Second}, "expected error for negative after")
 
 	// Before > 1 minute.
-	_, err = AssociateActivities(nil, nil, AssociationWindow{Before: time.Minute + time.Second, After: 2 * time.Second})
-	if err == nil {
-		t.Fatal("expected error for before > 1 minute")
-	}
+	associateExpectError(t, nil, nil, AssociationWindow{Before: time.Minute + time.Second, After: 2 * time.Second}, "expected error for before > 1 minute")
 
 	// After > 1 minute.
-	_, err = AssociateActivities(nil, nil, AssociationWindow{Before: 2 * time.Second, After: time.Minute + time.Second})
-	if err == nil {
-		t.Fatal("expected error for after > 1 minute")
-	}
+	associateExpectError(t, nil, nil, AssociationWindow{Before: 2 * time.Second, After: time.Minute + time.Second}, "expected error for after > 1 minute")
 }
 
 func TestAssociationBounds(t *testing.T) {
@@ -337,30 +275,21 @@ func TestAssociationBounds(t *testing.T) {
 	for i := range activities {
 		activities[i] = &ActivityRecord{BackendID: "backend-1", Epoch: 1, ActivityID: "act-1", Timestamp: fixtureTime}
 	}
-	_, err := AssociateActivities(activities, nil, DefaultAssociationWindow())
-	if err == nil {
-		t.Fatal("expected error for too many activities")
-	}
+	associateExpectError(t, activities, nil, DefaultAssociationWindow(), "expected error for too many activities")
 
 	// Too many samples.
 	samples := make([]TimedDeviceSample, 4097)
 	for i := range samples {
 		samples[i] = TimedDeviceSample{BackendID: "backend-1", Epoch: 1, DeviceID: "gpu-1", Timestamp: fixtureTime}
 	}
-	_, err = AssociateActivities(nil, samples, DefaultAssociationWindow())
-	if err == nil {
-		t.Fatal("expected error for too many samples")
-	}
+	associateExpectError(t, nil, samples, DefaultAssociationWindow(), "expected error for too many samples")
 
 	// Too many devices per backend/epoch (distinct device IDs).
 	samples = make([]TimedDeviceSample, 9)
 	for i := range samples {
 		samples[i] = TimedDeviceSample{BackendID: "backend-1", Epoch: 1, DeviceID: "gpu-" + string(rune('1'+i)), Timestamp: fixtureTime}
 	}
-	_, err = AssociateActivities(nil, samples, DefaultAssociationWindow())
-	if err == nil {
-		t.Fatal("expected error for too many devices per backend/epoch")
-	}
+	associateExpectError(t, nil, samples, DefaultAssociationWindow(), "expected error for too many devices per backend/epoch")
 }
 
 func TestAssociationWindowBoundaries(t *testing.T) {
@@ -419,13 +348,7 @@ func TestAssociationNoModelIDInOutput(t *testing.T) {
 		{BackendID: "backend-1", Epoch: 1, DeviceID: "gpu-1", Timestamp: sampleTime},
 	}
 
-	result, err := AssociateActivities(activities, samples, DefaultAssociationWindow())
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if len(result) != 1 {
-		t.Fatalf("expected 1 association, got %d", len(result))
-	}
+	result := associateAndCheck(t, activities, samples, DefaultAssociationWindow(), 1)
 
 	// JSON marshaling should not contain the model ID or route.
 	encoded, err := json.Marshal(result)
@@ -453,13 +376,7 @@ func TestAssociationStableOrder(t *testing.T) {
 		{BackendID: "backend-2", Epoch: 1, DeviceID: "gpu-2", Timestamp: t2},
 	}
 
-	result, err := AssociateActivities(activities, samples, DefaultAssociationWindow())
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if len(result) != 2 {
-		t.Fatalf("expected 2 associations, got %d", len(result))
-	}
+	result := associateAndCheck(t, activities, samples, DefaultAssociationWindow(), 2)
 	// Should be sorted by backend, then activity ID.
 	if result[0].BackendID != "backend-1" || result[1].BackendID != "backend-2" {
 		t.Fatalf("unexpected order: %v/%v", result[0].BackendID, result[1].BackendID)
@@ -505,20 +422,14 @@ func TestAssociationConcurrent(t *testing.T) {
 
 func TestAssociationInvalidDeviceID(t *testing.T) {
 	// Device ID not starting with "gpu-".
-	_, err := AssociateActivities(nil, []TimedDeviceSample{
+	associateExpectError(t, nil, []TimedDeviceSample{
 		{BackendID: "backend-1", Epoch: 1, DeviceID: "invalid-device", Timestamp: fixtureTime},
-	}, DefaultAssociationWindow())
-	if err == nil {
-		t.Fatal("expected error for invalid device ID format")
-	}
+	}, DefaultAssociationWindow(), "expected error for invalid device ID format")
 
 	// Device ID "gpu-" with no digits.
-	_, err = AssociateActivities(nil, []TimedDeviceSample{
+	associateExpectError(t, nil, []TimedDeviceSample{
 		{BackendID: "backend-1", Epoch: 1, DeviceID: "gpu-", Timestamp: fixtureTime},
-	}, DefaultAssociationWindow())
-	if err == nil {
-		t.Fatal("expected error for device ID with no digits")
-	}
+	}, DefaultAssociationWindow(), "expected error for device ID with no digits")
 }
 
 func TestAssociationNoMatchingSamples(t *testing.T) {
@@ -533,13 +444,7 @@ func TestAssociationNoMatchingSamples(t *testing.T) {
 		{BackendID: "backend-1", Epoch: 1, DeviceID: "gpu-1", Timestamp: sampleTime},
 	}
 
-	result, err := AssociateActivities(activities, samples, DefaultAssociationWindow())
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if len(result) != 1 {
-		t.Fatalf("expected 1 unavailable association, got %d", len(result))
-	}
+	result := associateAndCheck(t, activities, samples, DefaultAssociationWindow(), 1)
 	if result[0].Kind != "unavailable" {
 		t.Fatalf("kind = %q, want unavailable", result[0].Kind)
 	}
@@ -562,13 +467,7 @@ func TestAssociationSubMillisecondInterval(t *testing.T) {
 		{BackendID: "backend-1", Epoch: 1, DeviceID: "gpu-1", Timestamp: t2},
 	}
 
-	result, err := AssociateActivities(activities, samples, DefaultAssociationWindow())
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if len(result) != 1 {
-		t.Fatalf("expected 1 association, got %d", len(result))
-	}
+	result := associateAndCheck(t, activities, samples, DefaultAssociationWindow(), 1)
 	// Interval is 1000ns = 0ms (integer division). Sub-millisecond spacing
 	// yields 0ms, not a rate.
 	if *result[0].ObservedMinIntervalMS != 0 || *result[0].ObservedMaxIntervalMS != 0 {
@@ -578,28 +477,16 @@ func TestAssociationSubMillisecondInterval(t *testing.T) {
 
 func TestAssociationErrorsAreFinite(t *testing.T) {
 	// All error returns must be non-nil and finite (not panics).
-	_, err := AssociateActivities(nil, nil, AssociationWindow{Before: -time.Second, After: 2 * time.Second})
-	if err == nil {
-		t.Fatal("expected finite error for negative window")
-	}
+	associateExpectError(t, nil, nil, AssociationWindow{Before: -time.Second, After: 2 * time.Second}, "expected finite error for negative window")
 
-	_, err = AssociateActivities([]*ActivityRecord{nil}, nil, DefaultAssociationWindow())
-	if err == nil {
-		t.Fatal("expected finite error for nil activity")
-	}
+	associateExpectError(t, []*ActivityRecord{nil}, nil, DefaultAssociationWindow(), "expected finite error for nil activity")
 
-	_, err = AssociateActivities(nil, []TimedDeviceSample{{BackendID: "", Epoch: 1, DeviceID: "gpu-1", Timestamp: fixtureTime}}, DefaultAssociationWindow())
-	if err == nil {
-		t.Fatal("expected finite error for empty sample backend ID")
-	}
+	associateExpectError(t, nil, []TimedDeviceSample{{BackendID: "", Epoch: 1, DeviceID: "gpu-1", Timestamp: fixtureTime}}, DefaultAssociationWindow(), "expected finite error for empty sample backend ID")
 
 	// Ensure no panic on oversized inputs.
 	activities := make([]*ActivityRecord, 1001)
 	for i := range activities {
 		activities[i] = &ActivityRecord{BackendID: "backend-1", Epoch: 1, ActivityID: "act-1", Timestamp: fixtureTime}
 	}
-	_, err = AssociateActivities(activities, nil, DefaultAssociationWindow())
-	if err == nil {
-		t.Fatal("expected error for too many activities")
-	}
+	associateExpectError(t, activities, nil, DefaultAssociationWindow(), "expected error for too many activities")
 }

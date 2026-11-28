@@ -146,11 +146,7 @@ func checkRefreshNormalizesRealSchemaAndResolvesModels(t *testing.T, records []*
 	// Raw fields must not be copied.
 	encoded, _ := json.Marshal(records)
 	// No secret or raw upstream field may appear anywhere in the output.
-	for _, raw := range []string{"peer-1", "/v1/chat/completions", "ip:127.0.0.1", "completion_tokens"} {
-		if strings.Contains(string(encoded), raw) {
-			t.Fatalf("raw upstream field leaked: %q", raw)
-		}
-	}
+	assertNoRawFieldsInOutput(t, encoded, "peer-1", "/v1/chat/completions", "ip:127.0.0.1", "completion_tokens")
 	if c.Epoch() != 1 {
 		t.Fatalf("epoch = %d, want 1", c.Epoch())
 	}
@@ -523,53 +519,32 @@ func TestBoundedStoreEviction(t *testing.T) {
 func TestAgeRetentionExpiresStaleRecords(t *testing.T) {
 	oldTime := activityFixtureTime.Add(-48 * time.Hour)
 	recentTime := activityFixtureTime.Add(-1 * time.Hour)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		e := activityEntry(1, "m", 200)
-		e.Timestamp = oldTime
-		fmt.Fprint(w, activityPageBody(t, e))
-	}))
+	// Old record should be age-evicted on read.
+	e := activityEntry(1, "m", 200)
+	e.Timestamp = oldTime
+	server := newTestActivityServer(t, e)
 	defer server.Close()
-
-	c := newTestCollector(t, map[string]config.Backend{
-		"backend": {URL: server.URL, Diagnostics: "llama_swap"},
-	}, WithMaxAge(24*time.Hour))
-	if _, err := c.Refresh(context.Background()); err != nil {
-		t.Fatal(err)
-	}
+	c, _ := newTestCollectorAt(t, server, WithMaxAge(24*time.Hour))
 	// Old record should be age-evicted on read.
 	if len(c.Snapshot()) != 0 {
 		t.Fatalf("stale record should be age-evicted, got %d", len(c.Snapshot()))
 	}
 
 	// Recent record survives.
-	server2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		e := activityEntry(2, "m", 200)
-		e.Timestamp = recentTime
-		fmt.Fprint(w, activityPageBody(t, e))
-	}))
+	e2 := activityEntry(2, "m", 200)
+	e2.Timestamp = recentTime
+	server2 := newTestActivityServer(t, e2)
 	defer server2.Close()
-	c2 := newTestCollector(t, map[string]config.Backend{
-		"backend": {URL: server2.URL, Diagnostics: "llama_swap"},
-	}, WithMaxAge(24*time.Hour))
-	if _, err := c2.Refresh(context.Background()); err != nil {
-		t.Fatal(err)
-	}
+	c2, _ := newTestCollectorAt(t, server2, WithMaxAge(24*time.Hour))
 	if len(c2.Snapshot()) != 1 {
 		t.Fatalf("recent record should survive, got %d", len(c2.Snapshot()))
 	}
 }
 
 func TestConcurrentRefreshesRaceFreeAndBoundedWorkers(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprint(w, activityPageBody(t, activityEntry(1, "m", 200)))
-	}))
+	server := newTestActivityServer(t, activityEntry(1, "m", 200))
 	defer server.Close()
-	c := newTestCollector(t, map[string]config.Backend{
-		"backend": {URL: server.URL, Diagnostics: "llama_swap"},
-	})
+	c, _ := newTestCollectorAt(t, server)
 	var wg sync.WaitGroup
 	for i := 0; i < 10; i++ {
 		wg.Add(1)
@@ -652,25 +627,16 @@ func TestMalformedPageRejected(t *testing.T) {
 }
 
 func TestInvalidEntriesSkippedAndCoverage(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		// Valid entry, ID<=0 entry, missing-timestamp entry, out-of-range status entry.
-		e1 := activityEntry(1, "m", 200)
-		e2 := activityEntry(0, "m", 200) // invalid ID
-		e3 := activityEntry(3, "m", 200)
-		e3.Timestamp = time.Time{}       // missing timestamp
-		e4 := activityEntry(4, "m", 600) // out-of-range status
-		fmt.Fprint(w, activityPageBody(t, e1, e2, e3, e4))
-	}))
+	// Valid entry, ID<=0 entry, missing-timestamp entry, out-of-range status entry.
+	e1 := activityEntry(1, "m", 200)
+	e2 := activityEntry(0, "m", 200) // invalid ID
+	e3 := activityEntry(3, "m", 200)
+	e3.Timestamp = time.Time{}       // missing timestamp
+	e4 := activityEntry(4, "m", 600) // out-of-range status
+	server := newTestActivityServer(t, e1, e2, e3, e4)
 	defer server.Close()
 
-	c := newTestCollector(t, map[string]config.Backend{
-		"backend": {URL: server.URL, Diagnostics: "llama_swap"},
-	})
-	records, err := c.Refresh(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
+	c, records := newTestCollectorAt(t, server)
 	if len(records) != 1 {
 		t.Fatalf("expected 1 valid record, got %d", len(records))
 	}
@@ -1689,5 +1655,47 @@ func assertMetricNil[T any](t *testing.T, name string, got *T) {
 	t.Helper()
 	if got != nil {
 		t.Fatalf("%s should be nil (sentinel/unknown), got %#v", name, got)
+	}
+}
+
+// newTestActivityServer returns an httptest server that serves one activity
+// page containing the given entries with the standard content type. It collapses
+// the repeated server/handler boilerplate across the activity tests. The caller
+// is responsible for deferring server.Close().
+func newTestActivityServer(t *testing.T, entries ...activityLogEntry) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, activityPageBody(t, entries...))
+	}))
+}
+
+// newTestCollectorAt creates a collector pointed at the given test server
+// (single "backend" target) and performs one Refresh, returning the collector
+// and the collected records. It collapses the repeated collector creation,
+// Refresh, and error-check boilerplate. Tests that need the collector afterward
+// (epoch, backend state, snapshot) receive it back.
+func newTestCollectorAt(t *testing.T, server *httptest.Server, opts ...Option) (*ActivityCollector, []*ActivityRecord) {
+	t.Helper()
+	c := newTestCollector(t, map[string]config.Backend{
+		"backend": {URL: server.URL, Diagnostics: "llama_swap"},
+	}, opts...)
+	records, err := c.Refresh(context.Background())
+	if err != nil {
+		t.Fatalf("Refresh failed: %v", err)
+	}
+	return c, records
+}
+
+// assertNoRawFieldsInOutput asserts that none of the given raw upstream values
+// (secrets, identifiers, paths) appear in the serialized record output. It
+// collapses the repeated privacy leakage assertion loops.
+func assertNoRawFieldsInOutput(t *testing.T, encoded []byte, values ...string) {
+	t.Helper()
+	encodedStr := string(encoded)
+	for _, v := range values {
+		if strings.Contains(encodedStr, v) {
+			t.Fatalf("raw upstream field leaked in output: %q", v)
+		}
 	}
 }

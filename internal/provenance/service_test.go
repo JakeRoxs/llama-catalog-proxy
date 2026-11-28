@@ -100,13 +100,55 @@ func requireVerified(t *testing.T, prov *ModelProvenance, name string, value any
 	}
 }
 
-func TestBuildUnknownStaticSchema(t *testing.T) {
-	identity := ModelIdentity{
-		PublicID:  "model",
-		BackendID: "default",
-		LocalID:   "model",
-		Prefix:    "",
+// modelIdentity returns a ModelIdentity with the given components. It
+// centralizes the repeated "model"/"default" identity fixture across tests
+// while keeping each test's explicit values visible.
+func modelIdentity(publicID, backendID, localID, prefix string) ModelIdentity {
+	return ModelIdentity{
+		PublicID:  publicID,
+		BackendID: backendID,
+		LocalID:   localID,
+		Prefix:    prefix,
 	}
+}
+
+// buildSnapshot returns a diagnostics snapshot with a supported, fresh build
+// observation for the given backend and observation time. The build argument
+// allows tests that carry no commit or forged values to pass them explicitly.
+func buildSnapshot(backendID string, observedAt time.Time, build *diagnostics.Build) *diagnostics.Snapshot {
+	obs := observationWithBuild(diagnostics.Supported, observedAt, false, "", build)
+	return newDiagnosticsSnapshot(backendID, map[string]diagnostics.Observation{
+		"version": obs,
+	})
+}
+
+// snapshotProvenance invokes Service.Snapshot and requires exactly one result.
+// It returns the sole provenance record, failing the test on error or count
+// mismatch.
+func snapshotProvenance(t *testing.T, backendModels []catalog.BackendModel, snapshots []*diagnostics.Snapshot) *ModelProvenance {
+	t.Helper()
+	result, err := New().Snapshot(context.Background(), backendModels, snapshots)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result) != 1 {
+		t.Fatalf("expected 1 snapshot, got %d", len(result))
+	}
+	return result[0]
+}
+
+// requireDeclaredNoTimestamp verifies a field is declared with the given value
+// and carries no observation timestamp.
+func requireDeclaredNoTimestamp(t *testing.T, prov *ModelProvenance, name string, value any) {
+	t.Helper()
+	requireDeclared(t, prov, name, value, time.Time{})
+	if !prov.Fields[name].ObservedAt.IsZero() {
+		t.Fatalf("field %s observed_at = %v, want zero", name, prov.Fields[name].ObservedAt)
+	}
+}
+
+func TestBuildUnknownStaticSchema(t *testing.T) {
+	identity := modelIdentity("model", "default", "model", "")
 	prov := Build(identity, map[string]any{"id": "model"}, nil)
 
 	for _, name := range unknownFields {
@@ -123,12 +165,7 @@ func TestBuildUnknownStaticSchema(t *testing.T) {
 
 func TestBuildCatalogContextDeclared(t *testing.T) {
 	model := map[string]any{"id": "model", "context_length": 8192}
-	identity := ModelIdentity{
-		PublicID:  "model",
-		BackendID: "default",
-		LocalID:   "model",
-		Prefix:    "",
-	}
+	identity := modelIdentity("model", "default", "model", "")
 	prov := Build(identity, model, nil)
 
 	requireDeclared(t, &prov, "catalog_context_length", 8192, time.Time{})
@@ -142,12 +179,7 @@ func TestBuildCatalogContextDeclared(t *testing.T) {
 }
 
 func TestBuildCatalogContextInvalidValues(t *testing.T) {
-	identity := ModelIdentity{
-		PublicID:  "model",
-		BackendID: "default",
-		LocalID:   "model",
-		Prefix:    "",
-	}
+	identity := modelIdentity("model", "default", "model", "")
 	invalid := []any{
 		float64(8192.5), // fractional
 		float64(math.NaN()),
@@ -169,12 +201,7 @@ func TestBuildCatalogContextInvalidValues(t *testing.T) {
 }
 
 func TestBuildCatalogContextZeroAndMissing(t *testing.T) {
-	identity := ModelIdentity{
-		PublicID:  "model",
-		BackendID: "default",
-		LocalID:   "model",
-		Prefix:    "",
-	}
+	identity := modelIdentity("model", "default", "model", "")
 	for _, v := range []any{0, float64(0), json.Number("0")} {
 		model := map[string]any{"id": "model", "context_length": v}
 		prov := Build(identity, model, nil)
@@ -214,12 +241,7 @@ func TestBuildIntValueBounds(t *testing.T) {
 func TestBuildFreshBuildInfoVerified(t *testing.T) {
 	now := time.Date(2026, 11, 11, 0, 0, 0, 0, time.UTC)
 	model := map[string]any{"id": "model"}
-	identity := ModelIdentity{
-		PublicID:  "model",
-		BackendID: "default",
-		LocalID:   "model",
-		Prefix:    "",
-	}
+	identity := modelIdentity("model", "default", "model", "")
 	obs := observationWithBuild(diagnostics.Supported, now, false, "", &diagnostics.Build{
 		Version: "v2.0.0",
 		Commit:  "deadbeef",
@@ -238,12 +260,7 @@ func TestBuildFreshBuildInfoVerified(t *testing.T) {
 func TestBuildStaleBuildInfoUnknown(t *testing.T) {
 	now := time.Date(2026, 11, 11, 0, 0, 0, 0, time.UTC)
 	model := map[string]any{"id": "model"}
-	identity := ModelIdentity{
-		PublicID:  "model",
-		BackendID: "default",
-		LocalID:   "model",
-		Prefix:    "",
-	}
+	identity := modelIdentity("model", "default", "model", "")
 	obs := observationWithBuild(diagnostics.Supported, now.Add(-60*time.Second), true, "", &diagnostics.Build{
 		Version: "v1.0.0",
 	})
@@ -272,12 +289,7 @@ func TestBuildExpiredBuildInfoUnknown(t *testing.T) {
 		Build:         &diagnostics.Build{Version: "v1.0.0"},
 	}
 	model := map[string]any{"id": "model"}
-	identity := ModelIdentity{
-		PublicID:  "model",
-		BackendID: "default",
-		LocalID:   "model",
-		Prefix:    "",
-	}
+	identity := modelIdentity("model", "default", "model", "")
 	snap := newDiagnosticsSnapshot("default", map[string]diagnostics.Observation{
 		"version": obs,
 	})
@@ -290,12 +302,7 @@ func TestBuildExpiredBuildInfoUnknown(t *testing.T) {
 
 func TestBuildUnsupportedBuildInfoUnknown(t *testing.T) {
 	model := map[string]any{"id": "model"}
-	identity := ModelIdentity{
-		PublicID:  "model",
-		BackendID: "default",
-		LocalID:   "model",
-		Prefix:    "",
-	}
+	identity := modelIdentity("model", "default", "model", "")
 	obs := observationWithBuild(diagnostics.Unsupported, time.Now(), false, "", &diagnostics.Build{
 		Version: "v1.0.0",
 	})
@@ -309,12 +316,7 @@ func TestBuildUnsupportedBuildInfoUnknown(t *testing.T) {
 
 func TestBuildUnauthorizedBuildInfoUnknown(t *testing.T) {
 	model := map[string]any{"id": "model"}
-	identity := ModelIdentity{
-		PublicID:  "model",
-		BackendID: "default",
-		LocalID:   "model",
-		Prefix:    "",
-	}
+	identity := modelIdentity("model", "default", "model", "")
 	obs := observationWithBuild(diagnostics.Unauthorized, time.Now(), false, "authorization_required", &diagnostics.Build{
 		Version: "v1.0.0",
 	})
@@ -332,12 +334,7 @@ func TestBuildUnauthorizedBuildInfoUnknown(t *testing.T) {
 
 func TestBuildNoBuildInfoUnknown(t *testing.T) {
 	model := map[string]any{"id": "model"}
-	identity := ModelIdentity{
-		PublicID:  "model",
-		BackendID: "default",
-		LocalID:   "model",
-		Prefix:    "",
-	}
+	identity := modelIdentity("model", "default", "model", "")
 	obs := observation(diagnostics.Supported, time.Now(), false, "")
 	snap := newDiagnosticsSnapshot("default", map[string]diagnostics.Observation{
 		"version": obs,
@@ -351,12 +348,7 @@ func TestBuildNoBuildInfoUnknown(t *testing.T) {
 
 func TestBuildZeroObservedAtUnknown(t *testing.T) {
 	model := map[string]any{"id": "model"}
-	identity := ModelIdentity{
-		PublicID:  "model",
-		BackendID: "default",
-		LocalID:   "model",
-		Prefix:    "",
-	}
+	identity := modelIdentity("model", "default", "model", "")
 	obs := diagnostics.Observation{
 		State:  diagnostics.Supported,
 		Source: "/api/version",
@@ -384,12 +376,7 @@ func TestBuildNoMetaLlamaSwapExtraction(t *testing.T) {
 			},
 		},
 	}
-	identity := ModelIdentity{
-		PublicID:  "model",
-		BackendID: "default",
-		LocalID:   "model",
-		Prefix:    "",
-	}
+	identity := modelIdentity("model", "default", "model", "")
 	prov := Build(identity, model, nil)
 
 	// These fields are unavailable on current APIs, so they are reported as
@@ -404,7 +391,7 @@ func TestBuildNoMetaLlamaSwapExtraction(t *testing.T) {
 }
 
 func TestBuildBoundedDeclaredTemplateAndProfileMetadata(t *testing.T) {
-	identity := ModelIdentity{PublicID: "model", BackendID: "default", LocalID: "model"}
+	identity := modelIdentity("model", "default", "model", "")
 	hash := strings.Repeat("a", 64)
 	model := map[string]any{"id": "model", "meta": map[string]any{"llamaswap": map[string]any{
 		"template_version": "chat-template-v2", "template_hash": hash, "quantization": "Q4_K_M", "profile": "reasoning", "terse": true,
@@ -432,7 +419,7 @@ func TestBuildBoundedDeclaredTemplateAndProfileMetadata(t *testing.T) {
 }
 
 func TestBuildConflictingContextDeclarationsRemainDeclared(t *testing.T) {
-	identity := ModelIdentity{PublicID: "model", BackendID: "default", LocalID: "model"}
+	identity := modelIdentity("model", "default", "model", "")
 	model := map[string]any{
 		"id": "model", "context_length": 8192,
 		"meta": map[string]any{"llamaswap": map[string]any{"context_length": 4096}},
@@ -464,7 +451,7 @@ func TestBuildRejectsMismatchedModelIdentityEvidence(t *testing.T) {
 }
 
 func TestBuildRejectsMalformedDeclaredMetadata(t *testing.T) {
-	identity := ModelIdentity{PublicID: "model", BackendID: "default", LocalID: "model"}
+	identity := modelIdentity("model", "default", "model", "")
 	model := map[string]any{"id": "model", "meta": map[string]any{"llamaswap": map[string]any{
 		"template_version": strings.Repeat("v", 65), "template_hash": "not-a-digest", "quantization": "command --secret", "profile": "profile with spaces", "terse": "true",
 	}}}
@@ -476,7 +463,7 @@ func TestBuildRejectsMalformedDeclaredMetadata(t *testing.T) {
 
 func TestBuildCatalogContextStampsAuthenticFetchedAt(t *testing.T) {
 	observed := time.Date(2026, 11, 11, 12, 0, 0, 0, time.UTC)
-	identity := ModelIdentity{PublicID: "model", BackendID: "default", LocalID: "model"}
+	identity := modelIdentity("model", "default", "model", "")
 	model := map[string]any{"id": "model", "context_length": 8192}
 	prov := Build(identity, model, nil, observed)
 
@@ -487,7 +474,7 @@ func TestBuildCatalogContextStampsAuthenticFetchedAt(t *testing.T) {
 }
 
 func TestBuildCatalogContextNoTimestampWithoutObservedAt(t *testing.T) {
-	identity := ModelIdentity{PublicID: "model", BackendID: "default", LocalID: "model"}
+	identity := modelIdentity("model", "default", "model", "")
 	model := map[string]any{"id": "model", "context_length": 8192}
 	prov := Build(identity, model, nil)
 
@@ -499,7 +486,7 @@ func TestBuildCatalogContextNoTimestampWithoutObservedAt(t *testing.T) {
 
 func TestBuildDeclaredMetadataStampsAuthenticFetchedAt(t *testing.T) {
 	observed := time.Date(2026, 11, 11, 12, 0, 0, 0, time.UTC)
-	identity := ModelIdentity{PublicID: "model", BackendID: "default", LocalID: "model"}
+	identity := modelIdentity("model", "default", "model", "")
 	hash := strings.Repeat("a", 64)
 	model := map[string]any{"id": "model", "meta": map[string]any{"llamaswap": map[string]any{
 		"template_version": "chat-template-v2", "template_hash": hash, "quantization": "Q4_K_M", "profile": "reasoning", "terse": true,
@@ -518,7 +505,7 @@ func TestBuildDeclaredMetadataStampsAuthenticFetchedAt(t *testing.T) {
 }
 
 func TestBuildDeclaredMetadataNoTimestampWithoutObservedAt(t *testing.T) {
-	identity := ModelIdentity{PublicID: "model", BackendID: "default", LocalID: "model"}
+	identity := modelIdentity("model", "default", "model", "")
 	hash := strings.Repeat("a", 64)
 	model := map[string]any{"id": "model", "meta": map[string]any{"llamaswap": map[string]any{
 		"template_version": "chat-template-v2", "template_hash": hash, "quantization": "Q4_K_M", "profile": "reasoning", "terse": true,
@@ -543,22 +530,12 @@ func TestServiceSnapshotStampsCatalogFetchedAt(t *testing.T) {
 			{"id": "model", "context_length": 8192},
 		}, FetchedAt: observed},
 	}
-	obs := observationWithBuild(diagnostics.Supported, time.Date(2026, 11, 11, 0, 0, 0, 0, time.UTC), false, "", &diagnostics.Build{
+	snap := buildSnapshot("default", time.Date(2026, 11, 11, 0, 0, 0, 0, time.UTC), &diagnostics.Build{
 		Version: "v2.0.0",
 		Commit:  "deadbeef",
 	})
-	snap := newDiagnosticsSnapshot("default", map[string]diagnostics.Observation{
-		"version": obs,
-	})
 
-	result, err := New().Snapshot(context.Background(), backendModels, []*diagnostics.Snapshot{snap})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(result) != 1 {
-		t.Fatalf("expected 1 snapshot, got %d", len(result))
-	}
-	prov := result[0]
+	prov := snapshotProvenance(t, backendModels, []*diagnostics.Snapshot{snap})
 	requireDeclared(t, prov, "catalog_context_length", 8192, observed)
 	if !prov.Fields["catalog_context_length"].ObservedAt.Equal(observed) {
 		t.Fatalf("catalog_context_length observed_at = %v, want %v", prov.Fields["catalog_context_length"].ObservedAt, observed)
@@ -574,18 +551,8 @@ func TestServiceSnapshotNoFetchedAtStaysZero(t *testing.T) {
 	}
 	snap := newDiagnosticsSnapshot("default", map[string]diagnostics.Observation{})
 
-	result, err := New().Snapshot(context.Background(), backendModels, []*diagnostics.Snapshot{snap})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(result) != 1 {
-		t.Fatalf("expected 1 snapshot, got %d", len(result))
-	}
-	prov := result[0]
-	requireDeclared(t, prov, "catalog_context_length", 8192, time.Time{})
-	if !prov.Fields["catalog_context_length"].ObservedAt.IsZero() {
-		t.Fatalf("catalog_context_length observed_at = %v, want zero", prov.Fields["catalog_context_length"].ObservedAt)
-	}
+	prov := snapshotProvenance(t, backendModels, []*diagnostics.Snapshot{snap})
+	requireDeclaredNoTimestamp(t, prov, "catalog_context_length", 8192)
 }
 
 func TestBuildIdentityValidation(t *testing.T) {
@@ -692,27 +659,16 @@ func TestServiceSnapshotProducesProvenance(t *testing.T) {
 			{"id": "model", "context_length": 8192},
 		}},
 	}
-	obs := observationWithBuild(diagnostics.Supported, now, false, "", &diagnostics.Build{
+	snap := buildSnapshot("default", now, &diagnostics.Build{
 		Version: "v2.0.0",
 		Commit:  "deadbeef",
 	})
-	snap := newDiagnosticsSnapshot("default", map[string]diagnostics.Observation{
-		"version": obs,
-	})
 
-	result, err := New().Snapshot(context.Background(), backendModels, []*diagnostics.Snapshot{snap})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if len(result) != 1 {
-		t.Fatalf("expected 1 snapshot, got %d", len(result))
-	}
-	prov := result[0]
+	prov := snapshotProvenance(t, backendModels, []*diagnostics.Snapshot{snap})
 	if prov.Identity.PublicID != "model" || prov.Identity.BackendID != "default" || prov.Identity.LocalID != "model" {
 		t.Fatalf("identity = %#v", prov.Identity)
 	}
-	requireDeclared(t, prov, "catalog_context_length", 8192, time.Time{})
+	requireDeclaredNoTimestamp(t, prov, "catalog_context_length", 8192)
 	requireVerified(t, prov, "build_version", "v2.0.0", now)
 	requireVerified(t, prov, "build_commit", "deadbeef", now)
 	// Static unknown fields present.
@@ -728,16 +684,8 @@ func TestServiceSnapshotMissingDiagnosticsDeclaredOnly(t *testing.T) {
 	}
 	// No diagnostics snapshots provided.
 
-	result, err := New().Snapshot(context.Background(), backendModels, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if len(result) != 1 {
-		t.Fatalf("expected 1 snapshot, got %d", len(result))
-	}
-	prov := result[0]
-	requireDeclared(t, prov, "catalog_context_length", 8192, time.Time{})
+	prov := snapshotProvenance(t, backendModels, nil)
+	requireDeclaredNoTimestamp(t, prov, "catalog_context_length", 8192)
 	// Build fields retained as explicit unknown (not omitted, no raw reason).
 	requireUnknown(t, prov, "build_version")
 	requireUnknown(t, prov, "build_commit")
@@ -813,16 +761,9 @@ func TestServiceSnapshotSkipsInvalidIdentity(t *testing.T) {
 	}
 	snap := newDiagnosticsSnapshot("default", map[string]diagnostics.Observation{})
 
-	result, err := New().Snapshot(context.Background(), backendModels, []*diagnostics.Snapshot{snap})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if len(result) != 1 {
-		t.Fatalf("expected 1 snapshot (invalid skipped), got %d", len(result))
-	}
-	if result[0].Identity.LocalID != "valid" {
-		t.Fatalf("identity = %#v", result[0].Identity)
+	prov := snapshotProvenance(t, backendModels, []*diagnostics.Snapshot{snap})
+	if prov.Identity.LocalID != "valid" {
+		t.Fatalf("identity = %#v", prov.Identity)
 	}
 }
 
@@ -864,7 +805,7 @@ func TestServiceSnapshotDuplicatePublicID(t *testing.T) {
 
 func TestBuildSanitizesForgedBuildValues(t *testing.T) {
 	now := time.Date(2026, 11, 11, 0, 0, 0, 0, time.UTC)
-	identity := ModelIdentity{PublicID: "model", BackendID: "default", LocalID: "model"}
+	identity := modelIdentity("model", "default", "model", "")
 	obs := observationWithBuild(diagnostics.Supported, now, false, "PRIVATE_REASON_SECRET", &diagnostics.Build{
 		Version: "PRIVATE_VERSION_SECRET", Commit: "PRIVATE_COMMIT_SECRET", Date: "PRIVATE_DATE_SECRET",
 	})
@@ -886,7 +827,7 @@ func TestBuildSanitizesForgedBuildValues(t *testing.T) {
 
 func TestBuildUnknownBackendSentinelsStayUnknown(t *testing.T) {
 	now := time.Date(2026, 11, 11, 0, 0, 0, 0, time.UTC)
-	identity := ModelIdentity{PublicID: "model", BackendID: "default", LocalID: "model"}
+	identity := modelIdentity("model", "default", "model", "")
 	obs := observationWithBuild(diagnostics.Supported, now, false, "", &diagnostics.Build{
 		Version: "unknown", Commit: "unknown", Date: "",
 	})
@@ -933,12 +874,7 @@ func TestServiceSnapshotDuplicateBackendSnapshotUnknown(t *testing.T) {
 }
 
 func TestBuildUnknownNoTimestamp(t *testing.T) {
-	identity := ModelIdentity{
-		PublicID:  "model",
-		BackendID: "default",
-		LocalID:   "model",
-		Prefix:    "",
-	}
+	identity := modelIdentity("model", "default", "model", "")
 	prov := Build(identity, map[string]any{"id": "model"}, nil)
 	for _, name := range unknownFields {
 		f := prov.Fields[name]
@@ -955,30 +891,15 @@ func TestServiceSnapshotProvenanceMatchesModelDiagnostics(t *testing.T) {
 			{"id": "model", "context_length": 8192},
 		}},
 	}
-	obs := observationWithBuild(diagnostics.Supported, now, false, "", &diagnostics.Build{
+	snap := buildSnapshot("default", now, &diagnostics.Build{
 		Version: "v2.0.0",
 		Commit:  "deadbeef",
 	})
-	snap := newDiagnosticsSnapshot("default", map[string]diagnostics.Observation{
-		"version": obs,
-	})
 
-	result, err := New().Snapshot(context.Background(), backendModels, []*diagnostics.Snapshot{snap})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(result) != 1 {
-		t.Fatalf("expected 1 snapshot, got %d", len(result))
-	}
-	prov := result[0]
+	prov := snapshotProvenance(t, backendModels, []*diagnostics.Snapshot{snap})
 
 	// Compare with provenance.Build output directly.
-	provIdentity := ModelIdentity{
-		PublicID:  "model",
-		BackendID: "default",
-		LocalID:   "model",
-		Prefix:    "",
-	}
+	provIdentity := modelIdentity("model", "default", "model", "")
 	expected := Build(provIdentity, backendModels[0].Models[0], snap)
 	if len(prov.Fields) != len(expected.Fields) {
 		t.Fatalf("provenance fields count = %d, want %d", len(prov.Fields), len(expected.Fields))

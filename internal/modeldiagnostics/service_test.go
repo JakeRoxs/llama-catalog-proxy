@@ -107,6 +107,23 @@ func deviceAssoc(backendID string, epoch int64, activityID, deviceID string,
 	}
 }
 
+// gpuSources attaches one GPU sample and one device association within the
+// standard fixture window to the given sources. It preserves any already-set
+// GPUReport fields (e.g. BackendStates).
+func gpuSources(sources *SnapshotSources, sampleTS time.Time, gpuUtil, memUtil *float64, memUsed *int) {
+	ws := fixtureTime.Add(-time.Second)
+	we := fixtureTime.Add(time.Second)
+	if sources.GPUReport == nil {
+		sources.GPUReport = &correlation.GPUReport{}
+	}
+	sources.GPUReport.Samples = []correlation.GPUSample{
+		gpuSample("default", epoch1, "gpu-abc", sampleTS, gpuUtil, memUtil, memUsed),
+	}
+	sources.DeviceAssociations = []correlation.ActivityDeviceAssociation{
+		deviceAssoc("default", epoch1, "act-1", "gpu-abc", ws, we),
+	}
+}
+
 // lifecycleModel returns a current lifecycle model row.
 func lifecycleModel(backendID string, epoch int64, modelRef, state string, observedAt time.Time) correlation.LifecycleModel {
 	return correlation.LifecycleModel{
@@ -255,6 +272,20 @@ func snapshotWithSourcesOneActivity(t *testing.T, backendModels []BackendModel, 
 	return result
 }
 
+// snapshotWithSources invokes SnapshotWithSources and requires exactly one
+// snapshot result. It fails the test on error or an unexpected count.
+func snapshotWithSources(t *testing.T, backendModels []BackendModel, sources SnapshotSources) []*ModelSnapshot {
+	t.Helper()
+	result, err := New().SnapshotWithSources(context.Background(), backendModels, nil, sources)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result) != 1 {
+		t.Fatalf("expected 1 snapshot, got %d", len(result))
+	}
+	return result
+}
+
 func TestSnapshotWithSourcesBasicAttribution(t *testing.T) {
 	backendModels, _, sources := basicSources()
 	localID := "local-model"
@@ -267,13 +298,7 @@ func TestSnapshotWithSourcesBasicAttribution(t *testing.T) {
 	sources.Activities = activities
 	sources.Identities = identities
 
-	result, err := New().SnapshotWithSources(context.Background(), backendModels, nil, sources)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(result) != 1 {
-		t.Fatalf("expected 1 snapshot, got %d", len(result))
-	}
+	result := snapshotWithSources(t, backendModels, sources)
 	m := result[0]
 	assertSnapshotIdentityAndCatalog(t, m, "local-model", "default")
 	assertActivityBasics(t, m.Activity)
@@ -297,13 +322,7 @@ func TestSnapshotWithSourcesDraftRateAggregate(t *testing.T) {
 	sources.Activities = activities
 	sources.Identities = identities
 
-	result, err := New().SnapshotWithSources(context.Background(), backendModels, nil, sources)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(result) != 1 {
-		t.Fatalf("expected 1 snapshot, got %d", len(result))
-	}
+	result := snapshotWithSources(t, backendModels, sources)
 	rate := result[0].Activity.DraftRate
 	if rate == nil {
 		t.Fatal("draft rate should be present")
@@ -517,13 +536,7 @@ func TestSnapshotWithSourcesAliasResolutionPositive(t *testing.T) {
 	sources.Activities = activities
 	sources.Identities = identities
 
-	result, err := New().SnapshotWithSources(context.Background(), backendModels, nil, sources)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(result) != 1 {
-		t.Fatalf("expected 1 snapshot, got %d", len(result))
-	}
+	result := snapshotWithSources(t, backendModels, sources)
 	// Unique activity IDs counted; no alias double count.
 	if result[0].Activity.RowCount != 2 {
 		t.Fatalf("row_count = %d, want 2 (unique activity IDs)", result[0].Activity.RowCount)
@@ -562,13 +575,7 @@ func TestSnapshotWithSourcesAliasAmbiguousUnknown(t *testing.T) {
 	sources.Activities = activities
 	sources.Identities = identities
 
-	result, err := New().SnapshotWithSources(context.Background(), backendModels, nil, sources)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(result) != 1 {
-		t.Fatalf("expected 1 snapshot, got %d", len(result))
-	}
+	result := snapshotWithSources(t, backendModels, sources)
 	if result[0].Activity.State != MeasurementUnknown {
 		t.Fatalf("state = %s, want unknown (ambiguous identity)", result[0].Activity.State)
 	}
@@ -635,13 +642,7 @@ func TestSnapshotWithSourcesDuplicateRowsDedup(t *testing.T) {
 	sources.Activities = activities
 	sources.Identities = identities
 
-	result, err := New().SnapshotWithSources(context.Background(), backendModels, nil, sources)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(result) != 1 {
-		t.Fatalf("expected 1 snapshot, got %d", len(result))
-	}
+	result := snapshotWithSources(t, backendModels, sources)
 	if result[0].Activity.RowCount != 1 {
 		t.Fatalf("row_count = %d, want 1 (dedup)", result[0].Activity.RowCount)
 	}
@@ -666,13 +667,7 @@ func TestSnapshotWithSourcesDuplicateConflictAmbiguous(t *testing.T) {
 	sources.Activities = activities
 	sources.Identities = identities
 
-	result, err := New().SnapshotWithSources(context.Background(), backendModels, nil, sources)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(result) != 1 {
-		t.Fatalf("expected 1 snapshot, got %d", len(result))
-	}
+	result := snapshotWithSources(t, backendModels, sources)
 	if result[0].Activity.State != MeasurementAmbiguous {
 		t.Fatalf("state = %s, want ambiguous (duplicate conflict)", result[0].Activity.State)
 	}
@@ -800,17 +795,7 @@ func TestSnapshotWithSourcesGPUSharedUnknownOwnership(t *testing.T) {
 
 	// GPU sample for a device within the association window, but adjacency is
 	// not proof of ownership.
-	ws := fixtureTime.Add(-time.Second)
-	we := fixtureTime.Add(time.Second)
-	sampleTS := fixtureTime
-	sources.GPUReport = &correlation.GPUReport{
-		Samples: []correlation.GPUSample{
-			gpuSample("default", epoch1, "gpu-abc", sampleTS, ptrF64(50.0), ptrF64(60.0), ptrInt(1024)),
-		},
-	}
-	sources.DeviceAssociations = []correlation.ActivityDeviceAssociation{
-		deviceAssoc("default", epoch1, "act-1", "gpu-abc", ws, we),
-	}
+	gpuSources(&sources, fixtureTime, ptrF64(50.0), ptrF64(60.0), ptrInt(1024))
 
 	gw := snapshotWithSourcesOneActivity(t, backendModels, sources, "local-model", "expected 1 snapshot, got %d")[0].GPUWindow
 	if gw == nil {
@@ -834,17 +819,7 @@ func TestSnapshotWithSourcesGPUNoTimestampOnlyJoin(t *testing.T) {
 	backendModels, _, sources := basicSources()
 
 	// GPU sample outside the association window -> no match.
-	ws := fixtureTime.Add(-time.Second)
-	we := fixtureTime.Add(time.Second)
-	outerTS := fixtureTime.Add(10 * time.Second) // outside window
-	sources.GPUReport = &correlation.GPUReport{
-		Samples: []correlation.GPUSample{
-			gpuSample("default", epoch1, "gpu-abc", outerTS, ptrF64(50.0), nil, nil),
-		},
-	}
-	sources.DeviceAssociations = []correlation.ActivityDeviceAssociation{
-		deviceAssoc("default", epoch1, "act-1", "gpu-abc", ws, we),
-	}
+	gpuSources(&sources, fixtureTime.Add(10*time.Second), ptrF64(50.0), nil, nil)
 
 	gw := snapshotWithSourcesOneActivity(t, backendModels, sources, "local-model", "expected 1 snapshot, got %d")[0].GPUWindow
 	if gw == nil || gw.SampleCount != 0 || gw.State != MeasurementUnknown || gw.GpuUtilKnownSamples != 0 {
@@ -1132,13 +1107,7 @@ func TestSnapshotWithSourcesNoAliasDefensive(t *testing.T) {
 	sources.Activities = activities
 	sources.Identities = identities
 
-	result, err := New().SnapshotWithSources(context.Background(), backendModels, nil, sources)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(result) != 1 {
-		t.Fatalf("expected 1 snapshot, got %d", len(result))
-	}
+	result := snapshotWithSources(t, backendModels, sources)
 	if result[0].Activity.State != MeasurementUnknown {
 		t.Fatalf("state = %s, want unknown (no alias)", result[0].Activity.State)
 	}
@@ -1399,13 +1368,7 @@ func TestSnapshotWithSourcesGPUOverlappingSampleDedup(t *testing.T) {
 		deviceAssoc("default", epoch1, "act-2", "gpu-abc", ws, we),
 	}
 
-	result, err := New().SnapshotWithSources(context.Background(), backendModels, nil, sources)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(result) != 1 {
-		t.Fatalf("expected 1 snapshot, got %d", len(result))
-	}
+	result := snapshotWithSources(t, backendModels, sources)
 	gw := result[0].GPUWindow
 	if gw == nil {
 		t.Fatal("GPU window should be present")
@@ -1427,18 +1390,8 @@ func TestSnapshotWithSourcesGPUOverlappingSampleDedup(t *testing.T) {
 func TestSnapshotWithSourcesGPUExplicitZeroPreserved(t *testing.T) {
 	backendModels, _, sources := basicSources()
 
-	ws := fixtureTime.Add(-time.Second)
-	we := fixtureTime.Add(time.Second)
-	sampleTS := fixtureTime
 	// Explicit zero values are known readings, not missing.
-	sources.GPUReport = &correlation.GPUReport{
-		Samples: []correlation.GPUSample{
-			gpuSample("default", epoch1, "gpu-abc", sampleTS, ptrF64(0.0), ptrF64(0.0), ptrInt(0)),
-		},
-	}
-	sources.DeviceAssociations = []correlation.ActivityDeviceAssociation{
-		deviceAssoc("default", epoch1, "act-1", "gpu-abc", ws, we),
-	}
+	gpuSources(&sources, fixtureTime, ptrF64(0.0), ptrF64(0.0), ptrInt(0))
 
 	gw := snapshotWithSourcesOneActivity(t, backendModels, sources, "local-model", "expected 1 snapshot, got %d")[0].GPUWindow
 	if gw == nil {
@@ -1507,19 +1460,12 @@ func TestSnapshotWithSourcesGPUMissingSamplesUnknown(t *testing.T) {
 
 	// Enabled+complete report but no matching sample -> unknown, explicit zero
 	// counts (not fabricated values).
-	ws := fixtureTime.Add(-time.Second)
-	we := fixtureTime.Add(time.Second)
 	sources.GPUReport = &correlation.GPUReport{
 		BackendStates: map[string]correlation.GPUBackendState{
 			"default": {State: "enabled", Coverage: "complete", ObservedAt: fixtureTime},
 		},
-		Samples: []correlation.GPUSample{
-			gpuSample("default", epoch1, "gpu-abc", fixtureTime.Add(10*time.Second), ptrF64(50.0), nil, nil),
-		},
 	}
-	sources.DeviceAssociations = []correlation.ActivityDeviceAssociation{
-		deviceAssoc("default", epoch1, "act-1", "gpu-abc", ws, we),
-	}
+	gpuSources(&sources, fixtureTime.Add(10*time.Second), ptrF64(50.0), nil, nil)
 
 	gw := snapshotWithSourcesOneActivity(t, backendModels, sources, "local-model", "expected 1 snapshot, got %d")[0].GPUWindow
 	if gw == nil {

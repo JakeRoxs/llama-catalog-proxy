@@ -114,10 +114,40 @@ func (m *mockDiagnosticsServer) Close() {
 	m.Server.Close()
 }
 
-func TestDiagnosticsDefaultOff(t *testing.T) {
+// newTestFixture creates a mock diagnostics server and a handler backed by it
+// for the given API key. The caller defers mgmt.Close().
+func newTestFixture(t *testing.T, apiKey string) (*mockDiagnosticsServer, *Handler) {
+	t.Helper()
 	mgmt := newMockDiagnosticsServer(t)
+	h := newDiagnosticsTestHandler(t, apiKey, mgmt)
+	return mgmt, h
+}
+
+// issueGet issues a GET request to path with Bearer auth and returns the
+// recorder. The caller asserts on the response.
+func issueGet(t *testing.T, h *Handler, path string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, path, nil)
+	req.Header.Set("Authorization", "Bearer secret-key")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+// parseResponse decodes the recorder body into a map, failing the test on
+// decode errors, and returns the decoded map.
+func parseResponse(t *testing.T, rec *httptest.ResponseRecorder) map[string]any {
+	t.Helper()
+	var result map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	return result
+}
+
+func TestDiagnosticsDefaultOff(t *testing.T) {
+	mgmt, h := newTestFixture(t, "")
 	defer mgmt.Close()
-	h := newDiagnosticsTestHandler(t, "", mgmt)
 
 	for _, path := range []string{"/diagnostics", "/diagnostics/v1/models", "/diagnostics/v1/requests", "/diagnostics/v1/summary"} {
 		req := httptest.NewRequest(http.MethodGet, path, nil)
@@ -130,9 +160,8 @@ func TestDiagnosticsDefaultOff(t *testing.T) {
 }
 
 func TestDiagnosticsUnauthorizedKey(t *testing.T) {
-	mgmt := newMockDiagnosticsServer(t)
+	mgmt, h := newTestFixture(t, "secret-key")
 	defer mgmt.Close()
-	h := newDiagnosticsTestHandler(t, "secret-key", mgmt)
 
 	req := httptest.NewRequest(http.MethodGet, "/diagnostics/v1/models", nil)
 	req.Header.Set("Authorization", "Bearer wrong-key")
@@ -144,9 +173,8 @@ func TestDiagnosticsUnauthorizedKey(t *testing.T) {
 }
 
 func TestDiagnosticsMissingKey(t *testing.T) {
-	mgmt := newMockDiagnosticsServer(t)
+	mgmt, h := newTestFixture(t, "secret-key")
 	defer mgmt.Close()
-	h := newDiagnosticsTestHandler(t, "secret-key", mgmt)
 
 	req := httptest.NewRequest(http.MethodGet, "/diagnostics/v1/models", nil)
 	rec := httptest.NewRecorder()
@@ -157,9 +185,8 @@ func TestDiagnosticsMissingKey(t *testing.T) {
 }
 
 func TestDiagnosticsAuthOnlyAuthorizationHeader(t *testing.T) {
-	mgmt := newMockDiagnosticsServer(t)
+	mgmt, h := newTestFixture(t, "secret-key")
 	defer mgmt.Close()
-	h := newDiagnosticsTestHandler(t, "secret-key", mgmt)
 
 	// Query parameter auth must be rejected.
 	req := httptest.NewRequest(http.MethodGet, "/diagnostics/v1/models?api_key=secret-key", nil)
@@ -179,19 +206,15 @@ func TestDiagnosticsAuthOnlyAuthorizationHeader(t *testing.T) {
 	}
 
 	// Valid Bearer auth must be accepted.
-	req = httptest.NewRequest(http.MethodGet, "/diagnostics/v1/models", nil)
-	req.Header.Set("Authorization", "Bearer secret-key")
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec = issueGet(t, h, "/diagnostics/v1/models")
 	if rec.Code != http.StatusOK {
 		t.Errorf("Bearer auth: expected 200, got %d", rec.Code)
 	}
 }
 
 func TestDiagnosticsMethodNotAllowed(t *testing.T) {
-	mgmt := newMockDiagnosticsServer(t)
+	mgmt, h := newTestFixture(t, "secret-key")
 	defer mgmt.Close()
-	h := newDiagnosticsTestHandler(t, "secret-key", mgmt)
 
 	req := httptest.NewRequest(http.MethodPost, "/diagnostics/v1/models", nil)
 	req.Header.Set("Authorization", "Bearer secret-key")
@@ -206,15 +229,11 @@ func TestDiagnosticsMethodNotAllowed(t *testing.T) {
 }
 
 func TestDiagnosticsUnknownPath(t *testing.T) {
-	mgmt := newMockDiagnosticsServer(t)
+	mgmt, h := newTestFixture(t, "secret-key")
 	defer mgmt.Close()
-	h := newDiagnosticsTestHandler(t, "secret-key", mgmt)
 
 	for _, path := range []string{"/diagnostics/unknown", "/diagnostics/v1/unknown", "/diagnostics/v1/requests/foo/bar"} {
-		req := httptest.NewRequest(http.MethodGet, path, nil)
-		req.Header.Set("Authorization", "Bearer secret-key")
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
+		rec := issueGet(t, h, path)
 		if rec.Code != http.StatusNotFound {
 			t.Errorf("path %s: expected 404, got %d", path, rec.Code)
 		}
@@ -222,48 +241,34 @@ func TestDiagnosticsUnknownPath(t *testing.T) {
 }
 
 func TestDiagnosticsBackends(t *testing.T) {
-	mgmt := newMockDiagnosticsServer(t)
+	mgmt, h := newTestFixture(t, "secret-key")
 	defer mgmt.Close()
-	h := newDiagnosticsTestHandler(t, "secret-key", mgmt)
 
-	req := httptest.NewRequest(http.MethodGet, "/diagnostics", nil)
-	req.Header.Set("Authorization", "Bearer secret-key")
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec := issueGet(t, h, "/diagnostics")
 	if rec.Code != http.StatusOK {
 		t.Errorf("expected 200, got %d", rec.Code)
 	}
 
-	var result map[string]any
-	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
-		t.Fatal(err)
-	}
+	result := parseResponse(t, rec)
 	if _, ok := result["backends"]; !ok {
 		t.Errorf("expected 'backends' key in response")
 	}
 }
 
 func TestDiagnosticsModelsTypedSnapshotNoRawMaps(t *testing.T) {
-	mgmt := newMockDiagnosticsServer(t)
+	mgmt, h := newTestFixture(t, "secret-key")
 	defer mgmt.Close()
-	h := newDiagnosticsTestHandler(t, "secret-key", mgmt)
 
 	// Populate catalog cache.
 	ctx := context.Background()
 	_, _ = h.catalog.Models(ctx, http.Header{})
 
-	req := httptest.NewRequest(http.MethodGet, "/diagnostics/v1/models", nil)
-	req.Header.Set("Authorization", "Bearer secret-key")
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec := issueGet(t, h, "/diagnostics/v1/models")
 	if rec.Code != http.StatusOK {
 		t.Errorf("expected 200, got %d, body=%s", rec.Code, rec.Body.String())
 	}
 
-	var result map[string]any
-	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
-		t.Fatal(err)
-	}
+	result := parseResponse(t, rec)
 	if _, ok := result["generated_at"]; !ok {
 		t.Errorf("expected 'generated_at' key")
 	}
@@ -293,25 +298,18 @@ func TestDiagnosticsModelsTypedSnapshotNoRawMaps(t *testing.T) {
 }
 
 func TestDiagnosticsModelsSafeCatalogProjection(t *testing.T) {
-	mgmt := newMockDiagnosticsServer(t)
+	mgmt, h := newTestFixture(t, "secret-key")
 	defer mgmt.Close()
-	h := newDiagnosticsTestHandler(t, "secret-key", mgmt)
 
 	ctx := context.Background()
 	_, _ = h.catalog.Models(ctx, http.Header{})
 
-	req := httptest.NewRequest(http.MethodGet, "/diagnostics/v1/models", nil)
-	req.Header.Set("Authorization", "Bearer secret-key")
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec := issueGet(t, h, "/diagnostics/v1/models")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d, body=%s", rec.Code, rec.Body.String())
 	}
 
-	var result map[string]any
-	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
-		t.Fatal(err)
-	}
+	result := parseResponse(t, rec)
 	models := result["models"].([]any)
 	for _, m := range models {
 		mm := m.(map[string]any)
@@ -329,54 +327,38 @@ func TestDiagnosticsModelsSafeCatalogProjection(t *testing.T) {
 }
 
 func TestDiagnosticsModelsFilters(t *testing.T) {
-	mgmt := newMockDiagnosticsServer(t)
+	mgmt, h := newTestFixture(t, "secret-key")
 	defer mgmt.Close()
-	h := newDiagnosticsTestHandler(t, "secret-key", mgmt)
 
 	ctx := context.Background()
 	_, _ = h.catalog.Models(ctx, http.Header{})
 
 	// Backend filter.
-	req := httptest.NewRequest(http.MethodGet, "/diagnostics/v1/models?backend=default", nil)
-	req.Header.Set("Authorization", "Bearer secret-key")
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec := issueGet(t, h, "/diagnostics/v1/models?backend=default")
 	if rec.Code != http.StatusOK {
 		t.Errorf("expected 200, got %d", rec.Code)
 	}
 
 	// Model filter.
-	req = httptest.NewRequest(http.MethodGet, "/diagnostics/v1/models?model=model1", nil)
-	req.Header.Set("Authorization", "Bearer secret-key")
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec = issueGet(t, h, "/diagnostics/v1/models?model=model1")
 	if rec.Code != http.StatusOK {
 		t.Errorf("expected 200, got %d", rec.Code)
 	}
 
 	// Status filter.
-	req = httptest.NewRequest(http.MethodGet, "/diagnostics/v1/models?status=loaded", nil)
-	req.Header.Set("Authorization", "Bearer secret-key")
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec = issueGet(t, h, "/diagnostics/v1/models?status=loaded")
 	if rec.Code != http.StatusOK {
 		t.Errorf("expected 200, got %d", rec.Code)
 	}
 
 	// Invalid status filter.
-	req = httptest.NewRequest(http.MethodGet, "/diagnostics/v1/models?status=invalid", nil)
-	req.Header.Set("Authorization", "Bearer secret-key")
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec = issueGet(t, h, "/diagnostics/v1/models?status=invalid")
 	if rec.Code != http.StatusBadRequest {
 		t.Errorf("expected 400, got %d", rec.Code)
 	}
 
 	// Unknown model filter -> 400, no raw ID echo.
-	req = httptest.NewRequest(http.MethodGet, "/diagnostics/v1/models?model=nonexistent-model", nil)
-	req.Header.Set("Authorization", "Bearer secret-key")
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec = issueGet(t, h, "/diagnostics/v1/models?model=nonexistent-model")
 	if rec.Code != http.StatusBadRequest {
 		t.Errorf("expected 400 for unknown model, got %d", rec.Code)
 	}
@@ -387,16 +369,12 @@ func TestDiagnosticsModelsFilters(t *testing.T) {
 }
 
 func TestDiagnosticsModelsResolvesBackendAliasWithoutExposingAlias(t *testing.T) {
-	mgmt := newMockDiagnosticsServer(t)
+	mgmt, h := newTestFixture(t, "secret-key")
 	defer mgmt.Close()
 	mgmt.modelsResponse = `{"data":[{"id":"model1","status":"loaded","meta":{"llamaswap":{"aliases":["model-one"]}}},{"id":"model2","status":"unloaded"}]}`
-	h := newDiagnosticsTestHandler(t, "secret-key", mgmt)
 	_, _ = h.catalog.Models(context.Background(), http.Header{})
 
-	req := httptest.NewRequest(http.MethodGet, "/diagnostics/v1/models?backend=default&model=model-one", nil)
-	req.Header.Set("Authorization", "Bearer secret-key")
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec := issueGet(t, h, "/diagnostics/v1/models?backend=default&model=model-one")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("alias filter status = %d, body = %s", rec.Code, rec.Body.String())
 	}
@@ -481,70 +459,50 @@ func TestValidRequestID(t *testing.T) {
 }
 
 func TestDiagnosticsModelsLimit(t *testing.T) {
-	mgmt := newMockDiagnosticsServer(t)
+	mgmt, h := newTestFixture(t, "secret-key")
 	defer mgmt.Close()
-	h := newDiagnosticsTestHandler(t, "secret-key", mgmt)
 
 	ctx := context.Background()
 	_, _ = h.catalog.Models(ctx, http.Header{})
 
 	// Limit > 1000 should be clamped.
-	req := httptest.NewRequest(http.MethodGet, "/diagnostics/v1/models?limit=5000", nil)
-	req.Header.Set("Authorization", "Bearer secret-key")
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec := issueGet(t, h, "/diagnostics/v1/models?limit=5000")
 	if rec.Code != http.StatusOK {
 		t.Errorf("expected 200, got %d", rec.Code)
 	}
 
 	// Invalid limit.
-	req = httptest.NewRequest(http.MethodGet, "/diagnostics/v1/models?limit=abc", nil)
-	req.Header.Set("Authorization", "Bearer secret-key")
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec = issueGet(t, h, "/diagnostics/v1/models?limit=abc")
 	if rec.Code != http.StatusBadRequest {
 		t.Errorf("expected 400, got %d", rec.Code)
 	}
 
 	// Offset must be rejected.
-	req = httptest.NewRequest(http.MethodGet, "/diagnostics/v1/models?offset=1", nil)
-	req.Header.Set("Authorization", "Bearer secret-key")
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec = issueGet(t, h, "/diagnostics/v1/models?offset=1")
 	if rec.Code != http.StatusBadRequest {
 		t.Errorf("expected 400 for offset, got %d", rec.Code)
 	}
 }
 
 func TestDiagnosticsModelsCursorPagination(t *testing.T) {
-	mgmt := newMockDiagnosticsServer(t)
+	mgmt, h := newTestFixture(t, "secret-key")
 	defer mgmt.Close()
-	h := newDiagnosticsTestHandler(t, "secret-key", mgmt)
 
 	ctx := context.Background()
 	_, _ = h.catalog.Models(ctx, http.Header{})
 
 	// First page with limit=10 (fits in one page, no cursor) - 2 models total.
-	req := httptest.NewRequest(http.MethodGet, "/diagnostics/v1/models?limit=10", nil)
-	req.Header.Set("Authorization", "Bearer secret-key")
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec := issueGet(t, h, "/diagnostics/v1/models?limit=10")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d, body=%s", rec.Code, rec.Body.String())
 	}
-	var result map[string]any
-	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
-		t.Fatal(err)
-	}
+	result := parseResponse(t, rec)
 	if _, ok := result["cursor"]; ok {
 		t.Errorf("expected no cursor for single-page result")
 	}
 
 	// First page with limit=1 (does not fit, cursor returned).
-	req = httptest.NewRequest(http.MethodGet, "/diagnostics/v1/models?limit=1", nil)
-	req.Header.Set("Authorization", "Bearer secret-key")
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec = issueGet(t, h, "/diagnostics/v1/models?limit=1")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d, body=%s", rec.Code, rec.Body.String())
 	}
@@ -557,10 +515,7 @@ func TestDiagnosticsModelsCursorPagination(t *testing.T) {
 	}
 
 	// Second page using cursor (same limit so filter digest matches).
-	req = httptest.NewRequest(http.MethodGet, "/diagnostics/v1/models?cursor="+cursor+"&limit=1", nil)
-	req.Header.Set("Authorization", "Bearer secret-key")
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec = issueGet(t, h, "/diagnostics/v1/models?cursor="+cursor+"&limit=1")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d, body=%s", rec.Code, rec.Body.String())
 	}
@@ -611,23 +566,16 @@ func TestDecodeModelCursor(t *testing.T) {
 }
 
 func TestDiagnosticsModelsCacheAbsentUnknown(t *testing.T) {
-	mgmt := newMockDiagnosticsServer(t)
+	mgmt, h := newTestFixture(t, "secret-key")
 	defer mgmt.Close()
-	h := newDiagnosticsTestHandler(t, "secret-key", mgmt)
 
 	// Do NOT populate the catalog cache. FetchedAt is zero for all backends.
-	req := httptest.NewRequest(http.MethodGet, "/diagnostics/v1/models", nil)
-	req.Header.Set("Authorization", "Bearer secret-key")
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec := issueGet(t, h, "/diagnostics/v1/models")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d, body=%s", rec.Code, rec.Body.String())
 	}
 
-	var result map[string]any
-	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
-		t.Fatal(err)
-	}
+	result := parseResponse(t, rec)
 	coverage := result["coverage"].(string)
 	if coverage != "unknown" && coverage != "partial" {
 		t.Errorf("expected unknown/partial coverage when cache absent, got %q", coverage)
@@ -638,43 +586,32 @@ func TestDiagnosticsModelsCacheAbsentUnknown(t *testing.T) {
 }
 
 func TestDiagnosticsRequests(t *testing.T) {
-	mgmt := newMockDiagnosticsServer(t)
+	mgmt, h := newTestFixture(t, "secret-key")
 	defer mgmt.Close()
-	h := newDiagnosticsTestHandler(t, "secret-key", mgmt)
 
 	h.history.RegisterRequest("req-1", "default", "", time.Now())
 	h.history.CompleteRequest("req-1", 100*time.Millisecond, "http_success")
 
-	req := httptest.NewRequest(http.MethodGet, "/diagnostics/v1/requests", nil)
-	req.Header.Set("Authorization", "Bearer secret-key")
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec := issueGet(t, h, "/diagnostics/v1/requests")
 	if rec.Code != http.StatusOK {
 		t.Errorf("expected 200, got %d", rec.Code)
 	}
 
-	var result map[string]any
-	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
-		t.Fatal(err)
-	}
+	result := parseResponse(t, rec)
 	if _, ok := result["records"]; !ok {
 		t.Errorf("expected 'records' key")
 	}
 }
 
 func TestDiagnosticsRequestsModelFilter501(t *testing.T) {
-	mgmt := newMockDiagnosticsServer(t)
+	mgmt, h := newTestFixture(t, "secret-key")
 	defer mgmt.Close()
-	h := newDiagnosticsTestHandler(t, "secret-key", mgmt)
 
 	h.history.RegisterRequest("req-1", "default", "", time.Now())
 	h.history.CompleteRequest("req-1", 100*time.Millisecond, "http_success")
 
 	// Nonempty model filter must return 501, not silently empty.
-	req := httptest.NewRequest(http.MethodGet, "/diagnostics/v1/requests?model=model1", nil)
-	req.Header.Set("Authorization", "Bearer secret-key")
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec := issueGet(t, h, "/diagnostics/v1/requests?model=model1")
 	if rec.Code != http.StatusNotImplemented {
 		t.Errorf("expected 501 for model filter, got %d, body=%s", rec.Code, rec.Body.String())
 	}
@@ -705,72 +642,52 @@ func TestDiagnosticsRequestsHistoryDisabled(t *testing.T) {
 	}
 	h := handler.(*Handler)
 
-	req := httptest.NewRequest(http.MethodGet, "/diagnostics/v1/requests", nil)
-	req.Header.Set("Authorization", "Bearer secret-key")
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec := issueGet(t, h, "/diagnostics/v1/requests")
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Errorf("expected 503, got %d", rec.Code)
 	}
 }
 
 func TestDiagnosticsRequestByID(t *testing.T) {
-	mgmt := newMockDiagnosticsServer(t)
+	mgmt, h := newTestFixture(t, "secret-key")
 	defer mgmt.Close()
-	h := newDiagnosticsTestHandler(t, "secret-key", mgmt)
 
 	h.history.RegisterRequest("req-1", "default", "", time.Now())
 	h.history.CompleteRequest("req-1", 100*time.Millisecond, "http_success")
 
-	req := httptest.NewRequest(http.MethodGet, "/diagnostics/v1/requests/req-1", nil)
-	req.Header.Set("Authorization", "Bearer secret-key")
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec := issueGet(t, h, "/diagnostics/v1/requests/req-1")
 	if rec.Code != http.StatusOK {
 		t.Errorf("expected 200, got %d", rec.Code)
 	}
 
 	// Not found.
-	req = httptest.NewRequest(http.MethodGet, "/diagnostics/v1/requests/unknown", nil)
-	req.Header.Set("Authorization", "Bearer secret-key")
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec = issueGet(t, h, "/diagnostics/v1/requests/unknown")
 	if rec.Code != http.StatusNotFound {
 		t.Errorf("expected 404, got %d", rec.Code)
 	}
 
 	// Invalid request ID format.
-	req = httptest.NewRequest(http.MethodGet, "/diagnostics/v1/requests/not-a-valid-id", nil)
-	req.Header.Set("Authorization", "Bearer secret-key")
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec = issueGet(t, h, "/diagnostics/v1/requests/not-a-valid-id")
 	if rec.Code != http.StatusNotFound {
 		t.Errorf("expected 404 for invalid request ID, got %d", rec.Code)
 	}
 }
 
 func TestDiagnosticsSummary(t *testing.T) {
-	mgmt := newMockDiagnosticsServer(t)
+	mgmt, h := newTestFixture(t, "secret-key")
 	defer mgmt.Close()
-	h := newDiagnosticsTestHandler(t, "secret-key", mgmt)
 
 	h.history.RegisterRequest("req-1", "default", "", time.Now())
 	h.history.CompleteRequest("req-1", 100*time.Millisecond, "http_success")
 	h.history.RegisterRequest("req-2", "default", "", time.Now())
 	h.history.CompleteRequest("req-2", 200*time.Millisecond, "http_client_error")
 
-	req := httptest.NewRequest(http.MethodGet, "/diagnostics/v1/summary", nil)
-	req.Header.Set("Authorization", "Bearer secret-key")
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec := issueGet(t, h, "/diagnostics/v1/summary")
 	if rec.Code != http.StatusOK {
 		t.Errorf("expected 200, got %d", rec.Code)
 	}
 
-	var result map[string]any
-	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
-		t.Fatal(err)
-	}
+	result := parseResponse(t, rec)
 	if _, ok := result["count"]; !ok {
 		t.Errorf("expected 'count' key")
 	}
@@ -789,9 +706,8 @@ func TestDiagnosticsSummary(t *testing.T) {
 }
 
 func TestDiagnosticsSummaryTooLarge(t *testing.T) {
-	mgmt := newMockDiagnosticsServer(t)
+	mgmt, h := newTestFixture(t, "secret-key")
 	defer mgmt.Close()
-	h := newDiagnosticsTestHandler(t, "secret-key", mgmt)
 
 	// Register 1001 records; retention count caps at 1000 so the oldest is
 	// evicted. Summary returns at most 1000 records, no too_large.
@@ -801,27 +717,20 @@ func TestDiagnosticsSummaryTooLarge(t *testing.T) {
 		h.history.CompleteRequest(id, 100*time.Millisecond, "http_success")
 	}
 
-	req := httptest.NewRequest(http.MethodGet, "/diagnostics/v1/summary", nil)
-	req.Header.Set("Authorization", "Bearer secret-key")
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec := issueGet(t, h, "/diagnostics/v1/summary")
 	if rec.Code != http.StatusOK {
 		t.Errorf("expected 200, got %d, body=%s", rec.Code, rec.Body.String())
 	}
 
-	var result map[string]any
-	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
-		t.Fatal(err)
-	}
+	result := parseResponse(t, rec)
 	if result["count"].(float64) != 1000 {
 		t.Errorf("expected count=1000 (retention cap), got %v", result["count"])
 	}
 }
 
 func TestDiagnosticsSecretSentinelsAbsent(t *testing.T) {
-	mgmt := newMockDiagnosticsServer(t)
+	mgmt, h := newTestFixture(t, "secret-key-12345")
 	defer mgmt.Close()
-	h := newDiagnosticsTestHandler(t, "secret-key-12345", mgmt)
 
 	req := httptest.NewRequest(http.MethodGet, "/diagnostics/v1/models", nil)
 	req.Header.Set("Authorization", "Bearer wrong-key")
@@ -834,42 +743,31 @@ func TestDiagnosticsSecretSentinelsAbsent(t *testing.T) {
 }
 
 func TestDiagnosticsBackendOutage(t *testing.T) {
-	mgmt := newMockDiagnosticsServer(t)
+	mgmt, h := newTestFixture(t, "secret-key")
 	mgmt.outage = true
 	defer mgmt.Close()
-	h := newDiagnosticsTestHandler(t, "secret-key", mgmt)
 
-	req := httptest.NewRequest(http.MethodGet, "/diagnostics", nil)
-	req.Header.Set("Authorization", "Bearer secret-key")
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec := issueGet(t, h, "/diagnostics")
 	if rec.Code != http.StatusServiceUnavailable && rec.Code != http.StatusOK {
 		t.Errorf("expected 503 or 200, got %d", rec.Code)
 	}
 }
 
 func TestDiagnosticsRateLimiting(t *testing.T) {
-	mgmt := newMockDiagnosticsServer(t)
+	mgmt, h := newTestFixture(t, "secret-key")
 	defer mgmt.Close()
-	h := newDiagnosticsTestHandler(t, "secret-key", mgmt)
 
 	var wg sync.WaitGroup
 	wg.Add(2)
 	results := make(chan int, 2)
 	go func() {
 		defer wg.Done()
-		req := httptest.NewRequest(http.MethodGet, "/diagnostics/v1/models", nil)
-		req.Header.Set("Authorization", "Bearer secret-key")
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
+		rec := issueGet(t, h, "/diagnostics/v1/models")
 		results <- rec.Code
 	}()
 	go func() {
 		defer wg.Done()
-		req := httptest.NewRequest(http.MethodGet, "/diagnostics/v1/models", nil)
-		req.Header.Set("Authorization", "Bearer secret-key")
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
+		rec := issueGet(t, h, "/diagnostics/v1/models")
 		results <- rec.Code
 	}()
 	wg.Wait()
@@ -919,10 +817,7 @@ func TestDiagnosticsSemaphoreHoldsDuringBlockedUpstream(t *testing.T) {
 	// First request acquires a semaphore slot and blocks on upstream.
 	done1 := make(chan struct{})
 	go func() {
-		req := httptest.NewRequest(http.MethodGet, "/diagnostics/v1/models", nil)
-		req.Header.Set("Authorization", "Bearer secret-key")
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
+		_ = issueGet(t, h, "/diagnostics/v1/models")
 		close(done1)
 	}()
 
@@ -933,18 +828,12 @@ func TestDiagnosticsSemaphoreHoldsDuringBlockedUpstream(t *testing.T) {
 	// Second request also acquires a slot.
 	done2 := make(chan struct{})
 	go func() {
-		req := httptest.NewRequest(http.MethodGet, "/diagnostics/v1/models", nil)
-		req.Header.Set("Authorization", "Bearer secret-key")
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
+		_ = issueGet(t, h, "/diagnostics/v1/models")
 		close(done2)
 	}()
 
 	// Third request should be refused (semaphore full) or wait boundedly.
-	req := httptest.NewRequest(http.MethodGet, "/diagnostics/v1/models", nil)
-	req.Header.Set("Authorization", "Bearer secret-key")
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec := issueGet(t, h, "/diagnostics/v1/models")
 	// Should not be 200 immediately because semaphore is full.
 	if rec.Code == http.StatusOK {
 		t.Errorf("third request should not complete immediately while semaphore is full")
@@ -956,9 +845,8 @@ func TestDiagnosticsSemaphoreHoldsDuringBlockedUpstream(t *testing.T) {
 }
 
 func TestDiagnosticsCancellation(t *testing.T) {
-	mgmt := newMockDiagnosticsServer(t)
+	mgmt, h := newTestFixture(t, "secret-key")
 	defer mgmt.Close()
-	h := newDiagnosticsTestHandler(t, "secret-key", mgmt)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -974,58 +862,43 @@ func TestDiagnosticsCancellation(t *testing.T) {
 }
 
 func TestDiagnosticsParamsBeforeAnyUpstream(t *testing.T) {
-	mgmt := newMockDiagnosticsServer(t)
+	mgmt, h := newTestFixture(t, "secret-key")
 	defer mgmt.Close()
-	h := newDiagnosticsTestHandler(t, "secret-key", mgmt)
 
 	// Invalid params should be rejected before any collector runs.
-	req := httptest.NewRequest(http.MethodGet, "/diagnostics/v1/models?status=invalid", nil)
-	req.Header.Set("Authorization", "Bearer secret-key")
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec := issueGet(t, h, "/diagnostics/v1/models?status=invalid")
 	if rec.Code != http.StatusBadRequest {
 		t.Errorf("expected 400 for invalid params before upstream, got %d", rec.Code)
 	}
 
 	// Invalid backend filter should be rejected before any upstream.
-	req = httptest.NewRequest(http.MethodGet, "/diagnostics/v1/models?backend=unknown", nil)
-	req.Header.Set("Authorization", "Bearer secret-key")
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec = issueGet(t, h, "/diagnostics/v1/models?backend=unknown")
 	if rec.Code != http.StatusBadRequest {
 		t.Errorf("expected 400 for invalid backend before upstream, got %d", rec.Code)
 	}
 }
 
 func TestDiagnosticsRequestIDPageRead(t *testing.T) {
-	mgmt := newMockDiagnosticsServer(t)
+	mgmt, h := newTestFixture(t, "secret-key")
 	defer mgmt.Close()
-	h := newDiagnosticsTestHandler(t, "secret-key", mgmt)
 
 	h.history.RegisterRequest("req-1", "default", "", time.Now())
 	h.history.CompleteRequest("req-1", 100*time.Millisecond, "http_success")
 
-	req := httptest.NewRequest(http.MethodGet, "/diagnostics/v1/requests/req-1", nil)
-	req.Header.Set("Authorization", "Bearer secret-key")
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec := issueGet(t, h, "/diagnostics/v1/requests/req-1")
 	if rec.Code != http.StatusOK {
 		t.Errorf("expected 200, got %d", rec.Code)
 	}
 
-	var result map[string]any
-	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
-		t.Fatal(err)
-	}
+	result := parseResponse(t, rec)
 	if result["request_id"] != "req-1" {
 		t.Errorf("expected request_id=req-1, got %v", result["request_id"])
 	}
 }
 
 func TestDiagnosticsExistingRoutesUnaffected(t *testing.T) {
-	mgmt := newMockDiagnosticsServer(t)
+	mgmt, h := newTestFixture(t, "secret-key")
 	defer mgmt.Close()
-	h := newDiagnosticsTestHandler(t, "secret-key", mgmt)
 
 	req := httptest.NewRequest(http.MethodGet, "/health", nil)
 	rec := httptest.NewRecorder()
@@ -1050,9 +923,8 @@ func TestDiagnosticsExistingRoutesUnaffected(t *testing.T) {
 }
 
 func TestDiagnosticsNoBodyRead(t *testing.T) {
-	mgmt := newMockDiagnosticsServer(t)
+	mgmt, h := newTestFixture(t, "secret-key")
 	defer mgmt.Close()
-	h := newDiagnosticsTestHandler(t, "secret-key", mgmt)
 
 	// GET /diagnostics/v1/models should not read any request body.
 	req := httptest.NewRequest(http.MethodGet, "/diagnostics/v1/models", nil)
@@ -1066,27 +938,20 @@ func TestDiagnosticsNoBodyRead(t *testing.T) {
 }
 
 func TestDiagnosticsSummaryDurationSampleCount(t *testing.T) {
-	mgmt := newMockDiagnosticsServer(t)
+	mgmt, h := newTestFixture(t, "secret-key")
 	defer mgmt.Close()
-	h := newDiagnosticsTestHandler(t, "secret-key", mgmt)
 
 	// Register requests and complete. duration_sample_count should be 0
 	// because no ProxyObservation is attached.
 	h.history.RegisterRequest("req-1", "default", "", time.Now())
 	h.history.CompleteRequest("req-1", 100*time.Millisecond, "http_success")
 
-	req := httptest.NewRequest(http.MethodGet, "/diagnostics/v1/summary", nil)
-	req.Header.Set("Authorization", "Bearer secret-key")
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec := issueGet(t, h, "/diagnostics/v1/summary")
 	if rec.Code != http.StatusOK {
 		t.Errorf("expected 200, got %d", rec.Code)
 	}
 
-	var result map[string]any
-	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
-		t.Fatal(err)
-	}
+	result := parseResponse(t, rec)
 	// duration_sample_count should be explicit and 0 (no observation attached).
 	if _, ok := result["duration_sample_count"]; !ok {
 		t.Errorf("expected 'duration_sample_count' key")
@@ -1107,18 +972,14 @@ func TestDiagnosticsSummaryDurationSampleCount(t *testing.T) {
 // request does not hit upstream collectors/network, so it works during a
 // backend outage and preserves the initial generated_at.
 func TestDiagnosticsModelsCursorResumeDuringOutage(t *testing.T) {
-	mgmt := newMockDiagnosticsServer(t)
+	mgmt, h := newTestFixture(t, "secret-key")
 	defer mgmt.Close()
-	h := newDiagnosticsTestHandler(t, "secret-key", mgmt)
 
 	ctx := context.Background()
 	_, _ = h.catalog.Models(ctx, http.Header{})
 
 	// First page with limit=1: get cursor and generated_at.
-	req := httptest.NewRequest(http.MethodGet, "/diagnostics/v1/models?limit=1", nil)
-	req.Header.Set("Authorization", "Bearer secret-key")
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec := issueGet(t, h, "/diagnostics/v1/models?limit=1")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d, body=%s", rec.Code, rec.Body.String())
 	}
@@ -1140,10 +1001,7 @@ func TestDiagnosticsModelsCursorResumeDuringOutage(t *testing.T) {
 	mgmt.outage = true
 
 	// Resume with cursor: must succeed without hitting the (outaged) backend.
-	req = httptest.NewRequest(http.MethodGet, "/diagnostics/v1/models?cursor="+cursor+"&limit=1", nil)
-	req.Header.Set("Authorization", "Bearer secret-key")
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec = issueGet(t, h, "/diagnostics/v1/models?cursor="+cursor+"&limit=1")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 on cursor resume during outage, got %d, body=%s", rec.Code, rec.Body.String())
 	}
@@ -1164,17 +1022,13 @@ func TestDiagnosticsModelsCursorResumeDuringOutage(t *testing.T) {
 // TestDiagnosticsModelsGeneratedAtStable verifies that the first page and a
 // resumed page return the same generated_at.
 func TestDiagnosticsModelsGeneratedAtStable(t *testing.T) {
-	mgmt := newMockDiagnosticsServer(t)
+	mgmt, h := newTestFixture(t, "secret-key")
 	defer mgmt.Close()
-	h := newDiagnosticsTestHandler(t, "secret-key", mgmt)
 
 	ctx := context.Background()
 	_, _ = h.catalog.Models(ctx, http.Header{})
 
-	req := httptest.NewRequest(http.MethodGet, "/diagnostics/v1/models?limit=1", nil)
-	req.Header.Set("Authorization", "Bearer secret-key")
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec := issueGet(t, h, "/diagnostics/v1/models?limit=1")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d, body=%s", rec.Code, rec.Body.String())
 	}
@@ -1188,10 +1042,7 @@ func TestDiagnosticsModelsGeneratedAtStable(t *testing.T) {
 	}
 	firstGA, _ := first["generated_at"].(string)
 
-	req = httptest.NewRequest(http.MethodGet, "/diagnostics/v1/models?cursor="+cursor+"&limit=1", nil)
-	req.Header.Set("Authorization", "Bearer secret-key")
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec = issueGet(t, h, "/diagnostics/v1/models?cursor="+cursor+"&limit=1")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d, body=%s", rec.Code, rec.Body.String())
 	}
@@ -1208,18 +1059,14 @@ func TestDiagnosticsModelsGeneratedAtStable(t *testing.T) {
 // TestDiagnosticsModelsCursorNoRemoteRequests verifies that a cursor resume
 // request makes no additional remote requests to the diagnostics backend.
 func TestDiagnosticsModelsCursorNoRemoteRequests(t *testing.T) {
-	mgmt := newMockDiagnosticsServer(t)
+	mgmt, h := newTestFixture(t, "secret-key")
 	defer mgmt.Close()
-	h := newDiagnosticsTestHandler(t, "secret-key", mgmt)
 
 	ctx := context.Background()
 	_, _ = h.catalog.Models(ctx, http.Header{})
 
 	// First page with limit=1.
-	req := httptest.NewRequest(http.MethodGet, "/diagnostics/v1/models?limit=1", nil)
-	req.Header.Set("Authorization", "Bearer secret-key")
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec := issueGet(t, h, "/diagnostics/v1/models?limit=1")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d, body=%s", rec.Code, rec.Body.String())
 	}
@@ -1236,10 +1083,7 @@ func TestDiagnosticsModelsCursorNoRemoteRequests(t *testing.T) {
 	// so no remote requests are made. We verify this by putting the backend
 	// in outage mode: if the cursor request hit the backend, it would fail.
 	mgmt.outage = true
-	req = httptest.NewRequest(http.MethodGet, "/diagnostics/v1/models?cursor="+cursor+"&limit=1", nil)
-	req.Header.Set("Authorization", "Bearer secret-key")
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec = issueGet(t, h, "/diagnostics/v1/models?cursor="+cursor+"&limit=1")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 on cursor resume (no remote requests), got %d, body=%s", rec.Code, rec.Body.String())
 	}
@@ -1247,25 +1091,18 @@ func TestDiagnosticsModelsCursorNoRemoteRequests(t *testing.T) {
 
 // TestDiagnosticsModelsFilterLimitBinding verifies filter and limit binding.
 func TestDiagnosticsModelsFilterLimitBinding(t *testing.T) {
-	mgmt := newMockDiagnosticsServer(t)
+	mgmt, h := newTestFixture(t, "secret-key")
 	defer mgmt.Close()
-	h := newDiagnosticsTestHandler(t, "secret-key", mgmt)
 
 	ctx := context.Background()
 	_, _ = h.catalog.Models(ctx, http.Header{})
 
 	// Limit=1 returns exactly one model.
-	req := httptest.NewRequest(http.MethodGet, "/diagnostics/v1/models?limit=1", nil)
-	req.Header.Set("Authorization", "Bearer secret-key")
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec := issueGet(t, h, "/diagnostics/v1/models?limit=1")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d, body=%s", rec.Code, rec.Body.String())
 	}
-	var result map[string]any
-	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
-		t.Fatal(err)
-	}
+	result := parseResponse(t, rec)
 	models := result["models"].([]any)
 	if len(models) != 1 {
 		t.Errorf("expected 1 model with limit=1, got %d", len(models))
@@ -1274,10 +1111,7 @@ func TestDiagnosticsModelsFilterLimitBinding(t *testing.T) {
 	// Status filter binds to typed Lifecycle.CurrentState. model1 has a
 	// lifecycle row (ready), model2 has no lifecycle row (falls back to
 	// catalog status unloaded).
-	req = httptest.NewRequest(http.MethodGet, "/diagnostics/v1/models?status=ready", nil)
-	req.Header.Set("Authorization", "Bearer secret-key")
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec = issueGet(t, h, "/diagnostics/v1/models?status=ready")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d, body=%s", rec.Code, rec.Body.String())
 	}
@@ -1289,10 +1123,7 @@ func TestDiagnosticsModelsFilterLimitBinding(t *testing.T) {
 		t.Errorf("expected 1 model with status=ready, got %d", len(models))
 	}
 
-	req = httptest.NewRequest(http.MethodGet, "/diagnostics/v1/models?status=unloaded", nil)
-	req.Header.Set("Authorization", "Bearer secret-key")
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec = issueGet(t, h, "/diagnostics/v1/models?status=unloaded")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d, body=%s", rec.Code, rec.Body.String())
 	}
@@ -1313,9 +1144,8 @@ func TestDiagnosticsModelsFilterLimitBinding(t *testing.T) {
 // status=loaded must return no models because neither has CurrentState=loaded
 // (model1 is ready, model2 is unloaded).
 func TestDiagnosticsModelsStatusCollisionBackendIsolated(t *testing.T) {
-	mgmt := newMockDiagnosticsServer(t)
+	mgmt, h := newTestFixture(t, "secret-key")
 	defer mgmt.Close()
-	h := newDiagnosticsTestHandler(t, "secret-key", mgmt)
 
 	ctx := context.Background()
 	_, _ = h.catalog.Models(ctx, http.Header{})
@@ -1323,17 +1153,11 @@ func TestDiagnosticsModelsStatusCollisionBackendIsolated(t *testing.T) {
 	// model1: catalog status=loaded, lifecycle state=ready => CurrentState=ready.
 	// model2: catalog status=unloaded, no lifecycle row => CurrentState=unloaded.
 	// Filtering by status=loaded returns no models (neither CurrentState=loaded).
-	req := httptest.NewRequest(http.MethodGet, "/diagnostics/v1/models?status=loaded", nil)
-	req.Header.Set("Authorization", "Bearer secret-key")
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec := issueGet(t, h, "/diagnostics/v1/models?status=loaded")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d, body=%s", rec.Code, rec.Body.String())
 	}
-	var result map[string]any
-	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
-		t.Fatal(err)
-	}
+	result := parseResponse(t, rec)
 	var models []any
 	if m, ok := result["models"].([]any); ok {
 		models = m
@@ -1343,10 +1167,7 @@ func TestDiagnosticsModelsStatusCollisionBackendIsolated(t *testing.T) {
 	}
 
 	// Filtering by status=ready returns only model1.
-	req = httptest.NewRequest(http.MethodGet, "/diagnostics/v1/models?status=ready", nil)
-	req.Header.Set("Authorization", "Bearer secret-key")
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec = issueGet(t, h, "/diagnostics/v1/models?status=ready")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d, body=%s", rec.Code, rec.Body.String())
 	}
@@ -1359,10 +1180,7 @@ func TestDiagnosticsModelsStatusCollisionBackendIsolated(t *testing.T) {
 	}
 
 	// Filtering by status=unloaded returns only model2.
-	req = httptest.NewRequest(http.MethodGet, "/diagnostics/v1/models?status=unloaded", nil)
-	req.Header.Set("Authorization", "Bearer secret-key")
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec = issueGet(t, h, "/diagnostics/v1/models?status=unloaded")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d, body=%s", rec.Code, rec.Body.String())
 	}
@@ -1378,22 +1196,15 @@ func TestDiagnosticsModelsStatusCollisionBackendIsolated(t *testing.T) {
 // TestDiagnosticsModelsCoverageUncachedBackend verifies coverage is partial/
 // unknown when any configured backend lacks a catalog cache.
 func TestDiagnosticsModelsCoverageUncachedBackend(t *testing.T) {
-	mgmt := newMockDiagnosticsServer(t)
+	mgmt, h := newTestFixture(t, "secret-key")
 	defer mgmt.Close()
-	h := newDiagnosticsTestHandler(t, "secret-key", mgmt)
 
 	// Do NOT populate the catalog cache: all FetchedAt are zero.
-	req := httptest.NewRequest(http.MethodGet, "/diagnostics/v1/models", nil)
-	req.Header.Set("Authorization", "Bearer secret-key")
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec := issueGet(t, h, "/diagnostics/v1/models")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d, body=%s", rec.Code, rec.Body.String())
 	}
-	var result map[string]any
-	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
-		t.Fatal(err)
-	}
+	result := parseResponse(t, rec)
 	coverage := result["coverage"].(string)
 	if coverage != "unknown" {
 		t.Errorf("expected unknown coverage when no cache, got %q", coverage)
@@ -1407,39 +1218,29 @@ func TestDiagnosticsModelsCoverageUncachedBackend(t *testing.T) {
 // bounds default to a 24h window ending at now; future bounds and windows
 // > 24h are rejected.
 func TestDiagnosticsRequestsTimeRange(t *testing.T) {
-	mgmt := newMockDiagnosticsServer(t)
+	mgmt, h := newTestFixture(t, "secret-key")
 	defer mgmt.Close()
-	h := newDiagnosticsTestHandler(t, "secret-key", mgmt)
 
 	h.history.RegisterRequest("req-1", "default", "", time.Now())
 	h.history.CompleteRequest("req-1", 100*time.Millisecond, "http_success")
 
 	// Only since, too old (48h ago, until defaults to now => window > 24h).
 	tooOld := time.Now().Add(-48 * time.Hour).Format(time.RFC3339)
-	req := httptest.NewRequest(http.MethodGet, "/diagnostics/v1/requests?since="+tooOld, nil)
-	req.Header.Set("Authorization", "Bearer secret-key")
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec := issueGet(t, h, "/diagnostics/v1/requests?since="+tooOld)
 	if rec.Code != http.StatusBadRequest {
 		t.Errorf("expected 400 for since too old, got %d", rec.Code)
 	}
 
 	// Future until.
 	future := time.Now().Add(1 * time.Hour).Format(time.RFC3339)
-	req = httptest.NewRequest(http.MethodGet, "/diagnostics/v1/requests?until="+future, nil)
-	req.Header.Set("Authorization", "Bearer secret-key")
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec = issueGet(t, h, "/diagnostics/v1/requests?until="+future)
 	if rec.Code != http.StatusBadRequest {
 		t.Errorf("expected 400 for future until, got %d", rec.Code)
 	}
 
 	// Only until, valid (since defaults to now-24h, window = 24h).
 	validUntil := time.Now().Format(time.RFC3339)
-	req = httptest.NewRequest(http.MethodGet, "/diagnostics/v1/requests?until="+validUntil, nil)
-	req.Header.Set("Authorization", "Bearer secret-key")
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec = issueGet(t, h, "/diagnostics/v1/requests?until="+validUntil)
 	if rec.Code != http.StatusOK {
 		t.Errorf("expected 200 for valid only-until, got %d, body=%s", rec.Code, rec.Body.String())
 	}
@@ -1448,45 +1249,32 @@ func TestDiagnosticsRequestsTimeRange(t *testing.T) {
 // TestDiagnosticsRequestsDuplicateParams verifies that duplicate query
 // parameters are rejected.
 func TestDiagnosticsRequestsDuplicateParams(t *testing.T) {
-	mgmt := newMockDiagnosticsServer(t)
+	mgmt, h := newTestFixture(t, "secret-key")
 	defer mgmt.Close()
-	h := newDiagnosticsTestHandler(t, "secret-key", mgmt)
 
 	h.history.RegisterRequest("req-1", "default", "", time.Now())
 	h.history.CompleteRequest("req-1", 100*time.Millisecond, "http_success")
 
 	// Duplicate since.
-	req := httptest.NewRequest(http.MethodGet, "/diagnostics/v1/requests?since=a&since=b", nil)
-	req.Header.Set("Authorization", "Bearer secret-key")
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec := issueGet(t, h, "/diagnostics/v1/requests?since=a&since=b")
 	if rec.Code != http.StatusBadRequest {
 		t.Errorf("expected 400 for duplicate since, got %d", rec.Code)
 	}
 
 	// Duplicate until.
-	req = httptest.NewRequest(http.MethodGet, "/diagnostics/v1/requests?until=a&until=b", nil)
-	req.Header.Set("Authorization", "Bearer secret-key")
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec = issueGet(t, h, "/diagnostics/v1/requests?until=a&until=b")
 	if rec.Code != http.StatusBadRequest {
 		t.Errorf("expected 400 for duplicate until, got %d", rec.Code)
 	}
 
 	// Duplicate status.
-	req = httptest.NewRequest(http.MethodGet, "/diagnostics/v1/requests?status=x&status=y", nil)
-	req.Header.Set("Authorization", "Bearer secret-key")
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec = issueGet(t, h, "/diagnostics/v1/requests?status=x&status=y")
 	if rec.Code != http.StatusBadRequest {
 		t.Errorf("expected 400 for duplicate status, got %d", rec.Code)
 	}
 
 	// Duplicate requestid.
-	req = httptest.NewRequest(http.MethodGet, "/diagnostics/v1/requests?requestid=a&requestid=b", nil)
-	req.Header.Set("Authorization", "Bearer secret-key")
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec = issueGet(t, h, "/diagnostics/v1/requests?requestid=a&requestid=b")
 	if rec.Code != http.StatusBadRequest {
 		t.Errorf("expected 400 for duplicate requestid, got %d", rec.Code)
 	}
@@ -1538,9 +1326,8 @@ func TestDiagnosticsModelsSizeCap(t *testing.T) {
 // TestDiagnosticsSummaryDenominators verifies that duration_sample_count and
 // generation_outcomes are separate from HTTP transport outcomes and status.
 func TestDiagnosticsSummaryDenominators(t *testing.T) {
-	mgmt := newMockDiagnosticsServer(t)
+	mgmt, h := newTestFixture(t, "secret-key")
 	defer mgmt.Close()
-	h := newDiagnosticsTestHandler(t, "secret-key", mgmt)
 
 	// Register and complete requests without observations: duration_sample_count
 	// is 0, generation_outcomes is empty, outcomes reflect transport status.
@@ -1549,17 +1336,11 @@ func TestDiagnosticsSummaryDenominators(t *testing.T) {
 	h.history.RegisterRequest("req-2", "default", "", time.Now())
 	h.history.CompleteRequest("req-2", 200*time.Millisecond, "http_client_error")
 
-	req := httptest.NewRequest(http.MethodGet, "/diagnostics/v1/summary", nil)
-	req.Header.Set("Authorization", "Bearer secret-key")
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec := issueGet(t, h, "/diagnostics/v1/summary")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d, body=%s", rec.Code, rec.Body.String())
 	}
-	var result map[string]any
-	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
-		t.Fatal(err)
-	}
+	result := parseResponse(t, rec)
 	if result["count"].(float64) != 2 {
 		t.Errorf("expected count=2, got %v", result["count"])
 	}
@@ -1607,10 +1388,7 @@ func TestDiagnosticsSummaryDenominators(t *testing.T) {
 		t.Fatal("failed to attach observation to req-2")
 	}
 
-	req = httptest.NewRequest(http.MethodGet, "/diagnostics/v1/summary", nil)
-	req.Header.Set("Authorization", "Bearer secret-key")
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec = issueGet(t, h, "/diagnostics/v1/summary")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d, body=%s", rec.Code, rec.Body.String())
 	}

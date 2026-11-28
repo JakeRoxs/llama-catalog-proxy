@@ -101,7 +101,10 @@ func adoptRejectsCase(t *testing.T, kind string) {
 	}
 }
 
-func prepareAdoptFile(t *testing.T, dir, kind, path string, data []byte) {
+// prepareArtifactFile seeds the destination path for adopt/replacement safety fixtures.
+// kind selects the fixture: missing (no file at all), symlink/hardlink (a link to another
+// file), or writable (mode 0o660). The file is written with mode 0o600 unless kind is missing.
+func prepareArtifactFile(t *testing.T, dir, kind, path string, data []byte) {
 	if kind == "missing" {
 		return
 	}
@@ -126,6 +129,14 @@ func prepareAdoptFile(t *testing.T, dir, kind, path string, data []byte) {
 			t.Fatal(err)
 		}
 	}
+}
+
+func prepareAdoptFile(t *testing.T, dir, kind, path string, data []byte) {
+	prepareArtifactFile(t, dir, kind, path, data)
+}
+
+func prepareReplacementFile(t *testing.T, dir, kind, path string) {
+	prepareArtifactFile(t, dir, kind, path, []byte("old"))
 }
 
 func TestReplacementRequiresConsentAndPublishesOnlyCompleteArtifact(t *testing.T) {
@@ -243,29 +254,6 @@ func replacementDoesNotPublishCase(t *testing.T, kind string) {
 		data, err := os.ReadFile(path)
 		if err != nil || string(data) != "old" {
 			t.Fatalf("existing file modified: %q %v", data, err)
-		}
-	}
-}
-
-func prepareReplacementFile(t *testing.T, dir, kind, path string) {
-	if kind == "missing" {
-		return
-	}
-	if err := os.WriteFile(path, []byte("old"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	switch kind {
-	case "symlink":
-		other := filepath.Join(dir, "other")
-		if err := os.Rename(path, other); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Symlink(other, path); err != nil {
-			t.Fatal(err)
-		}
-	case "hardlink":
-		if err := os.Link(path, filepath.Join(dir, "other")); err != nil {
-			t.Fatal(err)
 		}
 	}
 }

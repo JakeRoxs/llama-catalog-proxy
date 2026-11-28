@@ -25,6 +25,44 @@ func lifecycleAssociationEvent(backend, model, oldState, newState string, observ
 	}
 }
 
+// associateRows calls AssociateLifecycleEvents and returns the resulting rows,
+// failing the test on error or an unexpected row count. It consolidates the
+// repeated act-and-verify block so each test states only its scenario and the
+// behavior it is checking.
+func associateRows(t *testing.T, activities []*ActivityRecord, identities []ActivityModelIdentity, events []LifecycleTransitionEvidence, wantCount int) []ActivityLifecycleAssociation {
+	t.Helper()
+	rows, err := AssociateLifecycleEvents(activities, identities, events, DefaultAssociationWindow())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != wantCount {
+		t.Fatalf("expected %d associations, got %d", wantCount, len(rows))
+	}
+	return rows
+}
+
+// newAssociationScenario returns the canonical happy-path inputs for one
+// activity, one identity, and one transition event. Defaults: backend/epoch
+// "backend"/1, activity "act-1", identity with an exact alias and canonical
+// ref, and a starting->ready event whose SourceTime equals the activity
+// timestamp (lifecycleAssociationFixtureTime). Tests that need a different
+// scenario mutate the returned slices after construction. Tests that need a
+// derived event time reference lifecycleAssociationFixtureTime directly.
+func newAssociationScenario() ([]*ActivityRecord, []ActivityModelIdentity, []LifecycleTransitionEvidence) {
+	ref, _ := ModelReference("backend", "canon")
+	actTime := lifecycleAssociationFixtureTime
+	activities := []*ActivityRecord{
+		{BackendID: "backend", Epoch: 1, ActivityID: "act-1", Timestamp: actTime},
+	}
+	identities := []ActivityModelIdentity{
+		{BackendID: "backend", Epoch: 1, ActivityID: "act-1", ReportedModelRef: ref, CanonicalRef: ref, State: aliasStateExact},
+	}
+	events := []LifecycleTransitionEvidence{
+		{BackendID: "backend", Epoch: 1, ModelRef: ref, OldState: lifecycleStateStarting, NewState: lifecycleStateReady, ObservedAt: actTime, SourceTime: &actTime},
+	}
+	return activities, identities, events
+}
+
 func TestLifecycleAssociationUsesVerifiedCanonicalReference(t *testing.T) {
 	alias, _ := ModelReference("backend", "alias")
 	canonical, _ := ModelReference("backend", "canonical")
@@ -42,26 +80,11 @@ func TestLifecycleAssociationUsesVerifiedCanonicalReference(t *testing.T) {
 }
 
 func TestAssociateLifecycleEventsSourceTimeWithinWindow(t *testing.T) {
-	ref, _ := ModelReference("backend", "canon")
-	actTime := lifecycleAssociationFixtureTime
-	eventTime := actTime.Add(time.Second)
-	activities := []*ActivityRecord{
-		{BackendID: "backend", Epoch: 1, ActivityID: "act-1", Timestamp: actTime},
-	}
-	identities := []ActivityModelIdentity{
-		{BackendID: "backend", Epoch: 1, ActivityID: "act-1", ReportedModelRef: ref, CanonicalRef: ref, State: aliasStateExact},
-	}
-	events := []LifecycleTransitionEvidence{
-		{BackendID: "backend", Epoch: 1, ModelRef: ref, OldState: lifecycleStateStarting, NewState: lifecycleStateReady, ObservedAt: eventTime, SourceTime: &eventTime},
-	}
-	rows, err := AssociateLifecycleEvents(activities, identities, events, DefaultAssociationWindow())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(rows) != 1 {
-		t.Fatalf("expected 1 association, got %d", len(rows))
-	}
-	r := rows[0]
+	activities, identities, events := newAssociationScenario()
+	eventTime := lifecycleAssociationFixtureTime.Add(time.Second)
+	events[0].ObservedAt = eventTime
+	events[0].SourceTime = &eventTime
+	r := associateRows(t, activities, identities, events, 1)[0]
 	if r.Kind != lifecycleAssociationKind {
 		t.Fatalf("kind = %q, want %q", r.Kind, lifecycleAssociationKind)
 	}
@@ -99,27 +122,12 @@ func TestAssociateLifecycleEventsSourceTimeWithinWindow(t *testing.T) {
 }
 
 func TestAssociateLifecycleEventsObservedAtOnlyUnavailable(t *testing.T) {
-	ref, _ := ModelReference("backend", "canon")
-	actTime := lifecycleAssociationFixtureTime
-	observedTime := actTime.Add(time.Second)
+	activities, identities, events := newAssociationScenario()
+	observedTime := lifecycleAssociationFixtureTime.Add(time.Second)
 	// No SourceTime: only local ObservedAt -> unavailable.
-	events := []LifecycleTransitionEvidence{
-		{BackendID: "backend", Epoch: 1, ModelRef: ref, OldState: lifecycleStateStarting, NewState: lifecycleStateReady, ObservedAt: observedTime},
-	}
-	activities := []*ActivityRecord{
-		{BackendID: "backend", Epoch: 1, ActivityID: "act-1", Timestamp: actTime},
-	}
-	identities := []ActivityModelIdentity{
-		{BackendID: "backend", Epoch: 1, ActivityID: "act-1", ReportedModelRef: ref, CanonicalRef: ref, State: aliasStateExact},
-	}
-	rows, err := AssociateLifecycleEvents(activities, identities, events, DefaultAssociationWindow())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(rows) != 1 {
-		t.Fatalf("expected 1 association, got %d", len(rows))
-	}
-	r := rows[0]
+	events[0].ObservedAt = observedTime
+	events[0].SourceTime = nil
+	r := associateRows(t, activities, identities, events, 1)[0]
 	if r.Kind != lifecycleAssociationUnavailable {
 		t.Fatalf("kind = %q, want unavailable", r.Kind)
 	}
@@ -140,27 +148,11 @@ func TestAssociateLifecycleEventsObservedAtOnlyUnavailable(t *testing.T) {
 }
 
 func TestAssociateLifecycleEventsWrongModelNoMatch(t *testing.T) {
-	ref, _ := ModelReference("backend", "canon")
-	actTime := lifecycleAssociationFixtureTime
+	activities, identities, events := newAssociationScenario()
 	// Event for a different model ref: no match.
 	otherRef, _ := ModelReference("backend", "other")
-	events := []LifecycleTransitionEvidence{
-		{BackendID: "backend", Epoch: 1, ModelRef: otherRef, OldState: lifecycleStateStarting, NewState: lifecycleStateReady, ObservedAt: actTime, SourceTime: &actTime},
-	}
-	activities := []*ActivityRecord{
-		{BackendID: "backend", Epoch: 1, ActivityID: "act-1", Timestamp: actTime},
-	}
-	identities := []ActivityModelIdentity{
-		{BackendID: "backend", Epoch: 1, ActivityID: "act-1", ReportedModelRef: ref, CanonicalRef: ref, State: aliasStateExact},
-	}
-	rows, err := AssociateLifecycleEvents(activities, identities, events, DefaultAssociationWindow())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(rows) != 1 {
-		t.Fatalf("expected 1 association, got %d", len(rows))
-	}
-	r := rows[0]
+	events[0].ModelRef = otherRef
+	r := associateRows(t, activities, identities, events, 1)[0]
 	if r.Kind != lifecycleAssociationUnavailable {
 		t.Fatalf("kind = %q, want unavailable", r.Kind)
 	}
@@ -170,26 +162,10 @@ func TestAssociateLifecycleEventsWrongModelNoMatch(t *testing.T) {
 }
 
 func TestAssociateLifecycleEventsWrongBackendOrEpochNoMatch(t *testing.T) {
-	ref, _ := ModelReference("backend", "canon")
-	actTime := lifecycleAssociationFixtureTime
-	events := []LifecycleTransitionEvidence{
-		{BackendID: "backend", Epoch: 1, ModelRef: ref, OldState: lifecycleStateStarting, NewState: lifecycleStateReady, ObservedAt: actTime, SourceTime: &actTime},
-	}
-	activities := []*ActivityRecord{
-		{BackendID: "backend", Epoch: 1, ActivityID: "act-1", Timestamp: actTime},
-	}
+	activities, identities, events := newAssociationScenario()
 	// Identity with wrong epoch: not found by (backend, epoch, ActivityID) key.
-	identities := []ActivityModelIdentity{
-		{BackendID: "backend", Epoch: 2, ActivityID: "act-1", ReportedModelRef: ref, CanonicalRef: ref, State: aliasStateExact},
-	}
-	rows, err := AssociateLifecycleEvents(activities, identities, events, DefaultAssociationWindow())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(rows) != 1 {
-		t.Fatalf("expected 1 association, got %d", len(rows))
-	}
-	r := rows[0]
+	identities[0].Epoch = 2
+	r := associateRows(t, activities, identities, events, 1)[0]
 	if r.Kind != lifecycleAssociationUnavailable {
 		t.Fatalf("kind = %q, want unavailable", r.Kind)
 	}
@@ -200,26 +176,11 @@ func TestAssociateLifecycleEventsWrongBackendOrEpochNoMatch(t *testing.T) {
 }
 
 func TestAssociateLifecycleEventsAmbiguousIdentityUnknown(t *testing.T) {
-	ref, _ := ModelReference("backend", "canon")
-	actTime := lifecycleAssociationFixtureTime
-	events := []LifecycleTransitionEvidence{
-		{BackendID: "backend", Epoch: 1, ModelRef: ref, OldState: lifecycleStateStarting, NewState: lifecycleStateReady, ObservedAt: actTime, SourceTime: &actTime},
-	}
-	activities := []*ActivityRecord{
-		{BackendID: "backend", Epoch: 1, ActivityID: "act-1", Timestamp: actTime},
-	}
+	activities, identities, events := newAssociationScenario()
 	// Ambiguous identity: no winner, no match.
-	identities := []ActivityModelIdentity{
-		{BackendID: "backend", Epoch: 1, ActivityID: "act-1", ReportedModelRef: ref, State: aliasStateAmbiguous},
-	}
-	rows, err := AssociateLifecycleEvents(activities, identities, events, DefaultAssociationWindow())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(rows) != 1 {
-		t.Fatalf("expected 1 association, got %d", len(rows))
-	}
-	r := rows[0]
+	identities[0].State = aliasStateAmbiguous
+	identities[0].CanonicalRef = ""
+	r := associateRows(t, activities, identities, events, 1)[0]
 	if r.Kind != lifecycleAssociationUnavailable {
 		t.Fatalf("kind = %q, want unavailable", r.Kind)
 	}
@@ -229,29 +190,18 @@ func TestAssociateLifecycleEventsAmbiguousIdentityUnknown(t *testing.T) {
 }
 
 func TestAssociateLifecycleEventsMultipleTransitions(t *testing.T) {
-	ref, _ := ModelReference("backend", "canon")
-	actTime := lifecycleAssociationFixtureTime
+	activities, identities, events := newAssociationScenario()
 	// Two transitions for the same model, both SourceTimes in window.
-	earlier := actTime.Add(-time.Second)
-	later := actTime.Add(time.Second)
-	events := []LifecycleTransitionEvidence{
-		{BackendID: "backend", Epoch: 1, ModelRef: ref, OldState: lifecycleStateStarting, NewState: lifecycleStateReady, ObservedAt: earlier, SourceTime: &earlier},
-		{BackendID: "backend", Epoch: 1, ModelRef: ref, OldState: lifecycleStateReady, NewState: lifecycleStateStopping, ObservedAt: later, SourceTime: &later},
-	}
-	activities := []*ActivityRecord{
-		{BackendID: "backend", Epoch: 1, ActivityID: "act-1", Timestamp: actTime},
-	}
-	identities := []ActivityModelIdentity{
-		{BackendID: "backend", Epoch: 1, ActivityID: "act-1", ReportedModelRef: ref, CanonicalRef: ref, State: aliasStateExact},
-	}
-	rows, err := AssociateLifecycleEvents(activities, identities, events, DefaultAssociationWindow())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(rows) != 1 {
-		t.Fatalf("expected 1 association, got %d", len(rows))
-	}
-	r := rows[0]
+	earlier := lifecycleAssociationFixtureTime.Add(-time.Second)
+	later := lifecycleAssociationFixtureTime.Add(time.Second)
+	events[0].ObservedAt = earlier
+	events[0].SourceTime = &earlier
+	events = append(events, LifecycleTransitionEvidence{
+		BackendID: "backend", Epoch: 1, ModelRef: events[0].ModelRef,
+		OldState: lifecycleStateReady, NewState: lifecycleStateStopping,
+		ObservedAt: later, SourceTime: &later,
+	})
+	r := associateRows(t, activities, identities, events, 1)[0]
 	if r.Kind != lifecycleAssociationKind {
 		t.Fatalf("kind = %q, want %q", r.Kind, lifecycleAssociationKind)
 	}
@@ -261,27 +211,15 @@ func TestAssociateLifecycleEventsMultipleTransitions(t *testing.T) {
 }
 
 func TestAssociateLifecycleEventsSourceConflictNotMerged(t *testing.T) {
-	ref, _ := ModelReference("backend", "canon")
-	actTime := lifecycleAssociationFixtureTime
+	activities, identities, events := newAssociationScenario()
 	// Same SourceEventID with different payloads: conflict, not merged.
-	events := []LifecycleTransitionEvidence{
-		{BackendID: "backend", Epoch: 1, ModelRef: ref, OldState: lifecycleStateStarting, NewState: lifecycleStateReady, ObservedAt: actTime, SourceTime: &actTime, SourceEventID: "evt-1"},
-		{BackendID: "backend", Epoch: 1, ModelRef: ref, OldState: lifecycleStateReady, NewState: lifecycleStateStopping, ObservedAt: actTime, SourceTime: &actTime, SourceEventID: "evt-1"},
-	}
-	activities := []*ActivityRecord{
-		{BackendID: "backend", Epoch: 1, ActivityID: "act-1", Timestamp: actTime},
-	}
-	identities := []ActivityModelIdentity{
-		{BackendID: "backend", Epoch: 1, ActivityID: "act-1", ReportedModelRef: ref, CanonicalRef: ref, State: aliasStateExact},
-	}
-	rows, err := AssociateLifecycleEvents(activities, identities, events, DefaultAssociationWindow())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(rows) != 1 {
-		t.Fatalf("expected 1 association, got %d", len(rows))
-	}
-	r := rows[0]
+	events[0].SourceEventID = "evt-1"
+	events = append(events, LifecycleTransitionEvidence{
+		BackendID: "backend", Epoch: 1, ModelRef: events[0].ModelRef,
+		OldState: lifecycleStateReady, NewState: lifecycleStateStopping,
+		ObservedAt: lifecycleAssociationFixtureTime, SourceTime: &lifecycleAssociationFixtureTime, SourceEventID: "evt-1",
+	})
+	r := associateRows(t, activities, identities, events, 1)[0]
 	// A conflicting identity never emits an approximate association.
 	if r.Kind != lifecycleAssociationUnavailable {
 		t.Fatalf("kind = %q, want unavailable (conflicting identity)", r.Kind)
@@ -298,57 +236,36 @@ func TestAssociateLifecycleEventsSourceConflictNotMerged(t *testing.T) {
 }
 
 func TestAssociateLifecycleEventsReceiptVsSourceClockOrder(t *testing.T) {
-	ref, _ := ModelReference("backend", "canon")
-	actTime := lifecycleAssociationFixtureTime
+	activities, identities, events := newAssociationScenario()
 	// Receipt order: event B (later SourceTime) received before event A
 	// (earlier SourceTime). Out-of-order SourceTimes sort stably for
 	// first/last.
-	later := actTime.Add(time.Second)
-	earlier := actTime.Add(-time.Second)
-	events := []LifecycleTransitionEvidence{
-		{BackendID: "backend", Epoch: 1, ModelRef: ref, OldState: lifecycleStateStarting, NewState: lifecycleStateReady, ObservedAt: actTime, SourceTime: &later},
-		{BackendID: "backend", Epoch: 1, ModelRef: ref, OldState: lifecycleStateReady, NewState: lifecycleStateStopping, ObservedAt: actTime, SourceTime: &earlier},
-	}
-	activities := []*ActivityRecord{
-		{BackendID: "backend", Epoch: 1, ActivityID: "act-1", Timestamp: actTime},
-	}
-	identities := []ActivityModelIdentity{
-		{BackendID: "backend", Epoch: 1, ActivityID: "act-1", ReportedModelRef: ref, CanonicalRef: ref, State: aliasStateExact},
-	}
-	rows, err := AssociateLifecycleEvents(activities, identities, events, DefaultAssociationWindow())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(rows) != 1 {
-		t.Fatalf("expected 1 association, got %d", len(rows))
-	}
-	r := rows[0]
+	later := lifecycleAssociationFixtureTime.Add(time.Second)
+	earlier := lifecycleAssociationFixtureTime.Add(-time.Second)
+	events[0].SourceTime = &later
+	events = append(events, LifecycleTransitionEvidence{
+		BackendID: "backend", Epoch: 1, ModelRef: events[0].ModelRef,
+		OldState: lifecycleStateReady, NewState: lifecycleStateStopping,
+		ObservedAt: lifecycleAssociationFixtureTime, SourceTime: &earlier,
+	})
+	r := associateRows(t, activities, identities, events, 1)[0]
 	if r.Kind != lifecycleAssociationKind {
 		t.Fatalf("kind = %q, want %q", r.Kind, lifecycleAssociationKind)
 	}
-	// FirstEventTime should be the earliest SourceTime (actTime - 1s), not the
-	// first-received (actTime + 1s).
-	if !r.FirstEventTime.Equal(actTime.Add(-time.Second)) {
-		t.Fatalf("first event time = %v, want %v (stable sort by SourceTime)", r.FirstEventTime, actTime.Add(-time.Second))
+	// FirstEventTime should be the earliest SourceTime (lifecycleAssociationFixtureTime - 1s), not the
+	// first-received (lifecycleAssociationFixtureTime + 1s).
+	if !r.FirstEventTime.Equal(lifecycleAssociationFixtureTime.Add(-time.Second)) {
+		t.Fatalf("first event time = %v, want %v (stable sort by SourceTime)", r.FirstEventTime, lifecycleAssociationFixtureTime.Add(-time.Second))
 	}
-	if !r.LastEventTime.Equal(actTime.Add(time.Second)) {
-		t.Fatalf("last event time = %v, want %v", r.LastEventTime, actTime.Add(time.Second))
+	if !r.LastEventTime.Equal(lifecycleAssociationFixtureTime.Add(time.Second)) {
+		t.Fatalf("last event time = %v, want %v", r.LastEventTime, lifecycleAssociationFixtureTime.Add(time.Second))
 	}
 }
 
 func TestAssociateLifecycleEventsInvalidFieldsReturnError(t *testing.T) {
-	ref, _ := ModelReference("backend", "canon")
-	actTime := lifecycleAssociationFixtureTime
-	activities := []*ActivityRecord{
-		{BackendID: "backend", Epoch: 1, ActivityID: "act-1", Timestamp: actTime},
-	}
-	identities := []ActivityModelIdentity{
-		{BackendID: "backend", Epoch: 1, ActivityID: "act-1", ReportedModelRef: ref, CanonicalRef: ref, State: aliasStateExact},
-	}
+	activities, identities, events := newAssociationScenario()
 	// Invalid old state.
-	events := []LifecycleTransitionEvidence{
-		{BackendID: "backend", Epoch: 1, ModelRef: ref, OldState: "invalid_state", NewState: lifecycleStateReady, ObservedAt: actTime, SourceTime: &actTime},
-	}
+	events[0].OldState = "invalid_state"
 	if _, err := AssociateLifecycleEvents(activities, identities, events, DefaultAssociationWindow()); err == nil {
 		t.Fatal("expected error for invalid event old state")
 	}
@@ -361,29 +278,13 @@ func TestAssociateLifecycleEventsInvalidFieldsReturnError(t *testing.T) {
 }
 
 func TestAssociateLifecycleEventsPointerCopies(t *testing.T) {
-	ref, _ := ModelReference("backend", "canon")
-	actTime := lifecycleAssociationFixtureTime
-	eventTime := actTime.Add(time.Second)
-	activities := []*ActivityRecord{
-		{BackendID: "backend", Epoch: 1, ActivityID: "act-1", Timestamp: actTime},
-	}
-	identities := []ActivityModelIdentity{
-		{BackendID: "backend", Epoch: 1, ActivityID: "act-1", ReportedModelRef: ref, CanonicalRef: ref, State: aliasStateExact},
-	}
-	events := []LifecycleTransitionEvidence{
-		{BackendID: "backend", Epoch: 1, ModelRef: ref, OldState: lifecycleStateStarting, NewState: lifecycleStateReady, ObservedAt: actTime, SourceTime: &eventTime},
-	}
-	rows, err := AssociateLifecycleEvents(activities, identities, events, DefaultAssociationWindow())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(rows) != 1 {
-		t.Fatalf("expected 1 association, got %d", len(rows))
-	}
-	r := rows[0]
+	activities, identities, events := newAssociationScenario()
+	eventTime := lifecycleAssociationFixtureTime.Add(time.Second)
+	events[0].SourceTime = &eventTime
+	r := associateRows(t, activities, identities, events, 1)[0]
 	// Save original values before mutating inputs.
 	originalEventTime := eventTime
-	originalWindowStart := actTime.Add(-2 * time.Second)
+	originalWindowStart := lifecycleAssociationFixtureTime.Add(-2 * time.Second)
 	// Output times are copies: mutating input after the call must not change
 	// output.
 	newTime := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -433,18 +334,9 @@ func TestAssociateLifecycleEventsBounds(t *testing.T) {
 }
 
 func TestAssociateLifecycleEventsConcurrentPure(t *testing.T) {
-	ref, _ := ModelReference("backend", "canon")
-	actTime := lifecycleAssociationFixtureTime
-	eventTime := actTime.Add(time.Second)
-	activities := []*ActivityRecord{
-		{BackendID: "backend", Epoch: 1, ActivityID: "act-1", Timestamp: actTime},
-	}
-	identities := []ActivityModelIdentity{
-		{BackendID: "backend", Epoch: 1, ActivityID: "act-1", ReportedModelRef: ref, CanonicalRef: ref, State: aliasStateExact},
-	}
-	events := []LifecycleTransitionEvidence{
-		{BackendID: "backend", Epoch: 1, ModelRef: ref, OldState: lifecycleStateStarting, NewState: lifecycleStateReady, ObservedAt: actTime, SourceTime: &eventTime},
-	}
+	activities, identities, events := newAssociationScenario()
+	eventTime := lifecycleAssociationFixtureTime.Add(time.Second)
+	events[0].SourceTime = &eventTime
 	var wg sync.WaitGroup
 	for i := 0; i < 10; i++ {
 		wg.Add(1)
@@ -460,27 +352,11 @@ func TestAssociateLifecycleEventsConcurrentPure(t *testing.T) {
 }
 
 func TestAssociateLifecycleEventsNoHistoricalInference(t *testing.T) {
-	ref, _ := ModelReference("backend", "canon")
-	actTime := lifecycleAssociationFixtureTime
+	activities, identities, events := newAssociationScenario()
 	// A ready event near the activity must not set state at activity to
 	// ready; it remains unknown.
-	events := []LifecycleTransitionEvidence{
-		{BackendID: "backend", Epoch: 1, ModelRef: ref, OldState: lifecycleStateStopping, NewState: lifecycleStateReady, ObservedAt: actTime, SourceTime: &actTime},
-	}
-	activities := []*ActivityRecord{
-		{BackendID: "backend", Epoch: 1, ActivityID: "act-1", Timestamp: actTime},
-	}
-	identities := []ActivityModelIdentity{
-		{BackendID: "backend", Epoch: 1, ActivityID: "act-1", ReportedModelRef: ref, CanonicalRef: ref, State: aliasStateExact},
-	}
-	rows, err := AssociateLifecycleEvents(activities, identities, events, DefaultAssociationWindow())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(rows) != 1 {
-		t.Fatalf("expected 1 association, got %d", len(rows))
-	}
-	r := rows[0]
+	events[0].OldState = lifecycleStateStopping
+	r := associateRows(t, activities, identities, events, 1)[0]
 	if r.Kind != lifecycleAssociationKind {
 		t.Fatalf("kind = %q, want %q", r.Kind, lifecycleAssociationKind)
 	}
@@ -490,71 +366,30 @@ func TestAssociateLifecycleEventsNoHistoricalInference(t *testing.T) {
 }
 
 func TestAssociateLifecycleEventsEmptyModelRefUnknown(t *testing.T) {
+	activities, identities, events := newAssociationScenario()
 	// Empty event ModelRef: cannot match any identity.
-	actTime := lifecycleAssociationFixtureTime
-	activities := []*ActivityRecord{
-		{BackendID: "backend", Epoch: 1, ActivityID: "act-1", Timestamp: actTime},
-	}
-	identities := []ActivityModelIdentity{
-		{BackendID: "backend", Epoch: 1, ActivityID: "act-1", ReportedModelRef: "", CanonicalRef: "", State: aliasStateExact},
-	}
-	events := []LifecycleTransitionEvidence{
-		{BackendID: "backend", Epoch: 1, ModelRef: "", OldState: lifecycleStateStarting, NewState: lifecycleStateReady, ObservedAt: actTime, SourceTime: &actTime},
-	}
-	rows, err := AssociateLifecycleEvents(activities, identities, events, DefaultAssociationWindow())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(rows) != 1 {
-		t.Fatalf("expected 1 association, got %d", len(rows))
-	}
-	r := rows[0]
+	identities[0].ReportedModelRef = ""
+	identities[0].CanonicalRef = ""
+	events[0].ModelRef = ""
+	r := associateRows(t, activities, identities, events, 1)[0]
 	if r.Kind != lifecycleAssociationUnavailable {
 		t.Fatalf("kind = %q, want unavailable", r.Kind)
 	}
 }
 
 func TestAssociateLifecycleEventsJSONNoSecretLeak(t *testing.T) {
-	ref, _ := ModelReference("backend", "canon")
-	actTime := lifecycleAssociationFixtureTime
-	activities := []*ActivityRecord{
-		{BackendID: "backend", Epoch: 1, ActivityID: "act-1", Timestamp: actTime},
-	}
-	identities := []ActivityModelIdentity{
-		{BackendID: "backend", Epoch: 1, ActivityID: "act-1", ReportedModelRef: ref, CanonicalRef: ref, State: aliasStateExact},
-	}
-	events := []LifecycleTransitionEvidence{
-		{BackendID: "backend", Epoch: 1, ModelRef: ref, OldState: lifecycleStateStarting, NewState: lifecycleStateReady, ObservedAt: actTime, SourceTime: &actTime, SourceEventID: "secret-event-id"},
-	}
-	rows, err := AssociateLifecycleEvents(activities, identities, events, DefaultAssociationWindow())
-	if err != nil {
-		t.Fatal(err)
-	}
+	activities, identities, events := newAssociationScenario()
+	events[0].SourceEventID = "secret-event-id"
+	rows := associateRows(t, activities, identities, events, 1)
 	assertNoSecretLeak(t, rows)
 }
 
 func TestAssociateLifecycleEventsSourceTimeOutsideWindow(t *testing.T) {
-	ref, _ := ModelReference("backend", "canon")
-	actTime := lifecycleAssociationFixtureTime
+	activities, identities, events := newAssociationScenario()
 	// SourceTime far outside the window.
-	outside := actTime.Add(time.Hour)
-	events := []LifecycleTransitionEvidence{
-		{BackendID: "backend", Epoch: 1, ModelRef: ref, OldState: lifecycleStateStarting, NewState: lifecycleStateReady, ObservedAt: actTime, SourceTime: &outside},
-	}
-	activities := []*ActivityRecord{
-		{BackendID: "backend", Epoch: 1, ActivityID: "act-1", Timestamp: actTime},
-	}
-	identities := []ActivityModelIdentity{
-		{BackendID: "backend", Epoch: 1, ActivityID: "act-1", ReportedModelRef: ref, CanonicalRef: ref, State: aliasStateExact},
-	}
-	rows, err := AssociateLifecycleEvents(activities, identities, events, DefaultAssociationWindow())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(rows) != 1 {
-		t.Fatalf("expected 1 association, got %d", len(rows))
-	}
-	r := rows[0]
+	outside := lifecycleAssociationFixtureTime.Add(time.Hour)
+	events[0].SourceTime = &outside
+	r := associateRows(t, activities, identities, events, 1)[0]
 	if r.Kind != lifecycleAssociationUnavailable {
 		t.Fatalf("kind = %q, want unavailable", r.Kind)
 	}
@@ -564,30 +399,21 @@ func TestAssociateLifecycleEventsSourceTimeOutsideWindow(t *testing.T) {
 }
 
 func TestAssociateLifecycleEventsShuffledIdentityOrder(t *testing.T) {
-	ref, _ := ModelReference("backend", "canon")
-	actTime := lifecycleAssociationFixtureTime
-	eventTime := actTime.Add(time.Second)
+	activities, identities, events := newAssociationScenario()
+	eventTime := lifecycleAssociationFixtureTime.Add(time.Second)
+	events[0].SourceTime = &eventTime
 	// Identities are in reverse order relative to activities. Map lookup by
 	// (backend, epoch, ActivityID) must match each activity to its own
 	// identity, not by positional index.
-	activities := []*ActivityRecord{
-		{BackendID: "backend", Epoch: 1, ActivityID: "act-2", Timestamp: actTime},
-		{BackendID: "backend", Epoch: 1, ActivityID: "act-1", Timestamp: actTime},
-	}
-	identities := []ActivityModelIdentity{
-		{BackendID: "backend", Epoch: 1, ActivityID: "act-1", ReportedModelRef: ref, CanonicalRef: ref, State: aliasStateExact},
-		{BackendID: "backend", Epoch: 1, ActivityID: "act-2", ReportedModelRef: ref, CanonicalRef: ref, State: aliasStateExact},
-	}
-	events := []LifecycleTransitionEvidence{
-		{BackendID: "backend", Epoch: 1, ModelRef: ref, OldState: lifecycleStateStarting, NewState: lifecycleStateReady, ObservedAt: actTime, SourceTime: &eventTime},
-	}
-	rows, err := AssociateLifecycleEvents(activities, identities, events, DefaultAssociationWindow())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(rows) != 2 {
-		t.Fatalf("expected 2 associations, got %d", len(rows))
-	}
+	// activities[0] is act-1; prepend act-2 so activities = [act-2, act-1].
+	act2 := &ActivityRecord{BackendID: "backend", Epoch: 1, ActivityID: "act-2", Timestamp: lifecycleAssociationFixtureTime}
+	activities = append([]*ActivityRecord{act2}, activities[0])
+	// identities = [act-1, act-2] (reverse relative to activities = [act-2, act-1]).
+	identities = append(identities, ActivityModelIdentity{
+		BackendID: "backend", Epoch: 1, ActivityID: "act-2",
+		ReportedModelRef: events[0].ModelRef, CanonicalRef: events[0].ModelRef, State: aliasStateExact,
+	})
+	rows := associateRows(t, activities, identities, events, 2)
 	for _, r := range rows {
 		if r.Kind != lifecycleAssociationKind {
 			t.Fatalf("kind = %q for %s, want %q", r.Kind, r.ActivityID, lifecycleAssociationKind)
@@ -605,28 +431,15 @@ func TestAssociateLifecycleEventsShuffledIdentityOrder(t *testing.T) {
 }
 
 func TestAssociateLifecycleEventsCrossBackendNoBorrow(t *testing.T) {
-	ref, _ := ModelReference("backend", "canon")
-	actTime := lifecycleAssociationFixtureTime
-	eventTime := actTime.Add(time.Second)
+	activities, identities, events := newAssociationScenario()
+	eventTime := lifecycleAssociationFixtureTime.Add(time.Second)
 	// Activity on backend-a, identity on backend-b (same ActivityID). Must not
 	// borrow the identity across backends.
-	activities := []*ActivityRecord{
-		{BackendID: "backend-a", Epoch: 1, ActivityID: "act-1", Timestamp: actTime},
-	}
-	identities := []ActivityModelIdentity{
-		{BackendID: "backend-b", Epoch: 1, ActivityID: "act-1", ReportedModelRef: ref, CanonicalRef: ref, State: aliasStateExact},
-	}
-	events := []LifecycleTransitionEvidence{
-		{BackendID: "backend-a", Epoch: 1, ModelRef: ref, OldState: lifecycleStateStarting, NewState: lifecycleStateReady, ObservedAt: actTime, SourceTime: &eventTime},
-	}
-	rows, err := AssociateLifecycleEvents(activities, identities, events, DefaultAssociationWindow())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(rows) != 1 {
-		t.Fatalf("expected 1 association, got %d", len(rows))
-	}
-	r := rows[0]
+	activities[0].BackendID = "backend-a"
+	identities[0].BackendID = "backend-b"
+	events[0].BackendID = "backend-a"
+	events[0].SourceTime = &eventTime
+	r := associateRows(t, activities, identities, events, 1)[0]
 	if r.Kind != lifecycleAssociationUnavailable {
 		t.Fatalf("kind = %q, want unavailable (cross-backend borrow)", r.Kind)
 	}
@@ -636,28 +449,11 @@ func TestAssociateLifecycleEventsCrossBackendNoBorrow(t *testing.T) {
 }
 
 func TestAssociateLifecycleEventsDuplicateIdentityAmbiguous(t *testing.T) {
-	ref, _ := ModelReference("backend", "canon")
-	actTime := lifecycleAssociationFixtureTime
+	activities, identities, events := newAssociationScenario()
 	// Two identical identities for the same (backend, epoch, ActivityID):
 	// ambiguous, no winner is picked even if identical.
-	activities := []*ActivityRecord{
-		{BackendID: "backend", Epoch: 1, ActivityID: "act-1", Timestamp: actTime},
-	}
-	identities := []ActivityModelIdentity{
-		{BackendID: "backend", Epoch: 1, ActivityID: "act-1", ReportedModelRef: ref, CanonicalRef: ref, State: aliasStateExact},
-		{BackendID: "backend", Epoch: 1, ActivityID: "act-1", ReportedModelRef: ref, CanonicalRef: ref, State: aliasStateExact},
-	}
-	events := []LifecycleTransitionEvidence{
-		{BackendID: "backend", Epoch: 1, ModelRef: ref, OldState: lifecycleStateStarting, NewState: lifecycleStateReady, ObservedAt: actTime, SourceTime: &actTime},
-	}
-	rows, err := AssociateLifecycleEvents(activities, identities, events, DefaultAssociationWindow())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(rows) != 1 {
-		t.Fatalf("expected 1 association, got %d", len(rows))
-	}
-	r := rows[0]
+	identities = append(identities, identities[0])
+	r := associateRows(t, activities, identities, events, 1)[0]
 	if r.Kind != lifecycleAssociationUnavailable {
 		t.Fatalf("kind = %q, want unavailable (ambiguous identity)", r.Kind)
 	}
@@ -670,26 +466,10 @@ func TestAssociateLifecycleEventsDuplicateIdentityAmbiguous(t *testing.T) {
 }
 
 func TestAssociateLifecycleEventsConflictingActivityUnavailable(t *testing.T) {
-	ref, _ := ModelReference("backend", "canon")
-	actTime := lifecycleAssociationFixtureTime
+	activities, identities, events := newAssociationScenario()
 	// An activity with IdentityConflict is never merged.
-	activities := []*ActivityRecord{
-		{BackendID: "backend", Epoch: 1, ActivityID: "act-1", Timestamp: actTime, IdentityConflict: true},
-	}
-	identities := []ActivityModelIdentity{
-		{BackendID: "backend", Epoch: 1, ActivityID: "act-1", ReportedModelRef: ref, CanonicalRef: ref, State: aliasStateExact},
-	}
-	events := []LifecycleTransitionEvidence{
-		{BackendID: "backend", Epoch: 1, ModelRef: ref, OldState: lifecycleStateStarting, NewState: lifecycleStateReady, ObservedAt: actTime, SourceTime: &actTime},
-	}
-	rows, err := AssociateLifecycleEvents(activities, identities, events, DefaultAssociationWindow())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(rows) != 1 {
-		t.Fatalf("expected 1 association, got %d", len(rows))
-	}
-	r := rows[0]
+	activities[0].IdentityConflict = true
+	r := associateRows(t, activities, identities, events, 1)[0]
 	if r.Kind != lifecycleAssociationUnavailable {
 		t.Fatalf("kind = %q, want unavailable (conflicted activity)", r.Kind)
 	}
@@ -699,26 +479,11 @@ func TestAssociateLifecycleEventsConflictingActivityUnavailable(t *testing.T) {
 }
 
 func TestAssociateLifecycleEventsRawReportedModelRefRejected(t *testing.T) {
-	ref, _ := ModelReference("backend", "canon")
-	actTime := lifecycleAssociationFixtureTime
+	activities, identities, events := newAssociationScenario()
 	// The activity carries a raw model label (secret) instead of an opaque
 	// ref. It must be validated before output and not copied raw.
-	activities := []*ActivityRecord{
-		{BackendID: "backend", Epoch: 1, ActivityID: "act-1", Timestamp: actTime, ReportedModelRef: "raw-model-label"},
-	}
-	identities := []ActivityModelIdentity{
-		{BackendID: "backend", Epoch: 1, ActivityID: "act-1", ReportedModelRef: ref, CanonicalRef: ref, State: aliasStateExact},
-	}
-	events := []LifecycleTransitionEvidence{
-		{BackendID: "backend", Epoch: 1, ModelRef: ref, OldState: lifecycleStateStarting, NewState: lifecycleStateReady, ObservedAt: actTime, SourceTime: &actTime},
-	}
-	rows, err := AssociateLifecycleEvents(activities, identities, events, DefaultAssociationWindow())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(rows) != 1 {
-		t.Fatalf("expected 1 association, got %d", len(rows))
-	}
+	activities[0].ReportedModelRef = "raw-model-label"
+	rows := associateRows(t, activities, identities, events, 1)
 	r := rows[0]
 	if r.Kind != lifecycleAssociationUnavailable {
 		t.Fatalf("kind = %q, want unavailable (invalid reported model ref)", r.Kind)
@@ -737,67 +502,38 @@ func TestAssociateLifecycleEventsRawReportedModelRefRejected(t *testing.T) {
 }
 
 func TestAssociateLifecycleEventsZeroSourceTimeRejected(t *testing.T) {
-	ref, _ := ModelReference("backend", "canon")
-	actTime := lifecycleAssociationFixtureTime
+	activities, identities, events := newAssociationScenario()
 	// A non-nil SourceTime that is zero is invalid and rejected.
 	zeroTime := time.Time{}
-	events := []LifecycleTransitionEvidence{
-		{BackendID: "backend", Epoch: 1, ModelRef: ref, OldState: lifecycleStateStarting, NewState: lifecycleStateReady, ObservedAt: actTime, SourceTime: &zeroTime},
-	}
-	activities := []*ActivityRecord{
-		{BackendID: "backend", Epoch: 1, ActivityID: "act-1", Timestamp: actTime},
-	}
-	identities := []ActivityModelIdentity{
-		{BackendID: "backend", Epoch: 1, ActivityID: "act-1", ReportedModelRef: ref, CanonicalRef: ref, State: aliasStateExact},
-	}
+	events[0].SourceTime = &zeroTime
 	if _, err := AssociateLifecycleEvents(activities, identities, events, DefaultAssociationWindow()); err == nil {
 		t.Fatal("expected error for zero source time")
 	}
 }
 
 func TestAssociateLifecycleEventsOversizedSourceEventIDRejected(t *testing.T) {
-	ref, _ := ModelReference("backend", "canon")
-	actTime := lifecycleAssociationFixtureTime
+	activities, identities, events := newAssociationScenario()
 	// SourceEventID over 256 bytes is rejected.
 	oversized := strings.Repeat("a", 257)
-	events := []LifecycleTransitionEvidence{
-		{BackendID: "backend", Epoch: 1, ModelRef: ref, OldState: lifecycleStateStarting, NewState: lifecycleStateReady, ObservedAt: actTime, SourceTime: &actTime, SourceEventID: oversized},
-	}
-	activities := []*ActivityRecord{
-		{BackendID: "backend", Epoch: 1, ActivityID: "act-1", Timestamp: actTime},
-	}
-	identities := []ActivityModelIdentity{
-		{BackendID: "backend", Epoch: 1, ActivityID: "act-1", ReportedModelRef: ref, CanonicalRef: ref, State: aliasStateExact},
-	}
+	events[0].SourceEventID = oversized
 	if _, err := AssociateLifecycleEvents(activities, identities, events, DefaultAssociationWindow()); err == nil {
 		t.Fatal("expected error for oversized source event id")
 	}
 }
 
 func TestAssociateLifecycleEventsDuplicateSourceEventIDCountsOnce(t *testing.T) {
-	ref, _ := ModelReference("backend", "canon")
-	actTime := lifecycleAssociationFixtureTime
-	eventTime := actTime.Add(time.Second)
+	activities, identities, events := newAssociationScenario()
+	eventTime := lifecycleAssociationFixtureTime.Add(time.Second)
 	// Same SourceEventID with identical payload: exact replay is deduplicated
 	// and must not inflate the count.
-	events := []LifecycleTransitionEvidence{
-		{BackendID: "backend", Epoch: 1, ModelRef: ref, OldState: lifecycleStateStarting, NewState: lifecycleStateReady, ObservedAt: actTime, SourceTime: &eventTime, SourceEventID: "evt-1"},
-		{BackendID: "backend", Epoch: 1, ModelRef: ref, OldState: lifecycleStateStarting, NewState: lifecycleStateReady, ObservedAt: actTime, SourceTime: &eventTime, SourceEventID: "evt-1"},
-	}
-	activities := []*ActivityRecord{
-		{BackendID: "backend", Epoch: 1, ActivityID: "act-1", Timestamp: actTime},
-	}
-	identities := []ActivityModelIdentity{
-		{BackendID: "backend", Epoch: 1, ActivityID: "act-1", ReportedModelRef: ref, CanonicalRef: ref, State: aliasStateExact},
-	}
-	rows, err := AssociateLifecycleEvents(activities, identities, events, DefaultAssociationWindow())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(rows) != 1 {
-		t.Fatalf("expected 1 association, got %d", len(rows))
-	}
-	r := rows[0]
+	events[0].SourceTime = &eventTime
+	events[0].SourceEventID = "evt-1"
+	events = append(events, LifecycleTransitionEvidence{
+		BackendID: "backend", Epoch: 1, ModelRef: events[0].ModelRef,
+		OldState: lifecycleStateStarting, NewState: lifecycleStateReady,
+		ObservedAt: lifecycleAssociationFixtureTime, SourceTime: &eventTime, SourceEventID: "evt-1",
+	})
+	r := associateRows(t, activities, identities, events, 1)[0]
 	if r.Kind != lifecycleAssociationKind {
 		t.Fatalf("kind = %q, want %q", r.Kind, lifecycleAssociationKind)
 	}
@@ -808,6 +544,7 @@ func TestAssociateLifecycleEventsDuplicateSourceEventIDCountsOnce(t *testing.T) 
 		t.Fatalf("observed count = %d, want 1 (distinct scoped event)", r.ObservedEventCount)
 	}
 	// Source event id (secret) must not be serialized.
+	rows := []ActivityLifecycleAssociation{r}
 	data, err := json.Marshal(rows)
 	if err != nil {
 		t.Fatal(err)
@@ -818,29 +555,17 @@ func TestAssociateLifecycleEventsDuplicateSourceEventIDCountsOnce(t *testing.T) 
 }
 
 func TestAssociateLifecycleEventsConflictingSourceEventIDNoApprox(t *testing.T) {
-	ref, _ := ModelReference("backend", "canon")
-	actTime := lifecycleAssociationFixtureTime
-	eventTime := actTime.Add(time.Second)
+	activities, identities, events := newAssociationScenario()
+	eventTime := lifecycleAssociationFixtureTime.Add(time.Second)
 	// Same SourceEventID with different SourceTime: conflicting payload,
 	// mark conflict and never emit an approximate association.
-	events := []LifecycleTransitionEvidence{
-		{BackendID: "backend", Epoch: 1, ModelRef: ref, OldState: lifecycleStateStarting, NewState: lifecycleStateReady, ObservedAt: actTime, SourceTime: &actTime, SourceEventID: "evt-1"},
-		{BackendID: "backend", Epoch: 1, ModelRef: ref, OldState: lifecycleStateReady, NewState: lifecycleStateStopping, ObservedAt: actTime, SourceTime: &eventTime, SourceEventID: "evt-1"},
-	}
-	activities := []*ActivityRecord{
-		{BackendID: "backend", Epoch: 1, ActivityID: "act-1", Timestamp: actTime},
-	}
-	identities := []ActivityModelIdentity{
-		{BackendID: "backend", Epoch: 1, ActivityID: "act-1", ReportedModelRef: ref, CanonicalRef: ref, State: aliasStateExact},
-	}
-	rows, err := AssociateLifecycleEvents(activities, identities, events, DefaultAssociationWindow())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(rows) != 1 {
-		t.Fatalf("expected 1 association, got %d", len(rows))
-	}
-	r := rows[0]
+	events[0].SourceEventID = "evt-1"
+	events = append(events, LifecycleTransitionEvidence{
+		BackendID: "backend", Epoch: 1, ModelRef: events[0].ModelRef,
+		OldState: lifecycleStateReady, NewState: lifecycleStateStopping,
+		ObservedAt: lifecycleAssociationFixtureTime, SourceTime: &eventTime, SourceEventID: "evt-1",
+	})
+	r := associateRows(t, activities, identities, events, 1)[0]
 	if r.Kind != lifecycleAssociationUnavailable {
 		t.Fatalf("kind = %q, want unavailable (conflict, no approx)", r.Kind)
 	}
@@ -853,30 +578,18 @@ func TestAssociateLifecycleEventsConflictingSourceEventIDNoApprox(t *testing.T) 
 }
 
 func TestAssociateLifecycleEventsOneInWindowMatchedOneObservedTwo(t *testing.T) {
-	ref, _ := ModelReference("backend", "canon")
-	actTime := lifecycleAssociationFixtureTime
-	inWindow := actTime.Add(time.Second)
-	outWindow := actTime.Add(time.Hour)
+	activities, identities, events := newAssociationScenario()
+	inWindow := lifecycleAssociationFixtureTime.Add(time.Second)
+	outWindow := lifecycleAssociationFixtureTime.Add(time.Hour)
 	// Two events: one SourceTime in the window, one outside. Matched count is
 	// one (only the in-window event), observed count is two.
-	events := []LifecycleTransitionEvidence{
-		{BackendID: "backend", Epoch: 1, ModelRef: ref, OldState: lifecycleStateStarting, NewState: lifecycleStateReady, ObservedAt: actTime, SourceTime: &inWindow},
-		{BackendID: "backend", Epoch: 1, ModelRef: ref, OldState: lifecycleStateReady, NewState: lifecycleStateStopping, ObservedAt: actTime, SourceTime: &outWindow},
-	}
-	activities := []*ActivityRecord{
-		{BackendID: "backend", Epoch: 1, ActivityID: "act-1", Timestamp: actTime},
-	}
-	identities := []ActivityModelIdentity{
-		{BackendID: "backend", Epoch: 1, ActivityID: "act-1", ReportedModelRef: ref, CanonicalRef: ref, State: aliasStateExact},
-	}
-	rows, err := AssociateLifecycleEvents(activities, identities, events, DefaultAssociationWindow())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(rows) != 1 {
-		t.Fatalf("expected 1 association, got %d", len(rows))
-	}
-	r := rows[0]
+	events[0].SourceTime = &inWindow
+	events = append(events, LifecycleTransitionEvidence{
+		BackendID: "backend", Epoch: 1, ModelRef: events[0].ModelRef,
+		OldState: lifecycleStateReady, NewState: lifecycleStateStopping,
+		ObservedAt: lifecycleAssociationFixtureTime, SourceTime: &outWindow,
+	})
+	r := associateRows(t, activities, identities, events, 1)[0]
 	if r.Kind != lifecycleAssociationKind {
 		t.Fatalf("kind = %q, want %q", r.Kind, lifecycleAssociationKind)
 	}
@@ -892,29 +605,21 @@ func TestAssociateLifecycleEventsOneInWindowMatchedOneObservedTwo(t *testing.T) 
 }
 
 func TestAssociateLifecycleEventsNoSourceTimeMatchedZeroObservedN(t *testing.T) {
-	ref, _ := ModelReference("backend", "canon")
-	actTime := lifecycleAssociationFixtureTime
+	activities, identities, events := newAssociationScenario()
 	// Three events, none with SourceTime. Matched count is zero; observed
 	// count reports the scoped transition metadata.
-	events := []LifecycleTransitionEvidence{
-		{BackendID: "backend", Epoch: 1, ModelRef: ref, OldState: lifecycleStateStarting, NewState: lifecycleStateReady, ObservedAt: actTime},
-		{BackendID: "backend", Epoch: 1, ModelRef: ref, OldState: lifecycleStateReady, NewState: lifecycleStateStopping, ObservedAt: actTime},
-		{BackendID: "backend", Epoch: 1, ModelRef: ref, OldState: lifecycleStateStopping, NewState: lifecycleStateUnknown, ObservedAt: actTime},
-	}
-	activities := []*ActivityRecord{
-		{BackendID: "backend", Epoch: 1, ActivityID: "act-1", Timestamp: actTime},
-	}
-	identities := []ActivityModelIdentity{
-		{BackendID: "backend", Epoch: 1, ActivityID: "act-1", ReportedModelRef: ref, CanonicalRef: ref, State: aliasStateExact},
-	}
-	rows, err := AssociateLifecycleEvents(activities, identities, events, DefaultAssociationWindow())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(rows) != 1 {
-		t.Fatalf("expected 1 association, got %d", len(rows))
-	}
-	r := rows[0]
+	events[0].SourceTime = nil
+	events = append(events, LifecycleTransitionEvidence{
+		BackendID: "backend", Epoch: 1, ModelRef: events[0].ModelRef,
+		OldState: lifecycleStateReady, NewState: lifecycleStateStopping,
+		ObservedAt: lifecycleAssociationFixtureTime,
+	})
+	events = append(events, LifecycleTransitionEvidence{
+		BackendID: "backend", Epoch: 1, ModelRef: events[0].ModelRef,
+		OldState: lifecycleStateStopping, NewState: lifecycleStateUnknown,
+		ObservedAt: lifecycleAssociationFixtureTime,
+	})
+	r := associateRows(t, activities, identities, events, 1)[0]
 	if r.Kind != lifecycleAssociationUnavailable {
 		t.Fatalf("kind = %q, want unavailable", r.Kind)
 	}

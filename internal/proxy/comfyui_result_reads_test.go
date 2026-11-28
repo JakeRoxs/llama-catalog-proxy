@@ -412,40 +412,14 @@ func assertNonResultFallsBackToLlama(t *testing.T, response *httptest.ResponseRe
 
 func TestPeerComfyUIResultReadsHonorPathGrantAndKeepPromptRouteOnLlamaSwap(t *testing.T) {
 	var resultReads, promptRequests atomic.Int32
-	resultBackend := newPeerResultReadBackend(t, &resultReads)
-	llama := newPeerLlamaServer(t, &promptRequests, nil)
-	llamaURL, err := url.Parse(llama.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, ownerHandler, requesterToken := newPeerOwnerProxyAndHandler(t, resultBackend, llamaURL)
-	ownerPeer := &config.PeerConfig{
-		NodeID: "bigboi", ExposedPathRoutes: map[string]string{"comfyui": "/comfyui"},
-		Peers: map[string]config.PeerGrant{"udms": {Token: requesterToken, PathAccess: []string{"comfyui"}}},
-	}
-	owner := &Reloader{logger: discardLogger(), peerSlots: make(chan struct{}, 2), peerPathSlots: make(chan struct{}, 2)}
-	owner.state.Store(&reloaderState{peer: ownerPeer, handler: ownerHandler, cacheTTL: time.Minute})
-	ownerServer := httptest.NewTLSServer(owner.PeerHandler())
-	defer ownerServer.Close()
-	peerHTTPClient := ownerServer.Client()
-	peer := &peerClient{
-		id: "bigboi", origin: ownerServer.URL, token: requesterToken, client: peerHTTPClient,
-		inferenceTransport: peerHTTPClient.Transport.(*http.Transport).Clone(),
-		routePaths:         map[string]string{"/comfyui": "comfyui"},
-	}
-	requester := &Handler{
-		logger: discardLogger(), defaultBackend: "llama", pathRoutes: []route{{prefix: "/comfyui", backendID: "llama"}},
-		proxies:        map[string]*httputil.ReverseProxy{"llama": httputil.NewSingleHostReverseProxy(llamaURL)},
-		peerPathRoutes: []peerPathRoute{{prefix: "/comfyui", peerID: "bigboi", service: "comfyui"}},
-		peerPathSlots:  make(chan struct{}, 2), peerClients: map[string]*peerClient{"bigboi": peer},
-	}
+	harness := newPeerResultReadHarness(t, &resultReads, &promptRequests, nil)
 
 	request := httptest.NewRequest(http.MethodGet, "/comfyui/view?filename=output.png&type=output", nil)
 	request.Header.Set("Authorization", "Bearer frontend-secret")
 	request.Header.Set("Cookie", "session=frontend-secret")
 	request.Header.Set("X-Caller-Secret", "frontend-secret")
 	response := httptest.NewRecorder()
-	requester.ServeHTTP(response, request)
+	harness.requester.ServeHTTP(response, request)
 	counters := peerReadCounters{resultReads: &resultReads, promptRequests: &promptRequests}
 	assertPeerResultRead(t, peerReadObservation{
 		status: response.Code, body: response.Body.String(), header: response.Header(),
@@ -454,7 +428,7 @@ func TestPeerComfyUIResultReadsHonorPathGrantAndKeepPromptRouteOnLlamaSwap(t *te
 	})
 
 	write := httptest.NewRecorder()
-	requester.ServeHTTP(write, httptest.NewRequest(http.MethodPost, "/comfyui/history/prompt-id", strings.NewReader("body")))
+	harness.requester.ServeHTTP(write, httptest.NewRequest(http.MethodPost, "/comfyui/history/prompt-id", strings.NewReader("body")))
 	assertPeerResultRead(t, peerReadObservation{
 		status: write.Code, body: write.Body.String(), header: write.Header(),
 	}, counters, peerReadExpectation{
@@ -462,56 +436,24 @@ func TestPeerComfyUIResultReadsHonorPathGrantAndKeepPromptRouteOnLlamaSwap(t *te
 	})
 
 	hashView := httptest.NewRecorder()
-	requester.ServeHTTP(hashView, httptest.NewRequest(http.MethodGet, "/comfyui/view?filename=blake3%3Aabc&type=output", nil))
+	harness.requester.ServeHTTP(hashView, httptest.NewRequest(http.MethodGet, "/comfyui/view?filename=blake3%3Aabc&type=output", nil))
 	assertPeerResultRead(t, peerReadObservation{
 		status: hashView.Code, body: hashView.Body.String(), header: hashView.Header(),
 	}, counters, peerReadExpectation{status: http.StatusForbidden, resultReads: 1})
 
 	prompt := httptest.NewRecorder()
-	requester.ServeHTTP(prompt, httptest.NewRequest(http.MethodPost, "/comfyui/prompt", strings.NewReader(`{"prompt":{}}`)))
+	harness.requester.ServeHTTP(prompt, httptest.NewRequest(http.MethodPost, "/comfyui/prompt", strings.NewReader(`{"prompt":{}}`)))
 	assertPeerPromptFallback(t, prompt, &promptRequests, http.StatusOK, int32(1))
 
-	ownerPeer.Peers["udms"] = config.PeerGrant{Token: requesterToken, PathAccess: []string{"unrelated-service"}}
-	unauthorized := httptest.NewRecorder()
-	requester.ServeHTTP(unauthorized, httptest.NewRequest(http.MethodGet, "/comfyui/view?filename=output.png&type=output", nil))
-	assertPeerResultRead(t, peerReadObservation{
-		status: unauthorized.Code, body: unauthorized.Body.String(), header: unauthorized.Header(),
-	}, counters, peerReadExpectation{status: http.StatusForbidden, resultReads: 1})
+	assertPeerResultReadRevoked(t, harness.ownerPeer, harness.requesterToken, harness.requester, counters)
 
-	closePeerClients(map[string]*peerClient{"bigboi": peer})
+	closePeerClients(map[string]*peerClient{"bigboi": harness.peer})
 }
 
 func TestPeerComfyUIResultReadsUseOwnerTargetAndKeepPromptOnLlamaSwap(t *testing.T) {
 	var resultReads, promptRequests, fallbackRequests atomic.Int32
-	resultBackend := newPeerResultReadBackend(t, &resultReads)
-	llama := newPeerLlamaServer(t, &promptRequests, &fallbackRequests)
-	llamaURL, err := url.Parse(llama.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, ownerHandler, requesterToken := newPeerOwnerProxyAndHandler(t, resultBackend, llamaURL)
-	ownerPeer := &config.PeerConfig{
-		NodeID: "bigboi", ExposedPathRoutes: map[string]string{"comfyui": "/comfyui"},
-		Peers: map[string]config.PeerGrant{"udms": {Token: requesterToken, PathAccess: []string{"comfyui"}}},
-	}
-	owner := &Reloader{logger: discardLogger(), peerSlots: make(chan struct{}, 2), peerPathSlots: make(chan struct{}, 2)}
-	owner.state.Store(&reloaderState{peer: ownerPeer, handler: ownerHandler, cacheTTL: time.Minute})
-	ownerServer := httptest.NewTLSServer(owner.PeerHandler())
-	defer ownerServer.Close()
-
-	peerHTTPClient := ownerServer.Client()
-	outbound := &peerClient{
-		id: "bigboi", origin: ownerServer.URL, token: requesterToken, client: peerHTTPClient,
-		inferenceTransport: peerHTTPClient.Transport.(*http.Transport).Clone(),
-		routePaths:         map[string]string{"/comfyui": "comfyui"},
-	}
-	requester := &Handler{
-		logger: discardLogger(), defaultBackend: "llama", pathRoutes: []route{{prefix: "/comfyui", backendID: "llama"}},
-		proxies:        map[string]*httputil.ReverseProxy{"llama": httputil.NewSingleHostReverseProxy(llamaURL)},
-		peerPathRoutes: []peerPathRoute{{prefix: "/comfyui", peerID: "bigboi", service: "comfyui"}},
-		peerPathSlots:  make(chan struct{}, 2), peerClients: map[string]*peerClient{"bigboi": outbound},
-	}
-	requesterServer := httptest.NewServer(requester)
+	harness := newPeerResultReadHarness(t, &resultReads, &promptRequests, &fallbackRequests)
+	requesterServer := httptest.NewServer(harness.requester)
 	defer requesterServer.Close()
 
 	request, err := http.NewRequest(http.MethodGet, requesterServer.URL+"/comfyui/view?filename=output.png&type=output", nil)
@@ -538,7 +480,7 @@ func TestPeerComfyUIResultReadsUseOwnerTargetAndKeepPromptOnLlamaSwap(t *testing
 	})
 
 	writeResult := httptest.NewRecorder()
-	requester.ServeHTTP(writeResult, httptest.NewRequest(http.MethodPost, "/comfyui/history/id", strings.NewReader("body")))
+	harness.requester.ServeHTTP(writeResult, httptest.NewRequest(http.MethodPost, "/comfyui/history/id", strings.NewReader("body")))
 	assertPeerResultRead(t, peerReadObservation{
 		status: writeResult.Code, body: writeResult.Body.String(), header: writeResult.Header(),
 	}, counters, peerReadExpectation{
@@ -546,7 +488,7 @@ func TestPeerComfyUIResultReadsUseOwnerTargetAndKeepPromptOnLlamaSwap(t *testing
 	})
 
 	prompt := httptest.NewRecorder()
-	requester.ServeHTTP(prompt, httptest.NewRequest(http.MethodPost, "/comfyui/prompt", strings.NewReader(`{"prompt":{}}`)))
+	harness.requester.ServeHTTP(prompt, httptest.NewRequest(http.MethodPost, "/comfyui/prompt", strings.NewReader(`{"prompt":{}}`)))
 	assertPeerResultRead(t, peerReadObservation{
 		status: prompt.Code, body: prompt.Body.String(), header: prompt.Header(),
 	}, counters, peerReadExpectation{
@@ -554,13 +496,8 @@ func TestPeerComfyUIResultReadsUseOwnerTargetAndKeepPromptOnLlamaSwap(t *testing
 		checkPrompt: true, promptRequests: 1,
 	})
 
-	ownerPeer.Peers["udms"] = config.PeerGrant{Token: requesterToken, PathAccess: []string{"unrelated-service"}}
-	unauthorized := httptest.NewRecorder()
-	requester.ServeHTTP(unauthorized, httptest.NewRequest(http.MethodGet, "/comfyui/view?filename=output.png&type=output", nil))
-	assertPeerResultRead(t, peerReadObservation{
-		status: unauthorized.Code, body: unauthorized.Body.String(), header: unauthorized.Header(),
-	}, counters, peerReadExpectation{status: http.StatusForbidden, resultReads: 1})
-	closePeerClients(map[string]*peerClient{"bigboi": outbound})
+	assertPeerResultReadRevoked(t, harness.ownerPeer, harness.requesterToken, harness.requester, counters)
+	closePeerClients(map[string]*peerClient{"bigboi": harness.peer})
 }
 
 type peerReadCounters struct {
@@ -621,6 +558,19 @@ func assertPeerPromptFallback(t *testing.T, response *httptest.ResponseRecorder,
 	}
 }
 
+// assertPeerResultReadRevoked verifies that revoking the peer's path grant
+// denies the result-read endpoint with a 403 and counts one result read. The
+// same revoke-then-assert sequence is used in both peer result-read tests.
+func assertPeerResultReadRevoked(t *testing.T, ownerPeer *config.PeerConfig, requesterToken string,
+	requester *Handler, counters peerReadCounters) {
+	ownerPeer.Peers["udms"] = config.PeerGrant{Token: requesterToken, PathAccess: []string{"unrelated-service"}}
+	unauthorized := httptest.NewRecorder()
+	requester.ServeHTTP(unauthorized, httptest.NewRequest(http.MethodGet, "/comfyui/view?filename=output.png&type=output", nil))
+	assertPeerResultRead(t, peerReadObservation{
+		status: unauthorized.Code, body: unauthorized.Body.String(), header: unauthorized.Header(),
+	}, counters, peerReadExpectation{status: http.StatusForbidden, resultReads: 1})
+}
+
 // newPeerResultReadBackend creates a ComfyUI result backend for peer result-read
 // tests. It counts reads, verifies the request path/query and that caller
 // credentials are stripped while owner credentials are applied, then writes
@@ -676,4 +626,54 @@ func newPeerOwnerProxyAndHandler(t *testing.T, resultBackend *httptest.Server, l
 		comfyUIResultReadProxy: resultProxy, comfyUIResultSlots: make(chan struct{}, 2),
 	}
 	return resultProxy, ownerHandler, strings.Repeat("r", 32)
+}
+
+// peerResultReadHarness holds the shared peer result-read test infrastructure:
+// the owner peer config, peer client, and requester handler. The owner TLS
+// server and backend servers are cleaned up when the test ends.
+type peerResultReadHarness struct {
+	ownerPeer      *config.PeerConfig
+	peer           *peerClient
+	requester      *Handler
+	requesterToken string
+}
+
+// newPeerResultReadHarness builds the owner proxy/handler, peer client, and
+// requester handler for peer result-read tests. The owner TLS server is cleaned
+// up when the test ends.
+func newPeerResultReadHarness(t *testing.T, resultReads, promptRequests *atomic.Int32,
+	fallbackRequests *atomic.Int32) *peerResultReadHarness {
+	resultBackend := newPeerResultReadBackend(t, resultReads)
+	llama := newPeerLlamaServer(t, promptRequests, fallbackRequests)
+	llamaURL, err := url.Parse(llama.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, ownerHandler, requesterToken := newPeerOwnerProxyAndHandler(t, resultBackend, llamaURL)
+	ownerPeer := &config.PeerConfig{
+		NodeID: "bigboi", ExposedPathRoutes: map[string]string{"comfyui": "/comfyui"},
+		Peers: map[string]config.PeerGrant{"udms": {Token: requesterToken, PathAccess: []string{"comfyui"}}},
+	}
+	owner := &Reloader{logger: discardLogger(), peerSlots: make(chan struct{}, 2), peerPathSlots: make(chan struct{}, 2)}
+	owner.state.Store(&reloaderState{peer: ownerPeer, handler: ownerHandler, cacheTTL: time.Minute})
+	ownerServer := httptest.NewTLSServer(owner.PeerHandler())
+	t.Cleanup(ownerServer.Close)
+	peerHTTPClient := ownerServer.Client()
+	peer := &peerClient{
+		id: "bigboi", origin: ownerServer.URL, token: requesterToken, client: peerHTTPClient,
+		inferenceTransport: peerHTTPClient.Transport.(*http.Transport).Clone(),
+		routePaths:         map[string]string{"/comfyui": "comfyui"},
+	}
+	requester := &Handler{
+		logger: discardLogger(), defaultBackend: "llama", pathRoutes: []route{{prefix: "/comfyui", backendID: "llama"}},
+		proxies:        map[string]*httputil.ReverseProxy{"llama": httputil.NewSingleHostReverseProxy(llamaURL)},
+		peerPathRoutes: []peerPathRoute{{prefix: "/comfyui", peerID: "bigboi", service: "comfyui"}},
+		peerPathSlots:  make(chan struct{}, 2), peerClients: map[string]*peerClient{"bigboi": peer},
+	}
+	return &peerResultReadHarness{
+		ownerPeer:      ownerPeer,
+		peer:           peer,
+		requester:      requester,
+		requesterToken: requesterToken,
+	}
 }

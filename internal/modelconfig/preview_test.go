@@ -8,6 +8,43 @@ import (
 	"testing"
 )
 
+// assertNoSecretLeak verifies that the JSON representation of value does not
+// contain any of the given secrets (configuration values that must remain
+// private in serialized previews and snapshots).
+func assertNoSecretLeak(t *testing.T, label string, value interface{}, secrets ...string) {
+	t.Helper()
+	public, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(public)
+	for _, secret := range secrets {
+		if strings.Contains(text, secret) {
+			t.Fatalf("%s leaked configuration: %s", label, text)
+		}
+	}
+}
+
+// previewDocument invokes PreviewDocument for the local target and fails the
+// test on any error, returning the preview.
+func previewDocument(t *testing.T, modelID string, input []byte, settings CommandSettings) Preview {
+	t.Helper()
+	preview, err := PreviewDocument("local", modelID, input, settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return preview
+}
+
+func assertSourceRevision(t *testing.T, input []byte, got string) {
+	t.Helper()
+	sum := sha256.Sum256(input)
+	want := hex.EncodeToString(sum[:])
+	if got != want {
+		t.Fatalf("revision = %q, want SHA-256 %q", got, want)
+	}
+}
+
 func TestPreviewDocumentPreservesAllOtherBytes(t *testing.T) {
 	input := `# unrelated token: secret-value
 apiKeys: [secret-value]
@@ -23,28 +60,18 @@ models:
     cmd: other-server
 `
 	ctx, cache := int32(4096), int32(-1)
-	preview, err := PreviewDocument("local", "model-a", []byte(input), CommandSettings{ContextSize: &ctx, CacheRAM: &cache})
-	if err != nil {
-		t.Fatal(err)
-	}
+	preview := previewDocument(t, "model-a", []byte(input), CommandSettings{ContextSize: &ctx, CacheRAM: &cache})
 	expected := strings.Replace(input, "-c 8192 --cache-ram 1024", "-c 4096 --cache-ram -1", 1)
 	if string(preview.candidate) != expected {
 		t.Fatalf("configuration outside target changed: %q", preview.candidate)
 	}
-	sum := sha256.Sum256([]byte(input))
-	if preview.Revision != hex.EncodeToString(sum[:]) || preview.TargetID != "local" || preview.ModelID != "model-a" ||
+	assertSourceRevision(t, []byte(input), preview.Revision)
+	if preview.TargetID != "local" || preview.ModelID != "model-a" ||
 		len(preview.Changes) != 2 || preview.Changes[0] != (SettingChange{Setting: "context", Before: "8192", After: "4096"}) ||
 		preview.Changes[1] != (SettingChange{Setting: "cache_ram", Before: "1024", After: "-1"}) {
 		t.Fatalf("unexpected preview: %#v", preview)
 	}
-	public, err := json.Marshal(preview)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(public), "secret-value") || strings.Contains(string(public), "llama-server") ||
-		strings.Contains(string(public), "/models/") {
-		t.Fatalf("preview leaked configuration: %s", public)
-	}
+	assertNoSecretLeak(t, "preview", preview, "secret-value", "llama-server", "/models/")
 }
 
 func TestReadSettingsDocumentReportsOnlyExplicitTypedSettings(t *testing.T) {
@@ -53,10 +80,7 @@ func TestReadSettingsDocumentReportsOnlyExplicitTypedSettings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sum := sha256.Sum256(input)
-	if snapshot.Revision != hex.EncodeToString(sum[:]) {
-		t.Fatal("snapshot revision does not match source")
-	}
+	assertSourceRevision(t, input, snapshot.Revision)
 	result, err := json.Marshal(snapshot.Settings)
 	if err != nil {
 		t.Fatal(err)
@@ -64,14 +88,7 @@ func TestReadSettingsDocumentReportsOnlyExplicitTypedSettings(t *testing.T) {
 	if string(result) != `{"context_size":0,"fit":false,"fit_context":8192,"fit_target":120,"cache_ram":-1}` {
 		t.Fatalf("unexpected settings: %s", result)
 	}
-	public, err := json.Marshal(snapshot)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(public), "confidential") || strings.Contains(string(public), "/private/") ||
-		strings.Contains(string(public), "llama-server") {
-		t.Fatalf("snapshot leaked configuration: %s", public)
-	}
+	assertNoSecretLeak(t, "snapshot", snapshot, "confidential", "/private/", "llama-server")
 	empty, err := ReadSettingsDocument("local", "example", []byte("models: {example: {cmd: 'llama-server --port 8080'}}"))
 	if err != nil {
 		t.Fatal(err)
@@ -125,10 +142,7 @@ func TestPreviewDocumentResolvesFoldedMacrosButOnlyEditsModelLocalValues(t *test
 		"    cmd: >-\n" +
 		"      ${base} --ctx-size 8192 --cache-ram ${shared_cache}\n"
 	ctx := int32(16384)
-	preview, err := PreviewDocument("local", "model", []byte(input), CommandSettings{ContextSize: &ctx})
-	if err != nil {
-		t.Fatal(err)
-	}
+	preview := previewDocument(t, "model", []byte(input), CommandSettings{ContextSize: &ctx})
 	want := strings.Replace(input, "--ctx-size 8192", "--ctx-size 16384", 1)
 	if string(preview.candidate) != want {
 		t.Fatalf("candidate changed shared macro or unrelated YAML:\n%s", preview.candidate)
@@ -184,10 +198,7 @@ func TestPreviewDocumentPreservesMultilineFoldedCommandAndNestedMacros(t *testin
 		"      --cache-ram 4096\n" +
 		"      --model /models/example.gguf\n"
 	ctx := int32(16384)
-	preview, err := PreviewDocument("local", "model", []byte(input), CommandSettings{ContextSize: &ctx})
-	if err != nil {
-		t.Fatal(err)
-	}
+	preview := previewDocument(t, "model", []byte(input), CommandSettings{ContextSize: &ctx})
 	want := strings.Replace(input, "--ctx-size 8192", "--ctx-size 16384", 1)
 	if string(preview.candidate) != want {
 		t.Fatalf("multiline candidate changed unrelated scalar bytes:\n%s", preview.candidate)
@@ -202,10 +213,7 @@ func TestPreviewDocumentPreservesMultilineFoldedCommandAndNestedMacros(t *testin
 func TestPreviewDocumentPreservesUnrelatedAnchorsAndUnicode(t *testing.T) {
 	input := "shared: &shared {description: 'keep'}\nmodels: {mödél: {metadata: *shared, cmd: 'llama-server -c 16'}}\n"
 	ctx := int32(32)
-	got, err := PreviewDocument("local", "mödél", []byte(input), CommandSettings{ContextSize: &ctx})
-	if err != nil {
-		t.Fatal(err)
-	}
+	got := previewDocument(t, "mödél", []byte(input), CommandSettings{ContextSize: &ctx})
 	if string(got.candidate) != strings.Replace(input, "-c 16", "-c 32", 1) {
 		t.Fatalf("unexpected result: %q", got.candidate)
 	}
@@ -242,15 +250,9 @@ func TestPreviewDocumentRejectsUnsafeOrAmbiguousYAML(t *testing.T) {
 func TestPreviewDocumentBoundsAndBindsInput(t *testing.T) {
 	ctx := int32(32)
 	input := []byte("models: {model: {cmd: llama-server -c 16}}\n")
-	original, err := PreviewDocument("local", "model", input, CommandSettings{ContextSize: &ctx})
-	if err != nil {
-		t.Fatal(err)
-	}
+	original := previewDocument(t, "model", input, CommandSettings{ContextSize: &ctx})
 	changed := append(append([]byte(nil), input...), []byte("# external edit\n")...)
-	other, err := PreviewDocument("local", "model", changed, CommandSettings{ContextSize: &ctx})
-	if err != nil {
-		t.Fatal(err)
-	}
+	other := previewDocument(t, "model", changed, CommandSettings{ContextSize: &ctx})
 	if original.Revision == other.Revision {
 		t.Fatal("revision did not change")
 	}

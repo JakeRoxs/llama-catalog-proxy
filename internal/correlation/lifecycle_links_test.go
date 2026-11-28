@@ -26,6 +26,60 @@ func lifecycleLinksModel(backend, model, state string) LifecycleModel {
 	}
 }
 
+// linkOne links the identities against the report and returns the single
+// observation, failing the test on error or a non-singleton result. It
+// consolidates the repeated LinkCurrentLifecycle invocation, error check,
+// singleton length check, and observation extraction.
+func linkOne(t *testing.T, identities []ActivityModelIdentity, report LifecycleReport) ActivityLifecycleObservation {
+	t.Helper()
+	obs, err := LinkCurrentLifecycle(identities, report)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(obs) != 1 {
+		t.Fatalf("expected 1 observation, got %d", len(obs))
+	}
+	return obs[0]
+}
+
+// assertUnknown verifies that an observation reports unknown and is not
+// observed, with the given reason included in failure messages. It
+// consolidates the repeated unknown-state assertions across the absent,
+// ambiguous, duplicate, and ambiguous-with-canonical scenarios.
+func assertUnknown(t *testing.T, o *ActivityLifecycleObservation, reason string) {
+	t.Helper()
+	if o.CurrentState != aliasStateUnknown {
+		t.Fatalf("%s: current_state = %q, want unknown", reason, o.CurrentState)
+	}
+	if o.Observed {
+		t.Fatalf("%s: observed should be false", reason)
+	}
+}
+
+// exactIdentityReport returns an exactly-resolved identity (reported and
+// canonical ref both point to "canon") and a report containing a single
+// lifecycle model with the given name and state. It consolidates the common
+// exact-resolution fixture used by several tests.
+func exactIdentityReport(activityID, modelName, modelState string) ([]ActivityModelIdentity, LifecycleReport) {
+	canonRef, _ := ModelReference("backend", "canon")
+	identities := []ActivityModelIdentity{
+		{
+			BackendID:        "backend",
+			Epoch:            1,
+			ActivityID:       activityID,
+			ReportedModelRef: canonRef,
+			CanonicalRef:     canonRef,
+			State:            aliasStateExact,
+		},
+	}
+	report := LifecycleReport{
+		Models: []LifecycleModel{
+			lifecycleLinksModel("backend", modelName, modelState),
+		},
+	}
+	return identities, report
+}
+
 func TestLinkCurrentLifecycleExactResolutionLinksCanonicalRef(t *testing.T) {
 	canonRef, _ := ModelReference("backend", "canon")
 	aliasRef, _ := ModelReference("backend", "shortalias")
@@ -46,14 +100,7 @@ func TestLinkCurrentLifecycleExactResolutionLinksCanonicalRef(t *testing.T) {
 			lifecycleLinksModel("backend", "canon", lifecycleStateReady),
 		},
 	}
-	obs, err := LinkCurrentLifecycle(identities, report)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(obs) != 1 {
-		t.Fatalf("expected 1 observation, got %d", len(obs))
-	}
-	o := obs[0]
+	o := linkOne(t, identities, report)
 	assertExactResolutionCore(t, &o, canonRef, aliasRef)
 	assertExactResolutionAttribution(t, &o)
 }
@@ -61,33 +108,14 @@ func TestLinkCurrentLifecycleExactResolutionLinksCanonicalRef(t *testing.T) {
 func TestLinkCurrentLifecycleAbsentModelUnknownNotUnloaded(t *testing.T) {
 	canonRef, _ := ModelReference("backend", "canon")
 	identities := []ActivityModelIdentity{
-		{
-			BackendID:        "backend",
-			Epoch:            1,
-			ActivityID:       "act-1",
-			ReportedModelRef: canonRef,
-			CanonicalRef:     canonRef,
-			State:            aliasStateExact,
-		},
+		{BackendID: "backend", Epoch: 1, ActivityID: "act-1", ReportedModelRef: canonRef, CanonicalRef: canonRef, State: aliasStateExact},
 	}
 	// No lifecycle model for canon -> absent.
 	report := LifecycleReport{Models: []LifecycleModel{
 		lifecycleLinksModel("backend", "other", lifecycleStateReady),
 	}}
-	obs, err := LinkCurrentLifecycle(identities, report)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(obs) != 1 {
-		t.Fatalf("expected 1 observation, got %d", len(obs))
-	}
-	o := obs[0]
-	if o.CurrentState != aliasStateUnknown {
-		t.Fatalf("current_state = %q, want unknown (absent)", o.CurrentState)
-	}
-	if o.Observed {
-		t.Fatal("observed should be false for absent model")
-	}
+	o := linkOne(t, identities, report)
+	assertUnknown(t, &o, "absent")
 	if o.ObservedAt != nil {
 		t.Fatalf("observed_at should be nil for absent model, got %v", o.ObservedAt)
 	}
@@ -100,33 +128,15 @@ func TestLinkCurrentLifecycleAbsentModelUnknownNotUnloaded(t *testing.T) {
 func TestLinkCurrentLifecycleAmbiguousIdentityUnknown(t *testing.T) {
 	aliasRef, _ := ModelReference("backend", "alias1")
 	identities := []ActivityModelIdentity{
-		{
-			BackendID:        "backend",
-			Epoch:            1,
-			ActivityID:       "act-1",
-			ReportedModelRef: aliasRef,
-			State:            aliasStateAmbiguous,
-		},
+		{BackendID: "backend", Epoch: 1, ActivityID: "act-1", ReportedModelRef: aliasRef, State: aliasStateAmbiguous},
 	}
 	report := LifecycleReport{
 		Models: []LifecycleModel{
 			lifecycleLinksModel("backend", "canon", lifecycleStateReady),
 		},
 	}
-	obs, err := LinkCurrentLifecycle(identities, report)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(obs) != 1 {
-		t.Fatalf("expected 1 observation, got %d", len(obs))
-	}
-	o := obs[0]
-	if o.CurrentState != aliasStateUnknown {
-		t.Fatalf("current_state = %q, want unknown (ambiguous)", o.CurrentState)
-	}
-	if o.Observed {
-		t.Fatal("observed should be false for ambiguous identity")
-	}
+	o := linkOne(t, identities, report)
+	assertUnknown(t, &o, "ambiguous")
 	if o.CanonicalRef != "" {
 		t.Fatal("ambiguous identity must omit canonical_ref")
 	}
@@ -135,14 +145,7 @@ func TestLinkCurrentLifecycleAmbiguousIdentityUnknown(t *testing.T) {
 func TestLinkCurrentLifecycleDuplicateModelNoWinner(t *testing.T) {
 	canonRef, _ := ModelReference("backend", "canon")
 	identities := []ActivityModelIdentity{
-		{
-			BackendID:        "backend",
-			Epoch:            1,
-			ActivityID:       "act-1",
-			ReportedModelRef: canonRef,
-			CanonicalRef:     canonRef,
-			State:            aliasStateExact,
-		},
+		{BackendID: "backend", Epoch: 1, ActivityID: "act-1", ReportedModelRef: canonRef, CanonicalRef: canonRef, State: aliasStateExact},
 	}
 	// Two lifecycle rows with the same backend+epoch+ModelRef: duplicate, no
 	// winner.
@@ -152,20 +155,8 @@ func TestLinkCurrentLifecycleDuplicateModelNoWinner(t *testing.T) {
 			lifecycleLinksModel("backend", "canon", lifecycleStateStarting),
 		},
 	}
-	obs, err := LinkCurrentLifecycle(identities, report)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(obs) != 1 {
-		t.Fatalf("expected 1 observation, got %d", len(obs))
-	}
-	o := obs[0]
-	if o.CurrentState != aliasStateUnknown {
-		t.Fatalf("current_state = %q, want unknown (duplicate, no winner)", o.CurrentState)
-	}
-	if o.Observed {
-		t.Fatal("observed should be false for duplicate")
-	}
+	o := linkOne(t, identities, report)
+	assertUnknown(t, &o, "duplicate, no winner")
 }
 
 func TestLinkCurrentLifecycleCrossBackendAndEpochGuard(t *testing.T) {
@@ -323,23 +314,8 @@ func TestLinkCurrentLifecycleUnknownAndEmptyRef(t *testing.T) {
 }
 
 func TestLinkCurrentLifecycleObservedAtPointerToRow(t *testing.T) {
-	canonRef, _ := ModelReference("backend", "canon")
-	identities := []ActivityModelIdentity{
-		{BackendID: "backend", Epoch: 1, ActivityID: "a", ReportedModelRef: canonRef, CanonicalRef: canonRef, State: aliasStateExact},
-	}
-	report := LifecycleReport{
-		Models: []LifecycleModel{
-			lifecycleLinksModel("backend", "canon", lifecycleStateStarting),
-		},
-	}
-	obs, err := LinkCurrentLifecycle(identities, report)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(obs) != 1 {
-		t.Fatalf("expected 1 observation, got %d", len(obs))
-	}
-	o := obs[0]
+	identities, report := exactIdentityReport("a", "canon", lifecycleStateStarting)
+	o := linkOne(t, identities, report)
 	if o.CurrentState != lifecycleStateStarting {
 		t.Fatalf("current_state = %q, want starting", o.CurrentState)
 	}
@@ -354,23 +330,8 @@ func TestLinkCurrentLifecycleObservedAtPointerToRow(t *testing.T) {
 func TestLinkCurrentLifecycleNoEcho(t *testing.T) {
 	// The function must not echo the input back; it produces fresh
 	// observations. Verify no raw input is reflected beyond the fixed fields.
-	canonRef, _ := ModelReference("backend", "canon")
-	identities := []ActivityModelIdentity{
-		{BackendID: "backend", Epoch: 1, ActivityID: "a", ReportedModelRef: canonRef, CanonicalRef: canonRef, State: aliasStateExact},
-	}
-	report := LifecycleReport{
-		Models: []LifecycleModel{
-			lifecycleLinksModel("backend", "canon", lifecycleStateReady),
-		},
-	}
-	obs, err := LinkCurrentLifecycle(identities, report)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(obs) != 1 {
-		t.Fatalf("expected 1 observation, got %d", len(obs))
-	}
-	o := obs[0]
+	identities, report := exactIdentityReport("a", "canon", lifecycleStateReady)
+	o := linkOne(t, identities, report)
 	// Only fixed fields and opaque refs; no raw model ID, no source metadata
 	// echoed as state.
 	if o.StateAtActivity != activityLifecycleStateAtActivityUnknown {
@@ -429,27 +390,12 @@ func TestLinkCurrentLifecycleInvalidModelRefRejected(t *testing.T) {
 }
 
 func TestLinkCurrentLifecycleObservedAtIsolation(t *testing.T) {
-	canonRef, _ := ModelReference("backend", "canon")
 	newTime := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
 
 	// Input mutation after the call must not change the output.
 	{
-		identities := []ActivityModelIdentity{
-			{BackendID: "backend", Epoch: 1, ActivityID: "a", ReportedModelRef: canonRef, CanonicalRef: canonRef, State: aliasStateExact},
-		}
-		report := LifecycleReport{
-			Models: []LifecycleModel{
-				lifecycleLinksModel("backend", "canon", lifecycleStateReady),
-			},
-		}
-		obs, err := LinkCurrentLifecycle(identities, report)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(obs) != 1 {
-			t.Fatalf("expected 1 observation, got %d", len(obs))
-		}
-		o := obs[0]
+		identities, report := exactIdentityReport("a", "canon", lifecycleStateReady)
+		o := linkOne(t, identities, report)
 		if o.ObservedAt == nil || !o.ObservedAt.Equal(lifecycleLinksFixtureTime) {
 			t.Fatal("observed_at should point to fixture time")
 		}
@@ -461,22 +407,8 @@ func TestLinkCurrentLifecycleObservedAtIsolation(t *testing.T) {
 
 	// Output mutation after the call must not change the input report.
 	{
-		identities := []ActivityModelIdentity{
-			{BackendID: "backend", Epoch: 1, ActivityID: "a", ReportedModelRef: canonRef, CanonicalRef: canonRef, State: aliasStateExact},
-		}
-		report := LifecycleReport{
-			Models: []LifecycleModel{
-				lifecycleLinksModel("backend", "canon", lifecycleStateReady),
-			},
-		}
-		obs, err := LinkCurrentLifecycle(identities, report)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(obs) != 1 {
-			t.Fatalf("expected 1 observation, got %d", len(obs))
-		}
-		o := obs[0]
+		identities, report := exactIdentityReport("a", "canon", lifecycleStateReady)
+		o := linkOne(t, identities, report)
 		if o.ObservedAt != nil {
 			*o.ObservedAt = newTime
 		}
@@ -505,20 +437,8 @@ func TestLinkCurrentLifecycleUnknownIdentityWithCanonicalDoesNotMatch(t *testing
 			lifecycleLinksModel("backend", "canon", lifecycleStateReady),
 		},
 	}
-	obs, err := LinkCurrentLifecycle(identities, report)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(obs) != 1 {
-		t.Fatalf("expected 1 observation, got %d", len(obs))
-	}
-	o := obs[0]
-	if o.CurrentState != aliasStateUnknown {
-		t.Fatalf("current_state = %q, want unknown (ambiguous)", o.CurrentState)
-	}
-	if o.Observed {
-		t.Fatal("observed should be false for ambiguous identity")
-	}
+	o := linkOne(t, identities, report)
+	assertUnknown(t, &o, "ambiguous with canonical")
 	if o.CanonicalRef != "" {
 		t.Fatal("ambiguous identity with canonical ref must not attach it")
 	}
@@ -528,23 +448,8 @@ func TestLinkCurrentLifecycleUnknownIdentityWithCanonicalDoesNotMatch(t *testing
 }
 
 func TestLinkCurrentLifecycleStateAtActivityUnknownEvenReady(t *testing.T) {
-	canonRef, _ := ModelReference("backend", "canon")
-	identities := []ActivityModelIdentity{
-		{BackendID: "backend", Epoch: 1, ActivityID: "a", ReportedModelRef: canonRef, CanonicalRef: canonRef, State: aliasStateExact},
-	}
-	report := LifecycleReport{
-		Models: []LifecycleModel{
-			lifecycleLinksModel("backend", "canon", lifecycleStateReady),
-		},
-	}
-	obs, err := LinkCurrentLifecycle(identities, report)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(obs) != 1 {
-		t.Fatalf("expected 1 observation, got %d", len(obs))
-	}
-	o := obs[0]
+	identities, report := exactIdentityReport("a", "canon", lifecycleStateReady)
+	o := linkOne(t, identities, report)
 	if o.CurrentState != lifecycleStateReady {
 		t.Fatalf("current_state = %q, want ready", o.CurrentState)
 	}

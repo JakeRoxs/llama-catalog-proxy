@@ -31,19 +31,8 @@ func TestAdminPairingInvitationRequiresRoleAndCSRFAndNeverListsCode(t *testing.T
 	}
 	defer store.Close()
 	audit := newTestAuditStore(t, "node-a")
-	now := time.Now()
-	logger := discardLogger()
-	auth, err := newAdminAuth(&config.ManagementUIConfig{
-		IssuerURL: "https://identity.example", ClientID: "catalog", ClientSecret: strings.Repeat("c", 32),
-		RedirectURL: "https://catalog.example/admin/auth/callback",
-		RoleGroups:  map[string][]string{"view": {"viewers"}, "administer_federation": {"federation-admins"}},
-	}, logger, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	auth.sessions["view-session"] = adminSession{subject: "viewer", roles: []string{"view"}, csrf: "view-csrf", lastSeen: now, expiresAt: now.Add(time.Hour)}
-	auth.sessions["admin-session"] = adminSession{subject: "operator", roles: []string{"administer_federation"}, csrf: "admin-csrf", lastSeen: now, expiresAt: now.Add(time.Hour)}
-	reloader := &Reloader{logger: logger, adminAuth: auth, auditStore: audit}
+	reloader, auth := newAdminOperatorAuth(t, audit)
+	auth.sessions["view-session"] = adminSession{subject: "viewer", roles: []string{"view"}, csrf: "view-csrf", lastSeen: time.Now(), expiresAt: time.Now().Add(time.Hour)}
 	reloader.state.Store(&reloaderState{peer: &config.PeerConfig{NodeID: "node-a", FederationID: "lab.example"}, pairingStore: store, auditStore: audit})
 
 	post := func(session, csrf string) *httptest.ResponseRecorder {
@@ -165,71 +154,46 @@ func TestAdminCatalogReadGrantRequiresRoleCSRFAndPairedFingerprint(t *testing.T)
 	}
 	audit := newTestAuditStore(t, "node-a")
 	defer audit.Close()
-	logger := discardLogger()
-	adminAuth, err := newAdminAuth(&config.ManagementUIConfig{
-		IssuerURL: "https://identity.example", ClientID: "catalog", ClientSecret: strings.Repeat("c", 32),
-		RedirectURL: "https://catalog.example/admin/auth/callback",
-		RoleGroups:  map[string][]string{"view": {"viewers"}, "administer_federation": {"federation-admins"}},
-	}, logger, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	now := time.Now()
-	adminAuth.sessions["viewer-session"] = adminSession{subject: "viewer", roles: []string{"view"}, csrf: "viewer-csrf", lastSeen: now, expiresAt: now.Add(time.Hour)}
-	adminAuth.sessions["admin-session"] = adminSession{subject: "operator", roles: []string{"administer_federation"}, csrf: "admin-csrf", lastSeen: now, expiresAt: now.Add(time.Hour)}
-	reloader := &Reloader{logger: logger, adminAuth: adminAuth, auditStore: audit}
+	reloader, adminAuth := newAdminOperatorAuth(t, audit)
+	adminAuth.sessions["viewer-session"] = adminSession{subject: "viewer", roles: []string{"view"}, csrf: "viewer-csrf", lastSeen: time.Now(), expiresAt: time.Now().Add(time.Hour)}
 	reloader.state.Store(&reloaderState{
 		peer:         &config.PeerConfig{NodeID: "node-a", FederationID: "lab.example"},
 		pairingStore: members, catalogGrantStore: grants, auditStore: audit,
 	})
 
-	request := func(method, path, session, csrf, body string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(method, "https://catalog.example"+path, strings.NewReader(body))
-		req.AddCookie(&http.Cookie{Name: adminSessionCookie, Value: session})
-		if method != http.MethodGet {
-			req.Header.Set("Origin", "https://catalog.example")
-			req.Header.Set("Content-Type", "application/json")
-			if csrf != "" {
-				req.Header.Set(adminCSRFHeader, csrf)
-			}
-		}
-		response := httptest.NewRecorder()
-		reloader.ServeHTTP(response, req)
-		return response
-	}
 	base := adminPairingPath + "/catalog-grants"
 	inferenceBase := adminPairingPath + "/inference-grants"
-	assertCatalogReadGrantGating(t, request, base)
-	assertInferencePrerequisite(t, request, inferenceBase)
-	createCatalogReadGrant(t, request, base)
-	assertCatalogReadGrantListed(t, request, base)
-	createInferenceGrant(t, request, inferenceBase)
-	assertInferenceGrantListed(t, request, inferenceBase)
-	revokeInferenceGrant(t, request, inferenceBase)
-	revokeCatalogReadGrant(t, request, base)
-	assertCatalogReadGrantRevokedListed(t, request, base)
+	assertCatalogReadGrantGating(t, reloader, base)
+	assertInferencePrerequisite(t, reloader, inferenceBase)
+	createCatalogReadGrant(t, reloader, base)
+	assertCatalogReadGrantListed(t, reloader, base)
+	createInferenceGrant(t, reloader, inferenceBase)
+	assertInferenceGrantListed(t, reloader, inferenceBase)
+	revokeInferenceGrant(t, reloader, inferenceBase)
+	revokeCatalogReadGrant(t, reloader, base)
+	assertCatalogReadGrantRevokedListed(t, reloader, base)
 	assertCatalogGrantAuditEvents(t, audit)
 }
 
 // assertCatalogReadGrantGating enforces that a view-role session cannot create
 // catalog-read grants, that an admin session without a CSRF token is rejected,
 // and that a grant for an unpaired node conflicts.
-func assertCatalogReadGrantGating(t *testing.T, request func(method, path, session, csrf, body string) *httptest.ResponseRecorder, base string) {
-	if response := request(http.MethodPost, base, "viewer-session", "viewer-csrf", `{"node_id":"node-b"}`); response.Code != http.StatusForbidden {
+func assertCatalogReadGrantGating(t *testing.T, reloader *Reloader, base string) {
+	if response := sendAdminPairingRequest(reloader, http.MethodPost, base, "viewer-session", "viewer-csrf", `{"node_id":"node-b"}`); response.Code != http.StatusForbidden {
 		t.Fatalf("viewer grant status = %d", response.Code)
 	}
-	if response := request(http.MethodPost, base, "admin-session", "", `{"node_id":"node-b"}`); response.Code != http.StatusForbidden {
+	if response := sendAdminPairingRequest(reloader, http.MethodPost, base, "admin-session", "", `{"node_id":"node-b"}`); response.Code != http.StatusForbidden {
 		t.Fatalf("missing CSRF grant status = %d", response.Code)
 	}
-	if response := request(http.MethodPost, base, "admin-session", "admin-csrf", `{"node_id":"node-c"}`); response.Code != http.StatusConflict {
+	if response := sendAdminPairingRequest(reloader, http.MethodPost, base, "admin-session", "admin-csrf", `{"node_id":"node-c"}`); response.Code != http.StatusConflict {
 		t.Fatalf("unpaired grant status = %d %s", response.Code, response.Body.String())
 	}
 }
 
 // assertInferencePrerequisite asserts that creating a route-outgoing inference
 // grant is rejected with Conflict when no catalog-read grant exists for the node.
-func assertInferencePrerequisite(t *testing.T, request func(method, path, session, csrf, body string) *httptest.ResponseRecorder, inferenceBase string) {
-	if response := request(http.MethodPost, inferenceBase, "admin-session", "admin-csrf",
+func assertInferencePrerequisite(t *testing.T, reloader *Reloader, inferenceBase string) {
+	if response := sendAdminPairingRequest(reloader, http.MethodPost, inferenceBase, "admin-session", "admin-csrf",
 		`{"node_id":"node-b","allow_incoming_inference":false,"route_outgoing_inference":true}`); response.Code != http.StatusConflict {
 		t.Fatalf("route inference without catalog-read grant = %d %s", response.Code, response.Body.String())
 	}
@@ -237,8 +201,8 @@ func assertInferencePrerequisite(t *testing.T, request func(method, path, sessio
 
 // createCatalogReadGrant creates a catalog-read grant for node-b and asserts
 // 201 with the persisted fingerprint in the response body.
-func createCatalogReadGrant(t *testing.T, request func(method, path, session, csrf, body string) *httptest.ResponseRecorder, base string) {
-	created := request(http.MethodPost, base, "admin-session", "admin-csrf", `{"node_id":"node-b"}`)
+func createCatalogReadGrant(t *testing.T, reloader *Reloader, base string) {
+	created := sendAdminPairingRequest(reloader, http.MethodPost, base, "admin-session", "admin-csrf", `{"node_id":"node-b"}`)
 	if created.Code != http.StatusCreated || !strings.Contains(created.Body.String(), strings.Repeat("a", 64)) {
 		t.Fatalf("catalog grant create = %d %s", created.Code, created.Body.String())
 	}
@@ -246,8 +210,8 @@ func createCatalogReadGrant(t *testing.T, request func(method, path, session, cs
 
 // assertCatalogReadGrantListed asserts the catalog-read grant list returns 200
 // with current_fingerprint set.
-func assertCatalogReadGrantListed(t *testing.T, request func(method, path, session, csrf, body string) *httptest.ResponseRecorder, base string) {
-	listed := request(http.MethodGet, base, "admin-session", "", "")
+func assertCatalogReadGrantListed(t *testing.T, reloader *Reloader, base string) {
+	listed := sendAdminPairingRequest(reloader, http.MethodGet, base, "admin-session", "", "")
 	if listed.Code != http.StatusOK || !strings.Contains(listed.Body.String(), `"current_fingerprint":true`) {
 		t.Fatalf("catalog grant list = %d %s", listed.Code, listed.Body.String())
 	}
@@ -255,8 +219,8 @@ func assertCatalogReadGrantListed(t *testing.T, request func(method, path, sessi
 
 // createInferenceGrant creates an inference grant for node-b and asserts 201
 // with the routed fields in the response body.
-func createInferenceGrant(t *testing.T, request func(method, path, session, csrf, body string) *httptest.ResponseRecorder, inferenceBase string) {
-	created := request(http.MethodPost, inferenceBase, "admin-session", "admin-csrf",
+func createInferenceGrant(t *testing.T, reloader *Reloader, inferenceBase string) {
+	created := sendAdminPairingRequest(reloader, http.MethodPost, inferenceBase, "admin-session", "admin-csrf",
 		`{"node_id":"node-b","allow_incoming_inference":true,"route_outgoing_inference":true}`)
 	if created.Code != http.StatusCreated || !strings.Contains(created.Body.String(), `"allow_incoming_inference":true`) ||
 		!strings.Contains(created.Body.String(), `"route_outgoing_inference":true`) {
@@ -266,24 +230,24 @@ func createInferenceGrant(t *testing.T, request func(method, path, session, csrf
 
 // assertInferenceGrantListed asserts the inference grant list returns 200 with
 // current_fingerprint set.
-func assertInferenceGrantListed(t *testing.T, request func(method, path, session, csrf, body string) *httptest.ResponseRecorder, inferenceBase string) {
-	inferenceList := request(http.MethodGet, inferenceBase, "admin-session", "", "")
+func assertInferenceGrantListed(t *testing.T, reloader *Reloader, inferenceBase string) {
+	inferenceList := sendAdminPairingRequest(reloader, http.MethodGet, inferenceBase, "admin-session", "", "")
 	if inferenceList.Code != http.StatusOK || !strings.Contains(inferenceList.Body.String(), `"current_fingerprint":true`) {
 		t.Fatalf("inference grant list = %d %s", inferenceList.Code, inferenceList.Body.String())
 	}
 }
 
 // revokeInferenceGrant revokes the inference grant for node-b and asserts 204.
-func revokeInferenceGrant(t *testing.T, request func(method, path, session, csrf, body string) *httptest.ResponseRecorder, inferenceBase string) {
-	inferenceRevoke := request(http.MethodDelete, inferenceBase+"/node-b", "admin-session", "admin-csrf", "")
+func revokeInferenceGrant(t *testing.T, reloader *Reloader, inferenceBase string) {
+	inferenceRevoke := sendAdminPairingRequest(reloader, http.MethodDelete, inferenceBase+"/node-b", "admin-session", "admin-csrf", "")
 	if inferenceRevoke.Code != http.StatusNoContent {
 		t.Fatalf("inference grant revoke = %d %s", inferenceRevoke.Code, inferenceRevoke.Body.String())
 	}
 }
 
 // revokeCatalogReadGrant revokes the catalog-read grant for node-b and asserts 204.
-func revokeCatalogReadGrant(t *testing.T, request func(method, path, session, csrf, body string) *httptest.ResponseRecorder, base string) {
-	revoked := request(http.MethodDelete, base+"/node-b", "admin-session", "admin-csrf", "")
+func revokeCatalogReadGrant(t *testing.T, reloader *Reloader, base string) {
+	revoked := sendAdminPairingRequest(reloader, http.MethodDelete, base+"/node-b", "admin-session", "admin-csrf", "")
 	if revoked.Code != http.StatusNoContent {
 		t.Fatalf("catalog grant revoke = %d %s", revoked.Code, revoked.Body.String())
 	}
@@ -291,8 +255,8 @@ func revokeCatalogReadGrant(t *testing.T, request func(method, path, session, cs
 
 // assertCatalogReadGrantRevokedListed asserts the catalog-read grant list is
 // empty after revocation.
-func assertCatalogReadGrantRevokedListed(t *testing.T, request func(method, path, session, csrf, body string) *httptest.ResponseRecorder, base string) {
-	listed := request(http.MethodGet, base, "admin-session", "", "")
+func assertCatalogReadGrantRevokedListed(t *testing.T, reloader *Reloader, base string) {
+	listed := sendAdminPairingRequest(reloader, http.MethodGet, base, "admin-session", "", "")
 	if listed.Code != http.StatusOK || !strings.Contains(listed.Body.String(), `"grants":[]`) {
 		t.Fatalf("revoked catalog grant list = %d %s", listed.Code, listed.Body.String())
 	}
@@ -364,16 +328,7 @@ func TestPairingJoinUsesOneTimeInvitationAndPersistsBothMemberships(t *testing.T
 	server.StartTLS()
 	defer server.Close()
 
-	logger := discardLogger()
-	auth, err := newAdminAuth(&config.ManagementUIConfig{
-		IssuerURL: "https://identity.example", ClientID: "catalog", ClientSecret: strings.Repeat("c", 32),
-		RedirectURL: "https://catalog.example/admin/auth/callback", RoleGroups: map[string][]string{"administer_federation": {"federation-admins"}},
-	}, logger, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	auth.sessions["admin-session"] = adminSession{subject: "operator", roles: []string{"administer_federation"}, csrf: "admin-csrf", lastSeen: time.Now(), expiresAt: time.Now().Add(time.Hour)}
-	joining := &Reloader{logger: logger, adminAuth: auth, auditStore: joiningAudit}
+	joining, _ := newAdminOperatorAuth(t, joiningAudit)
 	joiningState := &reloaderState{
 		peer:        &config.PeerConfig{NodeID: "node-b", FederationID: "lab.example"},
 		certificate: &joiningCertificate, peerClientCAs: roots, peerClientCRLs: crls, pairingStore: joiningStore, auditStore: joiningAudit,
@@ -601,20 +556,7 @@ func TestServeAdminPairing404AndInvalidRequest(t *testing.T) {
 	}
 	defer store.Close()
 	audit := newTestAuditStore(t, "node-a")
-	logger := discardLogger()
-	auth, err := newAdminAuth(&config.ManagementUIConfig{
-		IssuerURL:    "https://identity.example",
-		ClientID:     "catalog",
-		ClientSecret: strings.Repeat("c", 32),
-		RedirectURL:  "https://catalog.example/admin/auth/callback",
-		RoleGroups:   map[string][]string{"administer_federation": {"federation-admins"}},
-	}, logger, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	now := time.Now()
-	auth.sessions["admin-session"] = adminSession{subject: "operator", roles: []string{"administer_federation"}, csrf: "admin-csrf", lastSeen: now, expiresAt: now.Add(time.Hour)}
-	reloader := &Reloader{logger: logger, adminAuth: auth, auditStore: audit}
+	reloader, _ := newAdminOperatorAuth(t, audit)
 	reloader.state.Store(&reloaderState{
 		peer:         &config.PeerConfig{NodeID: "node-a", FederationID: "lab.example"},
 		pairingStore: store,
@@ -687,20 +629,7 @@ func TestAdminPairingInvalidPayloadAndContentType(t *testing.T) {
 		t.Fatal(err)
 	}
 	audit := newTestAuditStore(t, "node-a")
-	logger := discardLogger()
-	auth, err := newAdminAuth(&config.ManagementUIConfig{
-		IssuerURL:    "https://identity.example",
-		ClientID:     "catalog",
-		ClientSecret: strings.Repeat("c", 32),
-		RedirectURL:  "https://catalog.example/admin/auth/callback",
-		RoleGroups:   map[string][]string{"administer_federation": {"federation-admins"}},
-	}, logger, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	now := time.Now()
-	auth.sessions["admin-session"] = adminSession{subject: "operator", roles: []string{"administer_federation"}, csrf: "admin-csrf", lastSeen: now, expiresAt: now.Add(time.Hour)}
-	reloader := &Reloader{logger: logger, adminAuth: auth, auditStore: audit}
+	reloader, _ := newAdminOperatorAuth(t, audit)
 	reloader.state.Store(&reloaderState{
 		peer:         &config.PeerConfig{NodeID: "node-a", FederationID: "lab.example"},
 		pairingStore: store,
@@ -781,16 +710,7 @@ type adminPairingStatusCase struct {
 }
 
 func sendAdminPairingTestRequest(reloader *Reloader, method, path, body string) *httptest.ResponseRecorder {
-	req := httptest.NewRequest(method, "https://catalog.example"+path, strings.NewReader(body))
-	req.AddCookie(&http.Cookie{Name: adminSessionCookie, Value: "admin-session"})
-	if method != http.MethodGet {
-		req.Header.Set("Origin", "https://catalog.example")
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set(adminCSRFHeader, "admin-csrf")
-	}
-	response := httptest.NewRecorder()
-	reloader.ServeHTTP(response, req)
-	return response
+	return sendAdminPairingRequest(reloader, method, path, "admin-session", "admin-csrf", body)
 }
 
 func assertAdminPairingStatusCases(t *testing.T, reloader *Reloader, expected int, cases ...adminPairingStatusCase) {
@@ -803,10 +723,11 @@ func assertAdminPairingStatusCases(t *testing.T, reloader *Reloader, expected in
 	}
 }
 
-// TestAdminPairingStoreUnavailable covers nil state, unavailable stores, and a
-// stopped reloader across read, create, and revoke routes.
-func TestAdminPairingStoreUnavailable(t *testing.T) {
-	audit := newTestAuditStore(t, "node-a")
+// newAdminOperatorAuth creates the standard admin auth with an operator admin
+// session and returns the reloader and auth. The caller owns the returned audit
+// store and should close it.
+func newAdminOperatorAuth(t *testing.T, audit *auditlog.Store) (*Reloader, *adminAuth) {
+	t.Helper()
 	logger := discardLogger()
 	auth, err := newAdminAuth(&config.ManagementUIConfig{
 		IssuerURL:    "https://identity.example",
@@ -821,6 +742,32 @@ func TestAdminPairingStoreUnavailable(t *testing.T) {
 	now := time.Now()
 	auth.sessions["admin-session"] = adminSession{subject: "operator", roles: []string{"administer_federation"}, csrf: "admin-csrf", lastSeen: now, expiresAt: now.Add(time.Hour)}
 	reloader := &Reloader{logger: logger, adminAuth: auth, auditStore: audit}
+	return reloader, auth
+}
+
+// sendAdminPairingRequest sends an admin-pairing request with the given session
+// and CSRF token through the reloader, setting Origin and Content-Type headers
+// for non-GET methods.
+func sendAdminPairingRequest(reloader *Reloader, method, path, session, csrf, body string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, "https://catalog.example"+path, strings.NewReader(body))
+	req.AddCookie(&http.Cookie{Name: adminSessionCookie, Value: session})
+	if method != http.MethodGet {
+		req.Header.Set("Origin", "https://catalog.example")
+		req.Header.Set("Content-Type", "application/json")
+		if csrf != "" {
+			req.Header.Set(adminCSRFHeader, csrf)
+		}
+	}
+	response := httptest.NewRecorder()
+	reloader.ServeHTTP(response, req)
+	return response
+}
+
+// TestAdminPairingStoreUnavailable covers nil state, unavailable stores, and a
+// stopped reloader across read, create, and revoke routes.
+func TestAdminPairingStoreUnavailable(t *testing.T) {
+	audit := newTestAuditStore(t, "node-a")
+	reloader, _ := newAdminOperatorAuth(t, audit)
 
 	// Nil state: every store-dependent handler returns 503.
 	reloader.state.Store(nil)
@@ -884,20 +831,7 @@ func TestRevokeNonExistentGrant(t *testing.T) {
 	}
 	defer grants.Close()
 	audit := newTestAuditStore(t, "node-a")
-	logger := discardLogger()
-	auth, err := newAdminAuth(&config.ManagementUIConfig{
-		IssuerURL:    "https://identity.example",
-		ClientID:     "catalog",
-		ClientSecret: strings.Repeat("c", 32),
-		RedirectURL:  "https://catalog.example/admin/auth/callback",
-		RoleGroups:   map[string][]string{"administer_federation": {"federation-admins"}},
-	}, logger, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	now := time.Now()
-	auth.sessions["admin-session"] = adminSession{subject: "operator", roles: []string{"administer_federation"}, csrf: "admin-csrf", lastSeen: now, expiresAt: now.Add(time.Hour)}
-	reloader := &Reloader{logger: logger, adminAuth: auth, auditStore: audit}
+	reloader, _ := newAdminOperatorAuth(t, audit)
 	reloader.state.Store(&reloaderState{
 		peer:              &config.PeerConfig{NodeID: "node-a", FederationID: "lab.example"},
 		pairingStore:      members,
@@ -906,48 +840,33 @@ func TestRevokeNonExistentGrant(t *testing.T) {
 		auditStore:        audit,
 	})
 
-	request := func(method, path, session, csrf, body string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(method, "https://catalog.example"+path, strings.NewReader(body))
-		req.AddCookie(&http.Cookie{Name: adminSessionCookie, Value: session})
-		if method != http.MethodGet {
-			req.Header.Set("Origin", "https://catalog.example")
-			req.Header.Set("Content-Type", "application/json")
-			if csrf != "" {
-				req.Header.Set(adminCSRFHeader, csrf)
-			}
-		}
-		response := httptest.NewRecorder()
-		reloader.ServeHTTP(response, req)
-		return response
-	}
-
 	// Revoke catalog grant for non-existent node -> 404.
-	if response := request(http.MethodDelete, "/admin/api/v1/federation/catalog-grants/nonexistent", "admin-session", "admin-csrf", ""); response.Code != http.StatusNotFound {
+	if response := sendAdminPairingRequest(reloader, http.MethodDelete, "/admin/api/v1/federation/catalog-grants/nonexistent", "admin-session", "admin-csrf", ""); response.Code != http.StatusNotFound {
 		t.Fatalf("revoke nonexistent catalog grant status = %d", response.Code)
 	}
 
 	// Revoke inference grant for non-existent node -> 404.
-	if response := request(http.MethodDelete, "/admin/api/v1/federation/inference-grants/nonexistent", "admin-session", "admin-csrf", ""); response.Code != http.StatusNotFound {
+	if response := sendAdminPairingRequest(reloader, http.MethodDelete, "/admin/api/v1/federation/inference-grants/nonexistent", "admin-session", "admin-csrf", ""); response.Code != http.StatusNotFound {
 		t.Fatalf("revoke nonexistent inference grant status = %d", response.Code)
 	}
 
 	// Remove member that does not exist -> 404.
-	if response := request(http.MethodDelete, "/admin/api/v1/federation/members/nonexistent", "admin-session", "admin-csrf", ""); response.Code != http.StatusNotFound {
+	if response := sendAdminPairingRequest(reloader, http.MethodDelete, "/admin/api/v1/federation/members/nonexistent", "admin-session", "admin-csrf", ""); response.Code != http.StatusNotFound {
 		t.Fatalf("remove nonexistent member status = %d", response.Code)
 	}
 
 	// Remove invitation that does not exist -> 404.
-	if response := request(http.MethodDelete, "/admin/api/v1/federation/invitations/nonexistent", "admin-session", "admin-csrf", ""); response.Code != http.StatusNotFound {
+	if response := sendAdminPairingRequest(reloader, http.MethodDelete, "/admin/api/v1/federation/invitations/nonexistent", "admin-session", "admin-csrf", ""); response.Code != http.StatusNotFound {
 		t.Fatalf("remove nonexistent invitation status = %d", response.Code)
 	}
 
 	// Revoke owner grant with invalid ID -> 400.
-	if response := request(http.MethodDelete, "/admin/api/v1/federation/grants/invalid-id", "admin-session", "admin-csrf", ""); response.Code != http.StatusBadRequest {
+	if response := sendAdminPairingRequest(reloader, http.MethodDelete, "/admin/api/v1/federation/grants/invalid-id", "admin-session", "admin-csrf", ""); response.Code != http.StatusBadRequest {
 		t.Fatalf("revoke invalid owner grant ID status = %d", response.Code)
 	}
 
 	// Revoke owner grant for non-existent grant -> 404.
-	if response := request(http.MethodDelete, "/admin/api/v1/federation/grants/"+strings.Repeat("a", 32), "admin-session", "admin-csrf", ""); response.Code != http.StatusNotFound {
+	if response := sendAdminPairingRequest(reloader, http.MethodDelete, "/admin/api/v1/federation/grants/"+strings.Repeat("a", 32), "admin-session", "admin-csrf", ""); response.Code != http.StatusNotFound {
 		t.Fatalf("revoke nonexistent owner grant status = %d body=%q", response.Code, response.Body.String())
 	}
 }
@@ -965,20 +884,7 @@ func TestDuplicateInvitationRejected(t *testing.T) {
 	}
 	defer store.Close()
 	audit := newTestAuditStore(t, "node-a")
-	logger := discardLogger()
-	auth, err := newAdminAuth(&config.ManagementUIConfig{
-		IssuerURL:    "https://identity.example",
-		ClientID:     "catalog",
-		ClientSecret: strings.Repeat("c", 32),
-		RedirectURL:  "https://catalog.example/admin/auth/callback",
-		RoleGroups:   map[string][]string{"administer_federation": {"federation-admins"}},
-	}, logger, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	now := time.Now()
-	auth.sessions["admin-session"] = adminSession{subject: "operator", roles: []string{"administer_federation"}, csrf: "admin-csrf", lastSeen: now, expiresAt: now.Add(time.Hour)}
-	reloader := &Reloader{logger: logger, adminAuth: auth, auditStore: audit}
+	reloader, _ := newAdminOperatorAuth(t, audit)
 	reloader.state.Store(&reloaderState{
 		peer:         &config.PeerConfig{NodeID: "node-a", FederationID: "lab.example"},
 		pairingStore: store,

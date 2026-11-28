@@ -27,9 +27,9 @@ func TestQueryPageSinglePageNeedsNoEntropy(t *testing.T) {
 	c := newTestCorrelator(t)
 	c.entropyReader = entropyFailingReader{}
 	c.RegisterRequest("req", "backend", "", fixtureTime)
-	page, err := c.QueryPage(QueryFilter{}, PageRequest{Limit: 2})
-	if err != nil || len(page.Records) != 1 || page.Cursor != "" {
-		t.Fatalf("single page = %#v, error=%v", page, err)
+	page := queryPage(t, c, QueryFilter{}, PageRequest{Limit: 2})
+	if len(page.Records) != 1 || page.Cursor != "" {
+		t.Fatalf("single page = %#v", page)
 	}
 }
 
@@ -65,16 +65,10 @@ func newTestCorrelatorWithClock(t *testing.T, clock Clock) *Correlator {
 
 func TestQueryPageBasicPagination(t *testing.T) {
 	c := newTestCorrelator(t)
-
-	for i := 0; i < 5; i++ {
-		c.RegisterRequest(fmt.Sprintf("req-%d", i), "backend-A", "model-1", fixtureTime.Add(time.Duration(i)*time.Minute))
-	}
+	registerNRequests(t, c, 5, "req")
 
 	// First page.
-	resp, err := c.QueryPage(QueryFilter{}, PageRequest{Limit: 2})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	resp := queryPage(t, c, QueryFilter{}, PageRequest{Limit: 2})
 	if len(resp.Records) != 2 {
 		t.Fatalf("expected 2 records on first page, got %d", len(resp.Records))
 	}
@@ -89,10 +83,7 @@ func TestQueryPageBasicPagination(t *testing.T) {
 	}
 
 	// Second page.
-	resp2, err := c.QueryPage(QueryFilter{}, PageRequest{Cursor: resp.Cursor, Limit: 2})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	resp2 := queryPage(t, c, QueryFilter{}, PageRequest{Cursor: resp.Cursor, Limit: 2})
 	if len(resp2.Records) != 2 {
 		t.Fatalf("expected 2 records on second page, got %d", len(resp2.Records))
 	}
@@ -104,10 +95,7 @@ func TestQueryPageBasicPagination(t *testing.T) {
 	}
 
 	// Third (last) page.
-	resp3, err := c.QueryPage(QueryFilter{}, PageRequest{Cursor: resp2.Cursor, Limit: 2})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	resp3 := queryPage(t, c, QueryFilter{}, PageRequest{Cursor: resp2.Cursor, Limit: 2})
 	if len(resp3.Records) != 1 {
 		t.Fatalf("expected 1 record on last page, got %d", len(resp3.Records))
 	}
@@ -123,15 +111,9 @@ func TestQueryPageBasicPagination(t *testing.T) {
 
 func TestQueryPageDefaultLimit(t *testing.T) {
 	c := newTestCorrelator(t)
+	registerNRequests(t, c, 3, "req")
 
-	for i := 0; i < 3; i++ {
-		c.RegisterRequest(fmt.Sprintf("req-%d", i), "backend-A", "model-1", fixtureTime.Add(time.Duration(i)*time.Minute))
-	}
-
-	resp, err := c.QueryPage(QueryFilter{}, PageRequest{})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	resp := queryPage(t, c, QueryFilter{}, PageRequest{})
 	if len(resp.Records) != 3 {
 		t.Fatalf("expected 3 records with default limit, got %d", len(resp.Records))
 	}
@@ -149,10 +131,7 @@ func TestQueryPageTieTimestamps(t *testing.T) {
 	c.RegisterRequest("req-a", "backend-A", "model-1", fixtureTime)
 	c.RegisterRequest("req-c", "backend-A", "model-1", fixtureTime)
 
-	resp, err := c.QueryPage(QueryFilter{}, PageRequest{Limit: 2})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	resp := queryPage(t, c, QueryFilter{}, PageRequest{Limit: 2})
 	if len(resp.Records) != 2 {
 		t.Fatalf("expected 2 records, got %d", len(resp.Records))
 	}
@@ -173,10 +152,7 @@ func TestQueryPageBackdatedTimestamps(t *testing.T) {
 	c.RegisterRequest("req-late", "backend-A", "model-1", fixtureTime.Add(10*time.Minute))
 	c.RegisterRequest("req-early", "backend-A", "model-1", fixtureTime)
 
-	resp, err := c.QueryPage(QueryFilter{}, PageRequest{})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	resp := queryPage(t, c, QueryFilter{}, PageRequest{})
 	if len(resp.Records) != 2 {
 		t.Fatalf("expected 2 records, got %d", len(resp.Records))
 	}
@@ -198,10 +174,7 @@ func TestQueryPageSnapshotFrozenOnUpdate(t *testing.T) {
 	c.CorrelateActivity("act-1", "req-1", fixtureTime.Add(time.Minute), map[string]any{"completion_tokens": 5})
 
 	// Small limit to get a non-empty cursor.
-	resp, err := c.QueryPage(QueryFilter{}, PageRequest{Limit: 1})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	resp := queryPage(t, c, QueryFilter{}, PageRequest{Limit: 1})
 	if len(resp.Records) != 1 {
 		t.Fatalf("expected 1 record, got %d", len(resp.Records))
 	}
@@ -217,10 +190,7 @@ func TestQueryPageSnapshotFrozenOnUpdate(t *testing.T) {
 	c.CompleteRequest("req-1", time.Second, "completed")
 
 	// Snapshot should still reflect the pre-update state.
-	resp2, err := c.QueryPage(QueryFilter{}, PageRequest{Cursor: resp.Cursor, Limit: 1})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	resp2 := queryPage(t, c, QueryFilter{}, PageRequest{Cursor: resp.Cursor, Limit: 1})
 	if len(resp2.Records) != 1 {
 		t.Fatalf("expected 1 record on resumed page, got %d", len(resp2.Records))
 	}
@@ -239,15 +209,9 @@ func TestQueryPageSnapshotFrozenOnUpdate(t *testing.T) {
 
 func TestQueryPagePrimaryEvictionDoesNotAffectSnapshot(t *testing.T) {
 	c := newTestCorrelatorWithRetention(t, 10, 0, 0)
+	registerNRequests(t, c, 5, "req")
 
-	for i := 0; i < 5; i++ {
-		c.RegisterRequest(fmt.Sprintf("req-%d", i), "backend-A", "model-1", fixtureTime.Add(time.Duration(i)*time.Minute))
-	}
-
-	resp, err := c.QueryPage(QueryFilter{}, PageRequest{Limit: 2})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	resp := queryPage(t, c, QueryFilter{}, PageRequest{Limit: 2})
 	if len(resp.Records) != 2 {
 		t.Fatalf("expected 2 records, got %d", len(resp.Records))
 	}
@@ -256,10 +220,7 @@ func TestQueryPagePrimaryEvictionDoesNotAffectSnapshot(t *testing.T) {
 	c.WithRetention(2, 0, 0)
 
 	// Snapshot should still return the same records.
-	resp2, err := c.QueryPage(QueryFilter{}, PageRequest{Cursor: resp.Cursor, Limit: 2})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	resp2 := queryPage(t, c, QueryFilter{}, PageRequest{Cursor: resp.Cursor, Limit: 2})
 	if len(resp2.Records) != 2 {
 		t.Fatalf("expected 2 records after primary eviction, got %d", len(resp2.Records))
 	}
@@ -274,10 +235,7 @@ func TestQueryPageEmptyLastPage(t *testing.T) {
 
 	c.RegisterRequest("req-1", "backend-A", "model-1", fixtureTime)
 
-	resp, err := c.QueryPage(QueryFilter{}, PageRequest{Limit: 2})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	resp := queryPage(t, c, QueryFilter{}, PageRequest{Limit: 2})
 	if len(resp.Records) != 1 {
 		t.Fatalf("expected 1 record, got %d", len(resp.Records))
 	}
@@ -298,10 +256,7 @@ func TestQueryPageExpiredCursor(t *testing.T) {
 	c.RegisterRequest("req-2", "backend-A", "model-1", fixtureTime.Add(time.Minute))
 
 	// Small limit to get a non-empty cursor.
-	resp, err := c.QueryPage(QueryFilter{}, PageRequest{Limit: 1})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	resp := queryPage(t, c, QueryFilter{}, PageRequest{Limit: 1})
 	if len(resp.Records) != 1 {
 		t.Fatalf("expected 1 record, got %d", len(resp.Records))
 	}
@@ -313,6 +268,7 @@ func TestQueryPageExpiredCursor(t *testing.T) {
 	clock.Advance(c.snapshotTTL + time.Second)
 
 	// Resume with expired cursor -> stable error.
+	var err error
 	_, err = c.QueryPage(QueryFilter{}, PageRequest{Cursor: resp.Cursor, Limit: 1})
 	if err != nil {
 		if !errors.Is(err, ErrSnapshotExpired) {
@@ -329,17 +285,12 @@ func TestQueryPageEvictedCursorV2(t *testing.T) {
 	c.snapshotSizeCap = 0
 
 	// Register 3 records.
-	for i := 0; i < 3; i++ {
-		c.RegisterRequest(fmt.Sprintf("req-%d", i), "backend-A", "model-1", fixtureTime.Add(time.Duration(i)*time.Minute))
-	}
+	registerNRequests(t, c, 3, "req")
 
 	// Create one snapshot with multiple pages (Limit: 1).
 	var firstCursor string
 	for i := 0; i < 3; i++ {
-		resp, err := c.QueryPage(QueryFilter{}, PageRequest{Limit: 1})
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
+		resp := queryPage(t, c, QueryFilter{}, PageRequest{Limit: 1})
 		if len(resp.Records) != 1 {
 			t.Fatalf("expected 1 record, got %d", len(resp.Records))
 		}
@@ -357,17 +308,10 @@ func TestQueryPageEvictedCursorV2(t *testing.T) {
 
 	// Create a second snapshot to evict the first due to count cap.
 	c.RegisterRequest("req-extra", "backend-A", "model-1", fixtureTime.Add(3*time.Minute))
-	_, _ = c.QueryPage(QueryFilter{}, PageRequest{Limit: 1})
+	queryPage(t, c, QueryFilter{}, PageRequest{Limit: 1})
 
 	// First cursor should be evicted due to count cap.
-	_, err := c.QueryPage(QueryFilter{}, PageRequest{Cursor: firstCursor, Limit: 1})
-	if err != nil {
-		if !errors.Is(err, ErrSnapshotNotFound) {
-			t.Fatalf("expected ErrSnapshotNotFound for evicted cursor, got %v", err)
-		}
-	} else {
-		t.Fatal("expected ErrSnapshotNotFound for evicted cursor, got nil error")
-	}
+	assertSnapshotNotFound(t, c, "evicted cursor", QueryFilter{}, PageRequest{Cursor: firstCursor, Limit: 1})
 	assertSizeConsistent(t, c)
 }
 
@@ -379,10 +323,7 @@ func TestQueryPageFilterChangeDoesNotAffectSnapshot(t *testing.T) {
 	c.RegisterRequest("req-3", "backend-B", "model-2", fixtureTime.Add(2*time.Minute))
 
 	// Snapshot with backend-A filter, small limit for multi-page.
-	resp, err := c.QueryPage(QueryFilter{BackendID: "backend-A"}, PageRequest{Limit: 1})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	resp := queryPage(t, c, QueryFilter{BackendID: "backend-A"}, PageRequest{Limit: 1})
 	if len(resp.Records) != 1 {
 		t.Fatalf("expected 1 record, got %d", len(resp.Records))
 	}
@@ -397,10 +338,7 @@ func TestQueryPageFilterChangeDoesNotAffectSnapshot(t *testing.T) {
 	c.RegisterRequest("req-4", "backend-A", "model-1", fixtureTime.Add(3*time.Minute))
 
 	// Snapshot should still only contain req-2 and req-1 (frozen at creation).
-	resp2, err := c.QueryPage(QueryFilter{BackendID: "backend-A"}, PageRequest{Cursor: resp.Cursor, Limit: 1})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	resp2 := queryPage(t, c, QueryFilter{BackendID: "backend-A"}, PageRequest{Cursor: resp.Cursor, Limit: 1})
 	if len(resp2.Records) != 1 {
 		t.Fatalf("expected 1 record after filter change, got %d", len(resp2.Records))
 	}
@@ -418,10 +356,7 @@ func TestQueryPageWrongStore(t *testing.T) {
 	c1.RegisterRequest("req-2", "backend-A", "model-1", fixtureTime.Add(time.Minute))
 
 	// Get a non-empty cursor from c1.
-	resp, err := c1.QueryPage(QueryFilter{}, PageRequest{Limit: 1})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	resp := queryPage(t, c1, QueryFilter{}, PageRequest{Limit: 1})
 	if len(resp.Records) != 1 {
 		t.Fatalf("expected 1 record, got %d", len(resp.Records))
 	}
@@ -430,14 +365,7 @@ func TestQueryPageWrongStore(t *testing.T) {
 	}
 
 	// Use c1's cursor with c2 -> cross-store rejection.
-	_, err = c2.QueryPage(QueryFilter{}, PageRequest{Cursor: resp.Cursor, Limit: 1})
-	if err != nil {
-		if !errors.Is(err, ErrSnapshotNotFound) {
-			t.Fatalf("expected ErrSnapshotNotFound for cross-store cursor, got %v", err)
-		}
-	} else {
-		t.Fatal("expected ErrSnapshotNotFound for cross-store cursor, got nil error")
-	}
+	assertSnapshotNotFound(t, c2, "cross-store cursor", QueryFilter{}, PageRequest{Cursor: resp.Cursor, Limit: 1})
 }
 
 func TestQueryPageMalformedCursor(t *testing.T) {
@@ -473,14 +401,7 @@ func TestQueryPageOverlongCursor(t *testing.T) {
 
 	// Construct a cursor that is overlong.
 	overlong := strings.Repeat("x", 300) + ":0"
-	_, err := c.QueryPage(QueryFilter{}, PageRequest{Cursor: overlong, Limit: 1})
-	if err != nil {
-		if !errors.Is(err, ErrSnapshotNotFound) {
-			t.Fatalf("expected ErrSnapshotNotFound for overlong cursor, got %v", err)
-		}
-	} else {
-		t.Fatal("expected ErrSnapshotNotFound for overlong cursor, got nil error")
-	}
+	assertSnapshotNotFound(t, c, "overlong cursor", QueryFilter{}, PageRequest{Cursor: overlong, Limit: 1})
 }
 
 func TestQueryPageCaps(t *testing.T) {
@@ -515,24 +436,14 @@ func TestQueryPageCaps(t *testing.T) {
 
 	// The oldest cursor should now be evicted.
 	if len(cursors) > 0 {
-		_, err := c.QueryPage(QueryFilter{}, PageRequest{Cursor: cursors[0], Limit: 1})
-		if err != nil {
-			if !errors.Is(err, ErrSnapshotNotFound) {
-				t.Fatalf("expected ErrSnapshotNotFound for evicted cursor, got %v", err)
-			}
-		} else {
-			t.Fatal("expected ErrSnapshotNotFound for evicted cursor, got nil error")
-		}
+		assertSnapshotNotFound(t, c, "evicted cursor", QueryFilter{}, PageRequest{Cursor: cursors[0], Limit: 1})
 	}
 	assertSizeConsistent(t, c)
 }
 
 func TestQueryPageConcurrentUse(t *testing.T) {
 	c := newTestCorrelator(t)
-
-	for i := 0; i < 20; i++ {
-		c.RegisterRequest(fmt.Sprintf("req-%d", i), "backend-A", "model-1", fixtureTime.Add(time.Duration(i)*time.Minute))
-	}
+	registerNRequests(t, c, 20, "req")
 
 	done := make(chan error, 20)
 	for i := 0; i < 20; i++ {
@@ -565,10 +476,7 @@ func TestQueryPageConcurrentCursorUse(t *testing.T) {
 	c.RegisterRequest("req-2", "backend-A", "model-1", fixtureTime.Add(time.Minute))
 	c.RegisterRequest("req-3", "backend-A", "model-1", fixtureTime.Add(2*time.Minute))
 
-	resp, err := c.QueryPage(QueryFilter{}, PageRequest{Limit: 1})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	resp := queryPage(t, c, QueryFilter{}, PageRequest{Limit: 1})
 	if len(resp.Records) != 1 {
 		t.Fatalf("expected 1 record, got %d", len(resp.Records))
 	}
@@ -604,10 +512,7 @@ func TestQueryPageDefensiveCopies(t *testing.T) {
 	c.RegisterRequest("req-1", "backend-A", "model-1", fixtureTime)
 	c.CorrelateActivity("act-1", "req-1", fixtureTime.Add(time.Minute), map[string]any{"completion_tokens": 5})
 
-	resp, err := c.QueryPage(QueryFilter{}, PageRequest{})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	resp := queryPage(t, c, QueryFilter{}, PageRequest{})
 	if len(resp.Records) != 1 {
 		t.Fatalf("expected 1 record, got %d", len(resp.Records))
 	}
@@ -620,10 +525,7 @@ func TestQueryPageDefensiveCopies(t *testing.T) {
 	r.ActivityID = "mutated"
 
 	// Verify internal state and snapshot are unaffected.
-	resp2, err := c.QueryPage(QueryFilter{}, PageRequest{Cursor: resp.Cursor})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	resp2 := queryPage(t, c, QueryFilter{}, PageRequest{Cursor: resp.Cursor})
 	if len(resp2.Records) != 1 {
 		t.Fatalf("expected 1 record, got %d", len(resp2.Records))
 	}
@@ -657,10 +559,7 @@ func TestQueryPageNoFreeTextRetention(t *testing.T) {
 		"finish_reason":     "stop",
 	})
 
-	resp, err := c.QueryPage(QueryFilter{}, PageRequest{})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	resp := queryPage(t, c, QueryFilter{}, PageRequest{})
 	if len(resp.Records) != 1 {
 		t.Fatalf("expected 1 record, got %d", len(resp.Records))
 	}
@@ -684,16 +583,10 @@ func TestQueryPageNoFreeTextRetention(t *testing.T) {
 
 func TestQueryPageLimitClamping(t *testing.T) {
 	c := newTestCorrelator(t)
-
-	for i := 0; i < 3; i++ {
-		c.RegisterRequest(fmt.Sprintf("req-%d", i), "backend-A", "model-1", fixtureTime.Add(time.Duration(i)*time.Minute))
-	}
+	registerNRequests(t, c, 3, "req")
 
 	// Limit larger than max should be capped.
-	resp, err := c.QueryPage(QueryFilter{}, PageRequest{Limit: 9999})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	resp := queryPage(t, c, QueryFilter{}, PageRequest{Limit: 9999})
 	if len(resp.Records) != 3 {
 		t.Fatalf("expected 3 records with large limit, got %d", len(resp.Records))
 	}
@@ -702,10 +595,7 @@ func TestQueryPageLimitClamping(t *testing.T) {
 	}
 
 	// Limit 0 should default to defaultQueryLimit.
-	resp, err = c.QueryPage(QueryFilter{}, PageRequest{Limit: 0})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	resp = queryPage(t, c, QueryFilter{}, PageRequest{Limit: 0})
 	if len(resp.Records) != 3 {
 		t.Fatalf("expected 3 records with limit 0, got %d", len(resp.Records))
 	}
@@ -720,10 +610,7 @@ func TestQueryPageFilter(t *testing.T) {
 	c.RegisterRequest("req-3", "backend-A", "model-1", fixtureTime.Add(2*time.Minute))
 
 	// Filter by backend.
-	resp, err := c.QueryPage(QueryFilter{BackendID: "backend-A"}, PageRequest{Limit: 1})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	resp := queryPage(t, c, QueryFilter{BackendID: "backend-A"}, PageRequest{Limit: 1})
 	if len(resp.Records) != 1 {
 		t.Fatalf("expected 1 record, got %d", len(resp.Records))
 	}
@@ -732,10 +619,7 @@ func TestQueryPageFilter(t *testing.T) {
 	}
 
 	// Resume: should get req-1.
-	resp2, err := c.QueryPage(QueryFilter{BackendID: "backend-A"}, PageRequest{Cursor: resp.Cursor, Limit: 1})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	resp2 := queryPage(t, c, QueryFilter{BackendID: "backend-A"}, PageRequest{Cursor: resp.Cursor, Limit: 1})
 	if len(resp2.Records) != 1 {
 		t.Fatalf("expected 1 record on resume, got %d", len(resp2.Records))
 	}
@@ -762,10 +646,7 @@ func TestQueryPageTimeRangeFilter(t *testing.T) {
 	c.RegisterRequest("req-3", "backend-A", "model-3", t3)
 
 	// Time range filter.
-	resp, err := c.QueryPage(QueryFilter{TimeStart: t1, TimeEnd: t2}, PageRequest{Limit: 1})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	resp := queryPage(t, c, QueryFilter{TimeStart: t1, TimeEnd: t2}, PageRequest{Limit: 1})
 	if len(resp.Records) != 1 {
 		t.Fatalf("expected 1 record, got %d", len(resp.Records))
 	}
@@ -787,15 +668,9 @@ func (entropyFailingReader) Read(p []byte) (int, error) {
 // cursor invalidates the HMAC and is rejected.
 func TestQueryPageTamperedOffset(t *testing.T) {
 	c := newTestCorrelator(t)
+	registerNRequests(t, c, 3, "req")
 
-	for i := 0; i < 3; i++ {
-		c.RegisterRequest(fmt.Sprintf("req-%d", i), "backend-A", "model-1", fixtureTime.Add(time.Duration(i)*time.Minute))
-	}
-
-	resp, err := c.QueryPage(QueryFilter{}, PageRequest{Limit: 1})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	resp := queryPage(t, c, QueryFilter{}, PageRequest{Limit: 1})
 	if len(resp.Records) != 1 {
 		t.Fatalf("expected 1 record, got %d", len(resp.Records))
 	}
@@ -805,14 +680,7 @@ func TestQueryPageTamperedOffset(t *testing.T) {
 
 	// Tamper with the offset in the cursor.
 	tampered := resp.Cursor + "X"
-	_, err = c.QueryPage(QueryFilter{}, PageRequest{Cursor: tampered, Limit: 1})
-	if err != nil {
-		if !errors.Is(err, ErrSnapshotNotFound) {
-			t.Fatalf("expected ErrSnapshotNotFound for tampered cursor, got %v", err)
-		}
-	} else {
-		t.Fatal("expected ErrSnapshotNotFound for tampered cursor, got nil error")
-	}
+	assertSnapshotNotFound(t, c, "tampered cursor", QueryFilter{}, PageRequest{Cursor: tampered, Limit: 1})
 	assertSizeConsistent(t, c)
 }
 
@@ -826,10 +694,7 @@ func TestQueryPageChangedFilterOnResume(t *testing.T) {
 	c.RegisterRequest("req-3", "backend-B", "model-2", fixtureTime.Add(2*time.Minute))
 
 	// Snapshot with backend-A filter (2 records -> non-empty cursor).
-	resp, err := c.QueryPage(QueryFilter{BackendID: "backend-A"}, PageRequest{Limit: 1})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	resp := queryPage(t, c, QueryFilter{BackendID: "backend-A"}, PageRequest{Limit: 1})
 	if len(resp.Records) != 1 {
 		t.Fatalf("expected 1 record, got %d", len(resp.Records))
 	}
@@ -838,14 +703,7 @@ func TestQueryPageChangedFilterOnResume(t *testing.T) {
 	}
 
 	// Resume with a different filter -> rejected.
-	_, err = c.QueryPage(QueryFilter{BackendID: "backend-B"}, PageRequest{Cursor: resp.Cursor, Limit: 1})
-	if err != nil {
-		if !errors.Is(err, ErrSnapshotNotFound) {
-			t.Fatalf("expected ErrSnapshotNotFound for changed filter, got %v", err)
-		}
-	} else {
-		t.Fatal("expected ErrSnapshotNotFound for changed filter, got nil error")
-	}
+	assertSnapshotNotFound(t, c, "changed filter", QueryFilter{BackendID: "backend-B"}, PageRequest{Cursor: resp.Cursor, Limit: 1})
 	assertSizeConsistent(t, c)
 }
 
@@ -853,29 +711,16 @@ func TestQueryPageChangedFilterOnResume(t *testing.T) {
 // limit on resume is rejected.
 func TestQueryPageChangedLimitOnResume(t *testing.T) {
 	c := newTestCorrelator(t)
-
-	for i := 0; i < 3; i++ {
-		c.RegisterRequest(fmt.Sprintf("req-%d", i), "backend-A", "model-1", fixtureTime.Add(time.Duration(i)*time.Minute))
-	}
+	registerNRequests(t, c, 3, "req")
 
 	// Snapshot with Limit: 1.
-	resp, err := c.QueryPage(QueryFilter{}, PageRequest{Limit: 1})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	resp := queryPage(t, c, QueryFilter{}, PageRequest{Limit: 1})
 	if len(resp.Records) != 1 {
 		t.Fatalf("expected 1 record, got %d", len(resp.Records))
 	}
 
 	// Resume with a different limit -> rejected.
-	_, err = c.QueryPage(QueryFilter{}, PageRequest{Cursor: resp.Cursor, Limit: 2})
-	if err != nil {
-		if !errors.Is(err, ErrSnapshotNotFound) {
-			t.Fatalf("expected ErrSnapshotNotFound for changed limit, got %v", err)
-		}
-	} else {
-		t.Fatal("expected ErrSnapshotNotFound for changed limit, got nil error")
-	}
+	assertSnapshotNotFound(t, c, "changed limit", QueryFilter{}, PageRequest{Cursor: resp.Cursor, Limit: 2})
 	assertSizeConsistent(t, c)
 }
 
@@ -904,9 +749,7 @@ func TestQueryPageEntropyFailure(t *testing.T) {
 func TestQueryPageOversizeSnapshot(t *testing.T) {
 	c := newTestCorrelator(t)
 	c.snapshotPageCap = 1 // only 1 record per snapshot
-
-	c.RegisterRequest("req-1", "backend-A", "model-1", fixtureTime)
-	c.RegisterRequest("req-2", "backend-A", "model-1", fixtureTime.Add(time.Minute))
+	registerNRequests(t, c, 2, "req")
 
 	_, err := c.QueryPage(QueryFilter{}, PageRequest{})
 	if err != nil {
@@ -924,15 +767,9 @@ func TestQueryPageOversizeSnapshot(t *testing.T) {
 // entropy, and that no cursor is produced.
 func TestQueryPageOnePageStoresNoSnapshot(t *testing.T) {
 	c := newTestCorrelator(t)
+	registerNRequests(t, c, 3, "req")
 
-	for i := 0; i < 3; i++ {
-		c.RegisterRequest(fmt.Sprintf("req-%d", i), "backend-A", "model-1", fixtureTime.Add(time.Duration(i)*time.Minute))
-	}
-
-	resp, err := c.QueryPage(QueryFilter{}, PageRequest{Limit: 50})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	resp := queryPage(t, c, QueryFilter{}, PageRequest{Limit: 50})
 	if len(resp.Records) != 3 {
 		t.Fatalf("expected 3 records, got %d", len(resp.Records))
 	}
@@ -966,15 +803,9 @@ func forgeCursor(t *testing.T, cursor string, region [2]int) string {
 // a valid cursor invalidates the HMAC and is rejected.
 func TestQueryPageForgedOffset(t *testing.T) {
 	c := newTestCorrelator(t)
+	registerNRequests(t, c, 3, "req")
 
-	for i := 0; i < 3; i++ {
-		c.RegisterRequest(fmt.Sprintf("req-%d", i), "backend-A", "model-1", fixtureTime.Add(time.Duration(i)*time.Minute))
-	}
-
-	resp, err := c.QueryPage(QueryFilter{}, PageRequest{Limit: 1})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	resp := queryPage(t, c, QueryFilter{}, PageRequest{Limit: 1})
 	if len(resp.Records) != 1 {
 		t.Fatalf("expected 1 record, got %d", len(resp.Records))
 	}
@@ -984,29 +815,16 @@ func TestQueryPageForgedOffset(t *testing.T) {
 
 	// Flip a byte inside the offset region (bytes 16:24 of the payload).
 	forged := forgeCursor(t, resp.Cursor, [2]int{16, 20})
-	_, err = c.QueryPage(QueryFilter{}, PageRequest{Cursor: forged, Limit: 1})
-	if err != nil {
-		if !errors.Is(err, ErrSnapshotNotFound) {
-			t.Fatalf("expected ErrSnapshotNotFound for forged offset, got %v", err)
-		}
-		return
-	}
-	t.Fatal("expected ErrSnapshotNotFound for forged offset, got nil error")
+	assertSnapshotNotFound(t, c, "forged offset", QueryFilter{}, PageRequest{Cursor: forged, Limit: 1})
 }
 
 // TestQueryPageForgedID verifies that tampering with the snapshot ID bytes of
 // a valid cursor invalidates the HMAC and is rejected.
 func TestQueryPageForgedID(t *testing.T) {
 	c := newTestCorrelator(t)
+	registerNRequests(t, c, 3, "req")
 
-	for i := 0; i < 3; i++ {
-		c.RegisterRequest(fmt.Sprintf("req-%d", i), "backend-A", "model-1", fixtureTime.Add(time.Duration(i)*time.Minute))
-	}
-
-	resp, err := c.QueryPage(QueryFilter{}, PageRequest{Limit: 1})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	resp := queryPage(t, c, QueryFilter{}, PageRequest{Limit: 1})
 	if len(resp.Records) != 1 {
 		t.Fatalf("expected 1 record, got %d", len(resp.Records))
 	}
@@ -1016,14 +834,7 @@ func TestQueryPageForgedID(t *testing.T) {
 
 	// Flip a byte inside the random ID region (bytes 0:16 of the payload).
 	forged := forgeCursor(t, resp.Cursor, [2]int{0, 8})
-	_, err = c.QueryPage(QueryFilter{}, PageRequest{Cursor: forged, Limit: 1})
-	if err != nil {
-		if !errors.Is(err, ErrSnapshotNotFound) {
-			t.Fatalf("expected ErrSnapshotNotFound for forged ID, got %v", err)
-		}
-		return
-	}
-	t.Fatal("expected ErrSnapshotNotFound for forged ID, got nil error")
+	assertSnapshotNotFound(t, c, "forged ID", QueryFilter{}, PageRequest{Cursor: forged, Limit: 1})
 }
 
 // TestQueryPageExpiredExactBoundary verifies that a snapshot expires exactly
@@ -1037,10 +848,7 @@ func TestQueryPageExpiredExactBoundary(t *testing.T) {
 	c.RegisterRequest("req-1", "backend-A", "model-1", fixtureTime)
 	c.RegisterRequest("req-2", "backend-A", "model-1", fixtureTime.Add(time.Minute))
 
-	resp, err := c.QueryPage(QueryFilter{}, PageRequest{Limit: 1})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	resp := queryPage(t, c, QueryFilter{}, PageRequest{Limit: 1})
 	if len(resp.Records) != 1 {
 		t.Fatalf("expected 1 record, got %d", len(resp.Records))
 	}
@@ -1051,6 +859,7 @@ func TestQueryPageExpiredExactBoundary(t *testing.T) {
 	// Advance clock by exactly the TTL: the boundary instant is expired.
 	clock.Advance(c.snapshotTTL)
 
+	var err error
 	_, err = c.QueryPage(QueryFilter{}, PageRequest{Cursor: resp.Cursor, Limit: 1})
 	if err != nil {
 		if !errors.Is(err, ErrSnapshotExpired) {
@@ -1069,14 +878,7 @@ func TestQueryPageFilterOversized(t *testing.T) {
 	c.RegisterRequest("req-1", "backend-A", "model-1", fixtureTime)
 
 	oversized := QueryFilter{ModelID: strings.Repeat("a", 257)}
-	_, err := c.QueryPage(oversized, PageRequest{})
-	if err != nil {
-		if !errors.Is(err, ErrSnapshotNotFound) {
-			t.Fatalf("expected ErrSnapshotNotFound for oversized filter, got %v", err)
-		}
-		return
-	}
-	t.Fatal("expected ErrSnapshotNotFound for oversized filter, got nil error")
+	assertSnapshotNotFound(t, c, "oversized filter", oversized, PageRequest{})
 	assertSizeConsistent(t, c)
 }
 
@@ -1088,14 +890,7 @@ func TestQueryPageFilterInvalidUTF8(t *testing.T) {
 	c.RegisterRequest("req-1", "backend-A", "model-1", fixtureTime)
 
 	invalidUTF8 := QueryFilter{ModelID: "\xff\xfe"}
-	_, err := c.QueryPage(invalidUTF8, PageRequest{})
-	if err != nil {
-		if !errors.Is(err, ErrSnapshotNotFound) {
-			t.Fatalf("expected ErrSnapshotNotFound for invalid UTF8 filter, got %v", err)
-		}
-		return
-	}
-	t.Fatal("expected ErrSnapshotNotFound for invalid UTF8 filter, got nil error")
+	assertSnapshotNotFound(t, c, "invalid UTF8 filter", invalidUTF8, PageRequest{})
 	assertSizeConsistent(t, c)
 }
 
@@ -1112,10 +907,7 @@ func TestQueryPageIDCollisionNoOverwrite(t *testing.T) {
 	c.RegisterRequest("req-2", "backend-A", "model-1", fixtureTime.Add(time.Minute))
 
 	// First page: a multi-page snapshot is stored with the fixed ID.
-	resp1, err := c.QueryPage(QueryFilter{}, PageRequest{Limit: 1})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	resp1 := queryPage(t, c, QueryFilter{}, PageRequest{Limit: 1})
 	if len(resp1.Records) != 1 {
 		t.Fatalf("expected 1 record, got %d", len(resp1.Records))
 	}
@@ -1131,6 +923,7 @@ func TestQueryPageIDCollisionNoOverwrite(t *testing.T) {
 	// snapshot. It must not overwrite or misaccount it.
 	c.RegisterRequest("req-3", "backend-A", "model-1", fixtureTime.Add(2*time.Minute))
 	c.RegisterRequest("req-4", "backend-A", "model-1", fixtureTime.Add(3*time.Minute))
+	var err error
 	_, err = c.QueryPage(QueryFilter{}, PageRequest{Limit: 1})
 	if err != nil {
 		if !errors.Is(err, ErrSnapshotEntropy) {
@@ -1145,10 +938,7 @@ func TestQueryPageIDCollisionNoOverwrite(t *testing.T) {
 	}
 
 	// The original snapshot is still intact and resumable.
-	resp2, err := c.QueryPage(QueryFilter{}, PageRequest{Cursor: resp1.Cursor, Limit: 1})
-	if err != nil {
-		t.Fatalf("unexpected error on resume: %v", err)
-	}
+	resp2 := queryPage(t, c, QueryFilter{}, PageRequest{Cursor: resp1.Cursor, Limit: 1})
 	if len(resp2.Records) != 1 {
 		t.Fatalf("expected 1 record on resume, got %d", len(resp2.Records))
 	}
@@ -1186,10 +976,7 @@ func TestQueryPageCursorZeroID(t *testing.T) {
 	c.RegisterRequest("req-2", "backend-A", "model-1", fixtureTime.Add(time.Minute))
 
 	// Multi-page snapshot stored with the zero ID.
-	resp1, err := c.QueryPage(QueryFilter{}, PageRequest{Limit: 1})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	resp1 := queryPage(t, c, QueryFilter{}, PageRequest{Limit: 1})
 	if len(resp1.Records) != 1 {
 		t.Fatalf("expected 1 record, got %d", len(resp1.Records))
 	}
@@ -1201,10 +988,7 @@ func TestQueryPageCursorZeroID(t *testing.T) {
 	}
 
 	// Resume with the zero-ID cursor.
-	resp2, err := c.QueryPage(QueryFilter{}, PageRequest{Cursor: resp1.Cursor, Limit: 1})
-	if err != nil {
-		t.Fatalf("unexpected error on resume: %v", err)
-	}
+	resp2 := queryPage(t, c, QueryFilter{}, PageRequest{Cursor: resp1.Cursor, Limit: 1})
 	if len(resp2.Records) != 1 {
 		t.Fatalf("expected 1 record on resume, got %d", len(resp2.Records))
 	}
@@ -1235,4 +1019,32 @@ func querySinglePage(t *testing.T, c *Correlator) string {
 		t.Fatalf("expected 1 record, got %d", len(resp.Records))
 	}
 	return resp.Cursor
+}
+
+// queryPage queries a page and fails the test on any unexpected error,
+// returning the response. It collapses the repeated error-check boilerplate
+// that appears across the pagination tests.
+func queryPage(t *testing.T, c *Correlator, filter QueryFilter, req PageRequest) PageResponse {
+	t.Helper()
+	resp, err := c.QueryPage(filter, req)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	return resp
+}
+
+// assertSnapshotNotFound asserts that resuming or querying with the given
+// cursor is rejected with ErrSnapshotNotFound (expired, evicted, forged,
+// malformed, or cross-store cursor). The `what` label preserves the test's
+// intent in failure messages.
+func assertSnapshotNotFound(t *testing.T, c *Correlator, what string, filter QueryFilter, req PageRequest) {
+	t.Helper()
+	_, err := c.QueryPage(filter, req)
+	if err != nil {
+		if !errors.Is(err, ErrSnapshotNotFound) {
+			t.Fatalf("expected ErrSnapshotNotFound for %s, got %v", what, err)
+		}
+		return
+	}
+	t.Fatalf("expected ErrSnapshotNotFound for %s, got nil error", what)
 }

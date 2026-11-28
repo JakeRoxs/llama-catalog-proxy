@@ -437,6 +437,31 @@ func assertProposalValidated(t *testing.T, h tlsProposalHarness, proposal *model
 	}
 }
 
+// newProposalRequestFixture builds a delegated apply fixture with the proposal
+// loaded and the settings request marshaled. The peer proposal rejection and
+// recheck tests share this identical fixture setup; extracting it keeps the
+// distinct test logic (invalid requests vs. revocation/cancellation rechecks)
+// intact while removing the duplicated boilerplate.
+func newProposalRequestFixture(t *testing.T) (delegatedApplyFixture, []byte) {
+	t.Helper()
+	f := newDelegatedApplyFixture(t)
+	f.r.logger = discardLogger()
+	f.r.peerSlots = make(chan struct{}, 1)
+	proposal, err := modelconfig.LoadDelegatedProposal(f.proposals, f.input.ProposalID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := delegatedSettingsRequest{
+		Owner: proposal.Owner, Backend: proposal.BackendID, Model: proposal.Proposal.ModelID,
+		Revision: proposal.Proposal.Revision, Settings: proposal.Proposal.Settings,
+	}
+	data, err := json.Marshal(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return f, data
+}
+
 func TestForwardDelegatedProposalRecoveryAcrossTLS(t *testing.T) {
 	owner := newDelegatedApplyFixture(t)
 	owner.r.peerSlots = make(chan struct{}, 1)
@@ -489,21 +514,7 @@ func TestForwardDelegatedProposalRecoveryAcrossTLS(t *testing.T) {
 }
 
 func TestPeerDelegatedProposalRejectsInvalidRequests(t *testing.T) {
-	f := newDelegatedApplyFixture(t)
-	f.r.logger = discardLogger()
-	f.r.peerSlots = make(chan struct{}, 1)
-	proposal, err := modelconfig.LoadDelegatedProposal(f.proposals, f.input.ProposalID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	input := delegatedSettingsRequest{
-		Owner: proposal.Owner, Backend: proposal.BackendID, Model: proposal.Proposal.ModelID,
-		Revision: proposal.Proposal.Revision, Settings: proposal.Proposal.Settings,
-	}
-	data, err := json.Marshal(input)
-	if err != nil {
-		t.Fatal(err)
-	}
+	f, data := newProposalRequestFixture(t)
 	for _, tt := range []struct {
 		name   string
 		method string
@@ -576,21 +587,7 @@ func TestPeerDelegatedProposalRechecksAfterBodyRead(t *testing.T) {
 // Delayed body synchronization, cancel/revoke sequence, lifecycle locking, the release channel,
 // the response status, and the persisted-proposal assertion are preserved exactly.
 func verifyPeerDelegatedProposalRechecksAfterBodyRead(t *testing.T, change string) {
-	f := newDelegatedApplyFixture(t)
-	f.r.logger = discardLogger()
-	f.r.peerSlots = make(chan struct{}, 1)
-	proposal, err := modelconfig.LoadDelegatedProposal(f.proposals, f.input.ProposalID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	input := delegatedSettingsRequest{
-		Owner: proposal.Owner, Backend: proposal.BackendID, Model: proposal.Proposal.ModelID,
-		Revision: proposal.Proposal.Revision, Settings: proposal.Proposal.Settings,
-	}
-	data, err := json.Marshal(input)
-	if err != nil {
-		t.Fatal(err)
-	}
+	f, data := newProposalRequestFixture(t)
 	body := &delayedReviewBody{
 		reader: strings.NewReader(string(data)), started: make(chan struct{}), release: make(chan struct{}),
 	}

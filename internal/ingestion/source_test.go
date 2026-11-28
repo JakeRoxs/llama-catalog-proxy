@@ -6,6 +6,21 @@ import (
 	"testing"
 )
 
+// expectErr verifies the error expectation for a subtest.
+// It returns true when the subtest should stop because an error was expected and occurred.
+func expectErr(t *testing.T, fn string, wantErr bool, err error) bool {
+	if wantErr {
+		if err == nil {
+			t.Fatalf("%s(...) = ..., %v; want error", fn, err)
+		}
+		return true
+	}
+	if err != nil {
+		t.Fatalf("%s(...) = ..., %v; want no error", fn, err)
+	}
+	return false
+}
+
 func TestParseSource(t *testing.T) {
 	want := Source{Repository: "Owner/model-gguf", Filename: "model.Q4_K_M.gguf", Revision: "revision-1"}
 	for _, input := range []SourceInput{
@@ -104,14 +119,8 @@ func TestParseSourceURLScheme(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			owner, repository, filename, revision, err := parseSourceURLScheme(tt.parsed, tt.parts, tt.input)
-			if tt.wantErr {
-				if err == nil {
-					t.Fatalf("parseSourceURLScheme(%v, %v, %+v) = %q/%q/%q/%q, %v; want error", tt.parsed.Scheme, tt.parts, tt.input, owner, repository, filename, revision, err)
-				}
+			if expectErr(t, "parseSourceURLScheme", tt.wantErr, err) {
 				return
-			}
-			if err != nil {
-				t.Fatalf("parseSourceURLScheme(%v, %v, %+v) = %q/%q/%q/%q, %v; want no error", tt.parsed.Scheme, tt.parts, tt.input, owner, repository, filename, revision, err)
 			}
 			got := Source{Repository: owner + "/" + repository, Filename: filename, Revision: revision}
 			if got != tt.want {
@@ -163,14 +172,8 @@ func TestParseHuggingFaceURL(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			owner, repository, filename, revision, err := parseHuggingFaceURL(tt.parts, tt.input)
-			if tt.wantErr {
-				if err == nil {
-					t.Fatalf("parseHuggingFaceURL(%v, %+v) = %q/%q/%q/%q, %v; want error", tt.parts, tt.input, owner, repository, filename, revision, err)
-				}
+			if expectErr(t, "parseHuggingFaceURL", tt.wantErr, err) {
 				return
-			}
-			if err != nil {
-				t.Fatalf("parseHuggingFaceURL(%v, %+v) = %q/%q/%q/%q, %v; want no error", tt.parts, tt.input, owner, repository, filename, revision, err)
 			}
 			got := Source{Repository: owner + "/" + repository, Filename: filename, Revision: revision}
 			if got != tt.want {
@@ -232,14 +235,8 @@ func TestValidateSourceComponents(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			err := validateSourceComponents(tt.owner, tt.repository, tt.filename, tt.revision)
-			if tt.wantErr {
-				if err == nil {
-					t.Fatalf("validateSourceComponents(%q, %q, %q, %q) = %v; want error", tt.owner, tt.repository, tt.filename, tt.revision, err)
-				}
+			if expectErr(t, "validateSourceComponents", tt.wantErr, err) {
 				return
-			}
-			if err != nil {
-				t.Fatalf("validateSourceComponents(%q, %q, %q, %q) = %v; want no error", tt.owner, tt.repository, tt.filename, tt.revision, err)
 			}
 		})
 	}

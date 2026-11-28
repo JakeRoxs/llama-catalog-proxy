@@ -21,15 +21,9 @@ import (
 var gpuFixtureTime = time.Date(2026, 11, 11, 10, 0, 0, 0, time.UTC)
 
 func TestGPUUnavailableIsNotCompleteCoverage(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	report := gpuCollectSingleBackend(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
-	}))
-	defer server.Close()
-	c := NewGPUCollector(map[string]config.Backend{"backend": {URL: server.URL, Diagnostics: "llama_swap"}})
-	report, err := c.Collect(context.Background(), 1)
-	if err != nil {
-		t.Fatal(err)
-	}
+	})
 	if report.Coverage != "unknown" || len(report.Samples) != 0 {
 		t.Fatalf("unavailable data reported as complete: coverage=%s, samples=%d", report.Coverage, len(report.Samples))
 	}
@@ -330,6 +324,50 @@ func assertUnknownStateNoSamples(t *testing.T, report GPUReport, detail string) 
 	}
 }
 
+// gpuCollectSingleBackend sets up a single enabled backend whose /api/performance
+// server uses the given handler, collects at epoch 1, and returns the report.
+// It fails the test on any collection error. The server is closed when the
+// helper returns; the caller does not need to defer server.Close().
+func gpuCollectSingleBackend(t *testing.T, handler http.HandlerFunc) GPUReport {
+	t.Helper()
+	server := httptest.NewServer(handler)
+	defer server.Close()
+	c := newTestGPUCollector(t, map[string]config.Backend{
+		"backend": {URL: server.URL, Diagnostics: "llama_swap"},
+	})
+	report, err := c.Collect(context.Background(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return report
+}
+
+// gpuAssertBackendState asserts the backend state and HTTP status for the given
+// backend ID. It is used by tests that verify both the state and the status
+// code returned by a non-200 response.
+func gpuAssertBackendState(t *testing.T, report GPUReport, backendID, wantState string, wantStatus int) {
+	t.Helper()
+	st := report.BackendStates[backendID]
+	if st.State != wantState {
+		t.Fatalf("backend %s state = %q, want %q", backendID, st.State, wantState)
+	}
+	if st.HTTPStatus != wantStatus {
+		t.Fatalf("backend %s http_status = %d, want %d", backendID, st.HTTPStatus, wantStatus)
+	}
+}
+
+// gpuAssertUnknownPartial asserts that the backend reports unknown state with
+// no samples and partial coverage, preserving a context-specific detail in the
+// fatal message. It combines the repeated assertUnknownStateNoSamples +
+// coverage==partial pattern across missing-field and malformed-body tests.
+func gpuAssertUnknownPartial(t *testing.T, report GPUReport, detail string) {
+	t.Helper()
+	assertUnknownStateNoSamples(t, report, detail)
+	if report.BackendStates["backend"].Coverage != "partial" {
+		t.Fatalf("coverage = %q, want partial", report.BackendStates["backend"].Coverage)
+	}
+}
+
 func TestGpuConstructionMakesNoRequestsAndSkipsDisabledBackends(t *testing.T) {
 	var count atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -380,7 +418,7 @@ func TestCollectValidatesEpoch(t *testing.T) {
 }
 
 func TestCollectSourceRealSchemaAndUnits(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	report := gpuCollectSingleBackend(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet || r.URL.Path != "/api/performance" {
 			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
 		}
@@ -388,16 +426,7 @@ func TestCollectSourceRealSchemaAndUnits(t *testing.T) {
 		fmt.Fprint(w, gpuPageBody(t, true,
 			gpuStatEntry(0, "NVIDIA GPU", 42.5, 30.0, 2048, 8192),
 		))
-	}))
-	defer server.Close()
-
-	c := newTestGPUCollector(t, map[string]config.Backend{
-		"backend": {URL: server.URL, Diagnostics: "llama_swap"},
 	})
-	report, err := c.Collect(context.Background(), 1)
-	if err != nil {
-		t.Fatal(err)
-	}
 	if len(report.Samples) != 1 {
 		t.Fatalf("expected 1 sample, got %d", len(report.Samples))
 	}
@@ -419,49 +448,21 @@ func TestCollectSourceRealSchemaAndUnits(t *testing.T) {
 }
 
 func TestDisabledMonitoringReportsDisabledEven503(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	report := gpuCollectSingleBackend(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusServiceUnavailable)
 		fmt.Fprint(w, `{"enabled":false}`)
-	}))
-	defer server.Close()
-
-	c := newTestGPUCollector(t, map[string]config.Backend{
-		"backend": {URL: server.URL, Diagnostics: "llama_swap"},
 	})
-	report, err := c.Collect(context.Background(), 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if report.BackendStates["backend"].State != gpuDisabledState {
-		t.Fatalf("expected disabled state on enabled:false, got %#v", report.BackendStates["backend"])
-	}
-	if report.BackendStates["backend"].HTTPStatus != http.StatusServiceUnavailable {
-		t.Fatalf("http_status = %d, want 503", report.BackendStates["backend"].HTTPStatus)
-	}
+	gpuAssertBackendState(t, report, "backend", gpuDisabledState, http.StatusServiceUnavailable)
 }
 
 func Test503EnabledTrueIsUnavailable(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	report := gpuCollectSingleBackend(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusServiceUnavailable)
 		fmt.Fprint(w, `{"enabled":true,"gpu_stats":[]}`)
-	}))
-	defer server.Close()
-
-	c := newTestGPUCollector(t, map[string]config.Backend{
-		"backend": {URL: server.URL, Diagnostics: "llama_swap"},
 	})
-	report, err := c.Collect(context.Background(), 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if report.BackendStates["backend"].State != gpuUnavailableState {
-		t.Fatalf("expected unavailable state on 503+enabled:true, got %#v", report.BackendStates["backend"])
-	}
-	if report.BackendStates["backend"].HTTPStatus != http.StatusServiceUnavailable {
-		t.Fatalf("http_status = %d, want 503", report.BackendStates["backend"].HTTPStatus)
-	}
+	gpuAssertBackendState(t, report, "backend", gpuUnavailableState, http.StatusServiceUnavailable)
 	if len(report.Samples) != 0 {
 		t.Fatalf("expected 0 samples on unavailable, got %d", len(report.Samples))
 	}
@@ -470,26 +471,12 @@ func Test503EnabledTrueIsUnavailable(t *testing.T) {
 func TestUnsupported404405(t *testing.T) {
 	for _, code := range []int{http.StatusNotFound, http.StatusMethodNotAllowed} {
 		t.Run(fmt.Sprintf("code-%d", code), func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			report := gpuCollectSingleBackend(t, func(w http.ResponseWriter, _ *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(code)
 				fmt.Fprint(w, `{"enabled":true,"gpu_stats":[]}`)
-			}))
-			defer server.Close()
-
-			c := newTestGPUCollector(t, map[string]config.Backend{
-				"backend": {URL: server.URL, Diagnostics: "llama_swap"},
 			})
-			report, err := c.Collect(context.Background(), 1)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if report.BackendStates["backend"].State != gpuUnsupportedState {
-				t.Fatalf("expected unsupported state on %d, got %#v", code, report.BackendStates["backend"])
-			}
-			if report.BackendStates["backend"].HTTPStatus != code {
-				t.Fatalf("http_status = %d, want %d", report.BackendStates["backend"].HTTPStatus, code)
-			}
+			gpuAssertBackendState(t, report, "backend", gpuUnsupportedState, code)
 		})
 	}
 }
@@ -497,19 +484,10 @@ func TestUnsupported404405(t *testing.T) {
 func TestUnauthorized401403(t *testing.T) {
 	for _, code := range []int{http.StatusUnauthorized, http.StatusForbidden} {
 		t.Run(fmt.Sprintf("code-%d", code), func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			report := gpuCollectSingleBackend(t, func(w http.ResponseWriter, _ *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(code)
-			}))
-			defer server.Close()
-
-			c := newTestGPUCollector(t, map[string]config.Backend{
-				"backend": {URL: server.URL, Diagnostics: "llama_swap"},
 			})
-			report, err := c.Collect(context.Background(), 1)
-			if err != nil {
-				t.Fatal(err)
-			}
 			if report.BackendStates["backend"].State != gpuUnauthorizedState {
 				t.Fatalf("expected unauthorized state on %d, got %#v", code, report.BackendStates["backend"])
 			}
@@ -602,99 +580,48 @@ func TestMalformedAndOversizedBody(t *testing.T) {
 	// Malformed JSON.
 	for _, body := range []string{`not json`, `{"enabled":true,"gpu_stats":[]} trailing`} {
 		t.Run(fmt.Sprintf("body-%d", len(body)), func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			report := gpuCollectSingleBackend(t, func(w http.ResponseWriter, _ *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				fmt.Fprint(w, body)
-			}))
-			defer server.Close()
-
-			c := newTestGPUCollector(t, map[string]config.Backend{
-				"backend": {URL: server.URL, Diagnostics: "llama_swap"},
 			})
-			report, err := c.Collect(context.Background(), 1)
-			if err != nil {
-				t.Fatal(err)
-			}
 			assertUnknownStateNoSamples(t, report, "malformed body")
 		})
 	}
 
 	// Oversized body (> 1MiB).
 	t.Run("oversized", func(t *testing.T) {
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		report := gpuCollectSingleBackend(t, func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			fmt.Fprint(w, `{"enabled":true,"gpu_stats":[]}`)
 			// Pad with > 1MiB of data.
 			pad := strings.Repeat("x", int(gpuMaxResponseBytes+1))
 			fmt.Fprint(w, pad)
-		}))
-		defer server.Close()
-
-		c := newTestGPUCollector(t, map[string]config.Backend{
-			"backend": {URL: server.URL, Diagnostics: "llama_swap"},
 		})
-		report, err := c.Collect(context.Background(), 1)
-		if err != nil {
-			t.Fatal(err)
-		}
 		assertUnknownStateNoSamples(t, report, "oversized body")
 	})
 }
 
 func TestMissingEnabledIsUnknown(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	report := gpuCollectSingleBackend(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprint(w, `{"gpu_stats":[]}`)
-	}))
-	defer server.Close()
-
-	c := newTestGPUCollector(t, map[string]config.Backend{
-		"backend": {URL: server.URL, Diagnostics: "llama_swap"},
 	})
-	report, err := c.Collect(context.Background(), 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	assertUnknownStateNoSamples(t, report, "missing enabled")
-	if report.BackendStates["backend"].Coverage != "partial" {
-		t.Fatalf("coverage = %q, want partial", report.BackendStates["backend"].Coverage)
-	}
+	gpuAssertUnknownPartial(t, report, "missing enabled")
 }
 
 func TestMissingGpuStatsIsUnknownPartial(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	report := gpuCollectSingleBackend(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprint(w, `{"enabled":true}`)
-	}))
-	defer server.Close()
-
-	c := newTestGPUCollector(t, map[string]config.Backend{
-		"backend": {URL: server.URL, Diagnostics: "llama_swap"},
 	})
-	report, err := c.Collect(context.Background(), 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	assertUnknownStateNoSamples(t, report, "missing gpu_stats")
-	if report.BackendStates["backend"].Coverage != "partial" {
-		t.Fatalf("coverage = %q, want partial", report.BackendStates["backend"].Coverage)
-	}
+	gpuAssertUnknownPartial(t, report, "missing gpu_stats")
 }
 
 func TestExplicitEmptyGpuStatsIsComplete(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	report := gpuCollectSingleBackend(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprint(w, `{"enabled":true,"gpu_stats":[]}`)
-	}))
-	defer server.Close()
-
-	c := newTestGPUCollector(t, map[string]config.Backend{
-		"backend": {URL: server.URL, Diagnostics: "llama_swap"},
 	})
-	report, err := c.Collect(context.Background(), 1)
-	if err != nil {
-		t.Fatal(err)
-	}
 	if report.BackendStates["backend"].State != gpuEnabledState {
 		t.Fatalf("expected enabled state on explicit empty gpu_stats, got %#v", report.BackendStates["backend"])
 	}
@@ -708,22 +635,13 @@ func TestExplicitEmptyGpuStatsIsComplete(t *testing.T) {
 
 func TestExplicitZeroVsUnknown(t *testing.T) {
 	// Explicit 0 utilization and memory are preserved as non-nil pointers.
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	report := gpuCollectSingleBackend(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprint(w, gpuPageBody(t, true,
 			// All explicit 0 values are preserved.
 			gpuStatEntry(0, "gpu-0", 0.0, 0.0, 0, 0),
 		))
-	}))
-	defer server.Close()
-
-	c := newTestGPUCollector(t, map[string]config.Backend{
-		"backend": {URL: server.URL, Diagnostics: "llama_swap"},
 	})
-	report, err := c.Collect(context.Background(), 1)
-	if err != nil {
-		t.Fatal(err)
-	}
 	if len(report.Samples) != 1 {
 		t.Fatalf("expected 1 sample, got %d", len(report.Samples))
 	}
@@ -745,19 +663,10 @@ func TestExplicitZeroVsUnknown(t *testing.T) {
 func TestAbsentMemoryIsNil(t *testing.T) {
 	// Absent memory fields decode to nil; explicit 0 decodes to non-nil 0.
 	body := `{"enabled":true,"gpu_stats":[{"id":0,"timestamp":"2026-11-11T10:00:00Z","gpu_util_pct":50.0,"mem_util_pct":50.0,"mem_used_mb":0}]}`
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	report := gpuCollectSingleBackend(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprint(w, body)
-	}))
-	defer server.Close()
-
-	c := newTestGPUCollector(t, map[string]config.Backend{
-		"backend": {URL: server.URL, Diagnostics: "llama_swap"},
 	})
-	report, err := c.Collect(context.Background(), 1)
-	if err != nil {
-		t.Fatal(err)
-	}
 	if len(report.Samples) != 1 {
 		t.Fatalf("expected 1 sample, got %d", len(report.Samples))
 	}
@@ -775,19 +684,10 @@ func TestAbsentMemoryIsNil(t *testing.T) {
 func TestAbsentIDVsZeroID(t *testing.T) {
 	// A stat without an id is skipped; a stat with id 0 is retained.
 	body := `{"enabled":true,"gpu_stats":[{"timestamp":"2026-11-11T10:00:00Z","gpu_util_pct":50.0},{"id":0,"timestamp":"2026-11-11T10:00:00Z","gpu_util_pct":50.0}]}`
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	report := gpuCollectSingleBackend(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprint(w, body)
-	}))
-	defer server.Close()
-
-	c := newTestGPUCollector(t, map[string]config.Backend{
-		"backend": {URL: server.URL, Diagnostics: "llama_swap"},
 	})
-	report, err := c.Collect(context.Background(), 1)
-	if err != nil {
-		t.Fatal(err)
-	}
 	if len(report.Samples) != 1 {
 		t.Fatalf("expected 1 sample (id 0 only), got %d", len(report.Samples))
 	}
@@ -798,19 +698,10 @@ func TestAbsentIDVsZeroID(t *testing.T) {
 
 func TestNegativeIDSkipped(t *testing.T) {
 	body := `{"enabled":true,"gpu_stats":[{"id":-1,"timestamp":"2026-11-11T10:00:00Z","gpu_util_pct":50.0},{"id":1,"timestamp":"2026-11-11T10:00:00Z","gpu_util_pct":50.0}]}`
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	report := gpuCollectSingleBackend(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprint(w, body)
-	}))
-	defer server.Close()
-
-	c := newTestGPUCollector(t, map[string]config.Backend{
-		"backend": {URL: server.URL, Diagnostics: "llama_swap"},
 	})
-	report, err := c.Collect(context.Background(), 1)
-	if err != nil {
-		t.Fatal(err)
-	}
 	if len(report.Samples) != 1 {
 		t.Fatalf("expected 1 sample (negative id skipped), got %d", len(report.Samples))
 	}
@@ -820,23 +711,14 @@ func TestNegativeIDSkipped(t *testing.T) {
 }
 
 func TestMultipleDevices(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	report := gpuCollectSingleBackend(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprint(w, gpuPageBody(t, true,
 			gpuStatEntry(0, "gpu-0", 50.0, 50.0, 1024, 4096),
 			gpuStatEntry(1, "gpu-1", 60.0, 60.0, 2048, 8192),
 			gpuStatEntry(2, "gpu-2", 70.0, 70.0, 4096, 16384),
 		))
-	}))
-	defer server.Close()
-
-	c := newTestGPUCollector(t, map[string]config.Backend{
-		"backend": {URL: server.URL, Diagnostics: "llama_swap"},
 	})
-	report, err := c.Collect(context.Background(), 1)
-	if err != nil {
-		t.Fatal(err)
-	}
 	if len(report.Samples) != 3 {
 		t.Fatalf("expected 3 samples, got %d", len(report.Samples))
 	}
@@ -869,19 +751,10 @@ func TestMaxDevicesPerBackend(t *testing.T) {
 	for i := 0; i < 10; i++ {
 		stats = append(stats, gpuStatEntry(i, fmt.Sprintf("gpu-%d", i), 50.0, 50.0, 1024, 4096))
 	}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	report := gpuCollectSingleBackend(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprint(w, gpuPageBody(t, true, stats...))
-	}))
-	defer server.Close()
-
-	c := newTestGPUCollector(t, map[string]config.Backend{
-		"backend": {URL: server.URL, Diagnostics: "llama_swap"},
 	})
-	report, err := c.Collect(context.Background(), 1)
-	if err != nil {
-		t.Fatal(err)
-	}
 	if len(report.Samples) != gpuMaxDevicesPerBackend {
 		t.Fatalf("expected %d samples (device cap), got %d", gpuMaxDevicesPerBackend, len(report.Samples))
 	}
@@ -909,19 +782,10 @@ func TestTwentyTimestampsOneDeviceRetained(t *testing.T) {
 			MemTotalMB: 4096,
 		})
 	}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	report := gpuCollectSingleBackend(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprint(w, gpuPageBody(t, true, stats...))
-	}))
-	defer server.Close()
-
-	c := newTestGPUCollector(t, map[string]config.Backend{
-		"backend": {URL: server.URL, Diagnostics: "llama_swap"},
 	})
-	report, err := c.Collect(context.Background(), 1)
-	if err != nil {
-		t.Fatal(err)
-	}
 	if len(report.Samples) != 25 {
 		t.Fatalf("expected 25 samples (one device, many time points), got %d", len(report.Samples))
 	}
@@ -940,7 +804,7 @@ func TestTwentyTimestampsOneDeviceRetained(t *testing.T) {
 }
 
 func TestTimestampsOutOfOrderDuplicates(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	report := gpuCollectSingleBackend(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		// Out of order and duplicate timestamps.
 		e1 := gpuStatEntry(0, "gpu-0", 50.0, 50.0, 1024, 4096)
@@ -949,16 +813,7 @@ func TestTimestampsOutOfOrderDuplicates(t *testing.T) {
 		e3 := gpuStatEntry(2, "gpu-2", 70.0, 70.0, 4096, 16384)
 		e3.Timestamp = e1.Timestamp // duplicate timestamp
 		fmt.Fprint(w, gpuPageBody(t, true, e1, e2, e3))
-	}))
-	defer server.Close()
-
-	c := newTestGPUCollector(t, map[string]config.Backend{
-		"backend": {URL: server.URL, Diagnostics: "llama_swap"},
 	})
-	report, err := c.Collect(context.Background(), 1)
-	if err != nil {
-		t.Fatal(err)
-	}
 	if len(report.Samples) != 3 {
 		t.Fatalf("expected 3 samples, got %d", len(report.Samples))
 	}
@@ -984,19 +839,10 @@ func TestTimestampsOutOfOrderDuplicates(t *testing.T) {
 func TestInvalidNumericPercentCounters(t *testing.T) {
 	// Out-of-range percent and negative memory => nil field, row retained.
 	body := `{"enabled":true,"gpu_stats":[{"id":0,"timestamp":"2026-11-11T10:00:00Z","gpu_util_pct":150.0,"mem_util_pct":-5.0,"mem_used_mb":-1,"mem_total_mb":4096}]}`
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	report := gpuCollectSingleBackend(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprint(w, body)
-	}))
-	defer server.Close()
-
-	c := newTestGPUCollector(t, map[string]config.Backend{
-		"backend": {URL: server.URL, Diagnostics: "llama_swap"},
 	})
-	report, err := c.Collect(context.Background(), 1)
-	if err != nil {
-		t.Fatal(err)
-	}
 	if len(report.Samples) != 1 {
 		t.Fatalf("expected 1 sample (row retained), got %d", len(report.Samples))
 	}
@@ -1340,19 +1186,10 @@ func TestUnknownBackendNotInBackendsMap(t *testing.T) {
 func TestReportUncertaintyFields(t *testing.T) {
 	// A backend with missing enabled reports unknown; the report-level
 	// uncertainty fields are always true and describe the collection contract.
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	report := gpuCollectSingleBackend(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprint(w, `{"gpu_stats":[]}`)
-	}))
-	defer server.Close()
-
-	c := newTestGPUCollector(t, map[string]config.Backend{
-		"backend": {URL: server.URL, Diagnostics: "llama_swap"},
 	})
-	report, err := c.Collect(context.Background(), 1)
-	if err != nil {
-		t.Fatal(err)
-	}
 	if report.BackendStates["backend"].State != gpuUnknownState {
 		t.Fatalf("expected unknown backend state, got %#v", report.BackendStates["backend"])
 	}

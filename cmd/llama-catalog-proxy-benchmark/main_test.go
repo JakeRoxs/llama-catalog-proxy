@@ -30,6 +30,37 @@ var testWorkloads = []struct {
 	{"fenced_examples", "fenced_example", "1", ""},
 }
 
+// commandErrorCase describes one invalid-argument scenario for a benchmark
+// CLI command. The env field is optional: cases that do not need environment
+// overrides simply leave it nil.
+type commandErrorCase struct {
+	name string
+	args []string
+	env  map[string]string
+	want string
+}
+
+// assertCommandValidationErrors runs each case through cmd and asserts that
+// every case returns a non-nil error containing tt.want. Per-case subtests
+// are preserved so failures identify the invalid input. The cmdName argument
+// keeps the original failure-message wording intact.
+func assertCommandValidationErrors(t *testing.T, cmdName string, cmd func(args []string) error, cases []commandErrorCase) {
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			for k, v := range tt.env {
+				t.Setenv(k, v)
+			}
+			err := cmd(tt.args)
+			if err == nil {
+				t.Fatalf("%s(%v) succeeded, want error containing %q", cmdName, tt.args, tt.want)
+			}
+			if !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("%s(%v) error = %v, want substring %q", cmdName, tt.args, err, tt.want)
+			}
+		})
+	}
+}
+
 func TestExecuteDispatch(t *testing.T) {
 	if err := execute([]string{}); err == nil || !strings.Contains(err.Error(), "expected run or compare subcommand") {
 		t.Fatalf("execute([]) = %v, want subcommand error", err)
@@ -46,12 +77,7 @@ func TestExecuteDispatch(t *testing.T) {
 }
 
 func TestRunCommandValidationErrors(t *testing.T) {
-	tests := []struct {
-		name string
-		args []string
-		env  map[string]string
-		want string
-	}{
+	tests := []commandErrorCase{
 		{
 			name: "missing opt-in",
 			args: []string{},
@@ -100,28 +126,11 @@ func TestRunCommandValidationErrors(t *testing.T) {
 			want: "endpoint must use a loopback or private-network IP address",
 		},
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			for k, v := range tt.env {
-				t.Setenv(k, v)
-			}
-			err := runCommand(tt.args)
-			if err == nil {
-				t.Fatalf("runCommand(%v) succeeded, want error containing %q", tt.args, tt.want)
-			}
-			if !strings.Contains(err.Error(), tt.want) {
-				t.Fatalf("runCommand(%v) error = %v, want substring %q", tt.args, err, tt.want)
-			}
-		})
-	}
+	assertCommandValidationErrors(t, "runCommand", runCommand, tests)
 }
 
 func TestCompareCommandValidationErrors(t *testing.T) {
-	tests := []struct {
-		name string
-		args []string
-		want string
-	}{
+	tests := []commandErrorCase{
 		{
 			name: "missing baseline",
 			args: []string{"--candidate=bench-00000000000000000000000000000001"},
@@ -138,17 +147,7 @@ func TestCompareCommandValidationErrors(t *testing.T) {
 			want: "compare requires --baseline and --candidate run IDs",
 		},
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			err := compareCommand(tt.args)
-			if err == nil {
-				t.Fatalf("compareCommand(%v) succeeded, want error containing %q", tt.args, tt.want)
-			}
-			if !strings.Contains(err.Error(), tt.want) {
-				t.Fatalf("compareCommand(%v) error = %v, want substring %q", tt.args, err, tt.want)
-			}
-		})
-	}
+	assertCommandValidationErrors(t, "compareCommand", compareCommand, tests)
 }
 
 func TestCompareCommandWithDirRunNotFound(t *testing.T) {
@@ -203,61 +202,88 @@ func TestCompareCommandWithDirSuccess(t *testing.T) {
 }
 
 func TestReportDirectoryFrom(t *testing.T) {
-	t.Run("success excludes output dir", func(t *testing.T) {
-		dir := t.TempDir()
-		if err := os.MkdirAll(filepath.Join(dir, ".git"), 0700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, ".gitignore"), []byte("benchmark-runs/\n"), 0600); err != nil {
-			t.Fatal(err)
-		}
-		got, err := reportDirectoryFrom(dir)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got != filepath.Join(dir, benchmark.DefaultOutputDir) {
-			t.Fatalf("report directory = %q, want %q", got, filepath.Join(dir, benchmark.DefaultOutputDir))
-		}
-	})
-	t.Run("error when gitignore missing rule", func(t *testing.T) {
-		dir := t.TempDir()
-		if err := os.MkdirAll(filepath.Join(dir, ".git"), 0700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, ".gitignore"), []byte("# nothing\n"), 0600); err != nil {
-			t.Fatal(err)
-		}
-		_, err := reportDirectoryFrom(dir)
-		if err == nil {
-			t.Fatal("expected error for missing gitignore rule")
-		}
-		if !strings.Contains(err.Error(), "repository .gitignore must exclude benchmark-runs/") {
-			t.Fatalf("error = %v, want gitignore exclusion error", err)
-		}
-	})
-	t.Run("error when no gitignore", func(t *testing.T) {
-		dir := t.TempDir()
-		if err := os.MkdirAll(filepath.Join(dir, ".git"), 0700); err != nil {
-			t.Fatal(err)
-		}
-		_, err := reportDirectoryFrom(dir)
-		if err == nil {
-			t.Fatal("expected error for missing gitignore")
-		}
-		if !strings.Contains(err.Error(), "repository .gitignore must exclude benchmark-runs/") {
-			t.Fatalf("error = %v, want gitignore error", err)
-		}
-	})
-	t.Run("error when no repository root", func(t *testing.T) {
-		dir := t.TempDir()
-		_, err := reportDirectoryFrom(dir)
-		if err == nil {
-			t.Fatal("expected error when no repository root")
-		}
-		if !strings.Contains(err.Error(), "could not locate the repository root") {
-			t.Fatalf("error = %v, want repository root error", err)
-		}
-	})
+	t.Run("success excludes output dir", testReportDirectoryFromSuccess)
+	t.Run("error cases", testReportDirectoryFromErrorCases)
+	t.Run("error when no repository root", testReportDirectoryFromNoRepositoryRoot)
+}
+
+// testReportDirectoryFromSuccess verifies that a repository whose .gitignore
+// excludes benchmark-runs/ resolves to the default output directory.
+func testReportDirectoryFromSuccess(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, ".git"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".gitignore"), []byte("benchmark-runs/\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := reportDirectoryFrom(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != filepath.Join(dir, benchmark.DefaultOutputDir) {
+		t.Fatalf("report directory = %q, want %q", got, filepath.Join(dir, benchmark.DefaultOutputDir))
+	}
+}
+
+// testReportDirectoryFromErrorCases groups the two error scenarios: a
+// .gitignore that lacks the benchmark-runs/ rule, and no .gitignore at all.
+func testReportDirectoryFromErrorCases(t *testing.T) {
+	t.Helper()
+	t.Run("missing rule", testReportDirectoryFromMissingRule)
+	t.Run("no gitignore", testReportDirectoryFromNoGitignore)
+}
+
+// testReportDirectoryFromMissingRule verifies that a repository whose .gitignore
+// lacks the benchmark-runs/ rule is rejected.
+func testReportDirectoryFromMissingRule(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, ".git"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".gitignore"), []byte("# nothing\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := reportDirectoryFrom(dir)
+	if err == nil {
+		t.Fatal("expected error for missing rule")
+	}
+	if !strings.Contains(err.Error(), "repository .gitignore must exclude benchmark-runs/") {
+		t.Fatalf("error = %v, want repository .gitignore must exclude benchmark-runs/", err)
+	}
+}
+
+// testReportDirectoryFromNoGitignore verifies that a repository with no
+// .gitignore is rejected.
+func testReportDirectoryFromNoGitignore(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, ".git"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	_, err := reportDirectoryFrom(dir)
+	if err == nil {
+		t.Fatal("expected error when no .gitignore")
+	}
+	if !strings.Contains(err.Error(), "repository .gitignore must exclude benchmark-runs/") {
+		t.Fatalf("error = %v, want repository .gitignore must exclude benchmark-runs/", err)
+	}
+}
+
+// testReportDirectoryFromNoRepositoryRoot verifies that a directory without a
+// .git repository root is rejected.
+func testReportDirectoryFromNoRepositoryRoot(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	_, err := reportDirectoryFrom(dir)
+	if err == nil {
+		t.Fatal("expected error when no repository root")
+	}
+	if !strings.Contains(err.Error(), "could not locate the repository root") {
+		t.Fatalf("error = %v, want repository root error", err)
+	}
 }
 
 func TestContainsIgnoreRule(t *testing.T) {

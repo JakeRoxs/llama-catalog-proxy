@@ -224,30 +224,25 @@ func TestFederatedComfyUIPromptUsesOwnerLeaseAdmission(t *testing.T) {
 // semantics (method, path, query, body, Origin preserved; Cookie stripped;
 // Authorization rewritten to the owner backend key) and does not fall back.
 func assertHTTPForwarding(t *testing.T, f *federationFixture) {
-	request, err := http.NewRequest(http.MethodPost,
-		f.requesterServer.URL+"/comfyui/prompt?clientId=peer-test&overwrite=true",
-		strings.NewReader(`{"prompt":{"node":"workflow"}}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	request.Header.Set("Authorization", "Bearer frontend-user-secret")
-	request.Header.Set("Cookie", "session=frontend-secret")
-	request.Header.Set("Content-Type", "application/json")
-	request.Header.Set("Origin", "https://frontend.example")
-	response, err := f.requesterServer.Client().Do(request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	responseBody, _ := io.ReadAll(response.Body)
-	_ = response.Body.Close()
+	response, body := peerPathResponse(t, f, peerPathRequestSpec{
+		Method: http.MethodPost,
+		URL:    f.requesterServer.URL + "/comfyui/prompt?clientId=peer-test&overwrite=true",
+		Body:   `{"prompt":{"node":"workflow"}}`,
+		Header: http.Header{
+			"Authorization": []string{"Bearer frontend-user-secret"},
+			"Cookie":        []string{"session=frontend-secret"},
+			"Content-Type":  []string{"application/json"},
+			"Origin":        []string{"https://frontend.example"},
+		},
+	})
 	first := <-f.observed
-	if response.StatusCode != http.StatusCreated || string(responseBody) != "comfy accepted" ||
+	if response.StatusCode != http.StatusCreated || string(body) != "comfy accepted" ||
 		first.Method != http.MethodPost || first.Path != "/comfyui/prompt" ||
 		first.Query != "clientId=peer-test&overwrite=true" || first.Body != `{"prompt":{"node":"workflow"}}` ||
 		first.Origin != "https://frontend.example" || first.Cookie != "" || first.Authorization != "Bearer owner-backend-credential" ||
 		f.directFallback.Load() != 0 {
 		t.Fatalf("peer path request lost semantics or bypassed federation: status=%d body=%q observed=%+v fallback=%d",
-			response.StatusCode, responseBody, first, f.directFallback.Load())
+			response.StatusCode, body, first, f.directFallback.Load())
 	}
 }
 
@@ -287,40 +282,66 @@ func assertWebSocketUpgrade(t *testing.T, f *federationFixture) {
 	}
 }
 
-// assertNestedOwnerRejected verifies a nested owner route (/comfyui/admin)
-// escapes its owner-side prefix and is rejected with 503, without falling back.
-func assertNestedOwnerRejected(t *testing.T, f *federationFixture) {
-	nested, err := http.NewRequest(http.MethodGet, f.requesterServer.URL+"/comfyui/admin/secret", nil)
+// peerPathRequestSpec captures the request components sent through the
+// requester peer path, keeping the response helpers below the parameter limit.
+type peerPathRequestSpec struct {
+	Method string
+	URL    string
+	Body   string
+	Header http.Header
+}
+
+// newPeerPathRequest builds the request for a peer path call, applying the
+// provided headers (which may be nil) without mutating the caller's map.
+func newPeerPathRequest(t *testing.T, spec peerPathRequestSpec) *http.Request {
+	req, err := http.NewRequest(spec.Method, spec.URL, strings.NewReader(spec.Body))
 	if err != nil {
 		t.Fatal(err)
 	}
-	response, err := f.requesterServer.Client().Do(nested)
+	for k, v := range spec.Header {
+		req.Header[k] = v
+	}
+	return req
+}
+
+// assertPeerPathResponse sends a request through the requester peer path and
+// asserts the response status code and that no local fallback was used.
+func assertPeerPathResponse(t *testing.T, f *federationFixture, spec peerPathRequestSpec, wantStatus int, msg string) {
+	req := newPeerPathRequest(t, spec)
+	response, err := f.requesterServer.Client().Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
 	_ = response.Body.Close()
-	if response.StatusCode != http.StatusServiceUnavailable || f.directFallback.Load() != 0 {
-		t.Fatalf("exposed path route escaped its owner-side prefix: status=%d fallback=%d", response.StatusCode, f.directFallback.Load())
+	if response.StatusCode != wantStatus || f.directFallback.Load() != 0 {
+		t.Fatalf("%s: status=%d fallback=%d", msg, response.StatusCode, f.directFallback.Load())
 	}
+}
+
+// peerPathResponse sends a request through the requester peer path and returns
+// the response and body.
+func peerPathResponse(t *testing.T, f *federationFixture, spec peerPathRequestSpec) (*http.Response, []byte) {
+	req := newPeerPathRequest(t, spec)
+	response, err := f.requesterServer.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bodyBytes, _ := io.ReadAll(response.Body)
+	_ = response.Body.Close()
+	return response, bodyBytes
+}
+
+// assertNestedOwnerRejected verifies a nested owner route (/comfyui/admin)
+// escapes its owner-side prefix and is rejected with 503, without falling back.
+func assertNestedOwnerRejected(t *testing.T, f *federationFixture) {
+	assertPeerPathResponse(t, f, peerPathRequestSpec{Method: http.MethodGet, URL: f.requesterServer.URL + "/comfyui/admin/secret", Body: ""}, http.StatusServiceUnavailable, "exposed path route escaped its owner-side prefix")
 }
 
 // assertGrantRevocation verifies revoking PathAccess rejects the path with 401
 // and does not fall back.
 func assertGrantRevocation(t *testing.T, f *federationFixture) {
 	f.ownerPeer.Peers["udms"] = config.PeerGrant{Token: f.ownerPeer.Peers["udms"].Token, CatalogRead: true}
-	denied, err := http.NewRequest(http.MethodPost, f.requesterServer.URL+"/comfyui/prompt", strings.NewReader("{}"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	denied.Header.Set("Content-Type", "application/json")
-	response, err := f.requesterServer.Client().Do(denied)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = response.Body.Close()
-	if response.StatusCode != http.StatusUnauthorized || f.directFallback.Load() != 0 {
-		t.Fatalf("ungranted path access was accepted or fell back: status=%d fallback=%d", response.StatusCode, f.directFallback.Load())
-	}
+	assertPeerPathResponse(t, f, peerPathRequestSpec{Method: http.MethodPost, URL: f.requesterServer.URL + "/comfyui/prompt", Body: "{}", Header: http.Header{"Content-Type": []string{"application/json"}}}, http.StatusUnauthorized, "ungranted path access was accepted or fell back")
 }
 
 // assertPathOnlyAccess verifies restoring PathAccess (without CatalogRead) and
@@ -328,22 +349,17 @@ func assertGrantRevocation(t *testing.T, f *federationFixture) {
 func assertPathOnlyAccess(t *testing.T, f *federationFixture) {
 	f.ownerPeer.Peers["udms"] = config.PeerGrant{Token: f.ownerPeer.Peers["udms"].Token, PathAccess: []string{"comfyui"}}
 	f.requester.peerCache = nil
-	pathOnly, err := http.NewRequest(http.MethodPost, f.requesterServer.URL+"/comfyui/prompt", strings.NewReader("path-only access"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	pathOnly.Header.Set("Content-Type", "text/plain")
-	response, err := f.requesterServer.Client().Do(pathOnly)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pathOnlyBody, _ := io.ReadAll(response.Body)
-	_ = response.Body.Close()
+	response, body := peerPathResponse(t, f, peerPathRequestSpec{
+		Method: http.MethodPost,
+		URL:    f.requesterServer.URL + "/comfyui/prompt",
+		Body:   "path-only access",
+		Header: http.Header{"Content-Type": []string{"text/plain"}},
+	})
 	pathOnlyObservation := <-f.observed
-	if response.StatusCode != http.StatusCreated || string(pathOnlyBody) != "comfy accepted" ||
+	if response.StatusCode != http.StatusCreated || string(body) != "comfy accepted" ||
 		pathOnlyObservation.Body != "path-only access" || f.directFallback.Load() != 0 {
 		t.Fatalf("path access incorrectly depended on catalog_read: status=%d body=%q observed=%+v",
-			response.StatusCode, pathOnlyBody, pathOnlyObservation)
+			response.StatusCode, body, pathOnlyObservation)
 	}
 }
 
@@ -351,36 +367,14 @@ func assertPathOnlyAccess(t *testing.T, f *federationFixture) {
 // and does not fall back.
 func assertRemovedService(t *testing.T, f *federationFixture) {
 	f.ownerPeer.ExposedPathRoutes = nil
-	removedService, err := http.NewRequest(http.MethodGet, f.requesterServer.URL+"/comfyui/view?filename=one.png", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	response, err := f.requesterServer.Client().Do(removedService)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = response.Body.Close()
-	if response.StatusCode != http.StatusServiceUnavailable || f.directFallback.Load() != 0 {
-		t.Fatalf("removed owner service fell back locally: status=%d fallback=%d", response.StatusCode, f.directFallback.Load())
-	}
+	assertPeerPathResponse(t, f, peerPathRequestSpec{Method: http.MethodGet, URL: f.requesterServer.URL + "/comfyui/view?filename=one.png", Body: ""}, http.StatusServiceUnavailable, "removed owner service fell back locally")
 }
 
 // assertOwnerOutage verifies an unavailable owner peer path yields 502 and
 // does not fall back to a local route.
 func assertOwnerOutage(t *testing.T, f *federationFixture) {
 	f.ownerServer.Close()
-	unavailable, err := http.NewRequest(http.MethodGet, f.requesterServer.URL+"/comfyui/view?filename=one.png", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	response, err := f.requesterServer.Client().Do(unavailable)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = response.Body.Close()
-	if response.StatusCode != http.StatusBadGateway || f.directFallback.Load() != 0 {
-		t.Fatalf("unavailable peer path fell back to a local route: status=%d fallback=%d", response.StatusCode, f.directFallback.Load())
-	}
+	assertPeerPathResponse(t, f, peerPathRequestSpec{Method: http.MethodGet, URL: f.requesterServer.URL + "/comfyui/view?filename=one.png", Body: ""}, http.StatusBadGateway, "unavailable peer path fell back to a local route")
 }
 
 func TestValidPeerPathRequest(t *testing.T) {

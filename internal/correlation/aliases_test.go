@@ -129,13 +129,7 @@ func TestAliasCollectProjectsTypedFieldsOnly(t *testing.T) {
 	if len(report.Edges) != 2 {
 		t.Fatalf("expected 2 edges (canonical self + alias), got %d", len(report.Edges))
 	}
-	encoded, _ := json.Marshal(report)
-	// No secret may appear anywhere in the output.
-	for _, secret := range []string{shortSecret, longSecret} {
-		if strings.Contains(string(encoded), secret) {
-			t.Fatalf("secret leaked in output: %q", secret)
-		}
-	}
+	assertNoSecretLeaks(t, report, shortSecret, longSecret)
 	byRef := edgesByRef(report)
 	canonRef, _ := ModelReference("backend", "canon")
 	aliasRef, _ := ModelReference("backend", "a")
@@ -160,55 +154,25 @@ func TestAliasCollectProjectsTypedFieldsOnly(t *testing.T) {
 }
 
 func TestAliasEdgeMapsAliasToCanonical(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		// Canonical model row with an alias, plus an explicit alias row.
-		io.WriteString(w, aliasPageBody(t,
-			newAliasRow("canon", "model", "", "alias1"),
-			newAliasRow("alias1", "alias", "canon"),
-		))
-	}))
-	defer server.Close()
-
-	c := newTestAliasCollector(t, map[string]config.Backend{
-		"backend": {URL: server.URL, Diagnostics: "llama_swap"},
-	})
-	report, err := c.Collect(context.Background(), 1)
-	if err != nil {
-		t.Fatal(err)
-	}
+	report, _ := aliasServeAndCollect(t,
+		newAliasRow("canon", "model", "", "alias1"),
+		newAliasRow("alias1", "alias", "canon"),
+	)
 	if len(report.Edges) != 2 {
 		t.Fatalf("expected 2 edges, got %d", len(report.Edges))
 	}
-	canonRef, _ := ModelReference("backend", "canon")
-	aliasRef, _ := ModelReference("backend", "alias1")
 	// Canonical model: exact self edge.
-	requireAliasEdge(t, report, "backend", 1, canonRef, canonRef)
 	// Alias: exact edge to canonical.
-	requireAliasEdge(t, report, "backend", 1, aliasRef, canonRef)
+	requireAliasEdges(t, report, "backend", 1, 2, [][2]string{{"canon", "canon"}, {"alias1", "canon"}})
 	// Alias chains are not inferred: alias1 resolves directly to canon, and
 	// canon resolves to itself; no transitive hop is followed.
 }
 
 func TestAliasAliasMapsToTwoTargetsAmbiguous(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		// Alias A points to X via an explicit alias row, and A is also listed
-		// as an alias of model Y. Two different canonical targets -> ambiguous.
-		io.WriteString(w, aliasPageBody(t,
-			newAliasRow("A", "alias", "X"),
-			newAliasRow("Y", "model", "", "A"),
-		))
-	}))
-	defer server.Close()
-
-	c := newTestAliasCollector(t, map[string]config.Backend{
-		"backend": {URL: server.URL, Diagnostics: "llama_swap"},
-	})
-	report, err := c.Collect(context.Background(), 1)
-	if err != nil {
-		t.Fatal(err)
-	}
+	report, _ := aliasServeAndCollect(t,
+		newAliasRow("A", "alias", "X"),
+		newAliasRow("Y", "model", "", "A"),
+	)
 	if len(report.Edges) != 2 {
 		t.Fatalf("expected 2 edges, got %d", len(report.Edges))
 	}
@@ -230,24 +194,10 @@ func TestAliasAliasMapsToTwoTargetsAmbiguous(t *testing.T) {
 }
 
 func TestAliasCanonicalAliasCollisionAmbiguous(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		// Ref A is both an explicit model (self edge) and an alias pointing
-		// to X. Collision -> ambiguous, no winner picked.
-		io.WriteString(w, aliasPageBody(t,
-			newAliasRow("A", "model", "", "B"),
-			newAliasRow("A", "alias", "X"),
-		))
-	}))
-	defer server.Close()
-
-	c := newTestAliasCollector(t, map[string]config.Backend{
-		"backend": {URL: server.URL, Diagnostics: "llama_swap"},
-	})
-	report, err := c.Collect(context.Background(), 1)
-	if err != nil {
-		t.Fatal(err)
-	}
+	report, _ := aliasServeAndCollect(t,
+		newAliasRow("A", "model", "", "B"),
+		newAliasRow("A", "alias", "X"),
+	)
 	// Ref A (collision: model + alias) plus alias row target B produce
 	// 2 edges: A ambiguous, B resolved to A.
 	if len(report.Edges) != 2 {
@@ -271,24 +221,11 @@ func TestAliasCanonicalAliasCollisionAmbiguous(t *testing.T) {
 }
 
 func TestAliasUnknownRows(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		// Missing type, unknown type, and alias with empty modelID.
-		io.WriteString(w, aliasPageBody(t,
-			newAliasRow("U", "", ""),      // missing type
-			newAliasRow("O", "other", ""), // unknown type
-			newAliasRow("E", "alias", ""), // alias with no canonical
-		))
-	}))
-	defer server.Close()
-
-	c := newTestAliasCollector(t, map[string]config.Backend{
-		"backend": {URL: server.URL, Diagnostics: "llama_swap"},
-	})
-	report, err := c.Collect(context.Background(), 1)
-	if err != nil {
-		t.Fatal(err)
-	}
+	report, _ := aliasServeAndCollect(t,
+		newAliasRow("U", "", ""),      // missing type
+		newAliasRow("O", "other", ""), // unknown type
+		newAliasRow("E", "alias", ""), // alias with no canonical
+	)
 	if len(report.Edges) != 3 {
 		t.Fatalf("expected 3 edges, got %d", len(report.Edges))
 	}
@@ -344,6 +281,61 @@ func requireActivityIdentity(t *testing.T, id ActivityModelIdentity, reportedMod
 	}
 	if id.ReportedModelRef != reportedModelRef {
 		t.Fatalf("reported_model_ref should be preserved: %q", id.ReportedModelRef)
+	}
+}
+
+// aliasServeAndCollect starts a test server returning the given alias rows,
+// builds a single-backend collector against it, and collects once at epoch 1.
+// The server is closed when the test ends. The collector is returned so the
+// caller can issue further collects against the same server.
+func aliasServeAndCollect(t *testing.T, rows ...aliasRow) (AliasReport, *AliasCollector) {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, aliasPageBody(t, rows...))
+	}))
+	t.Cleanup(server.Close)
+	c := newTestAliasCollector(t, map[string]config.Backend{
+		"backend": {URL: server.URL, Diagnostics: "llama_swap"},
+	})
+	report, err := c.Collect(context.Background(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return report, c
+}
+
+// requireAliasEdges asserts the report has exactly edgeCount edges, each an
+// exact edge scoped to backendID/epoch, resolving ref->canonicalRef. Ref and
+// canonicalRef are given as raw model IDs; the opaque references are computed
+// inside the helper.
+func requireAliasEdges(t *testing.T, report AliasReport, backendID string, epoch int64, edgeCount int, pairs [][2]string) {
+	t.Helper()
+	if len(report.Edges) != edgeCount {
+		t.Fatalf("expected %d edges, got %d", edgeCount, len(report.Edges))
+	}
+	for _, p := range pairs {
+		ref, ok := ModelReference(backendID, p[0])
+		if !ok {
+			t.Fatalf("invalid model reference for %q", p[0])
+		}
+		canonRef, ok := ModelReference(backendID, p[1])
+		if !ok {
+			t.Fatalf("invalid canonical reference for %q", p[1])
+		}
+		requireAliasEdge(t, report, backendID, epoch, ref, canonRef)
+	}
+}
+
+// assertNoSecretLeaks checks that none of the given secrets appear in the
+// JSON serialization of the report.
+func assertNoSecretLeaks(t *testing.T, report AliasReport, secrets ...string) {
+	t.Helper()
+	encoded, _ := json.Marshal(report)
+	for _, secret := range secrets {
+		if strings.Contains(string(encoded), secret) {
+			t.Fatalf("secret leaked in output: %q", secret)
+		}
 	}
 }
 
@@ -407,25 +399,10 @@ func TestAliasCrossBackendAndEpochGuard(t *testing.T) {
 }
 
 func TestAliasEdgeChainToAliasIsUnknown(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		// Alias chain A -> B -> C. No chain inference: A resolves only to a
-		// declared canonical; B is itself an alias (not a model), so A is
-		// unknown and A is never linked to C through B.
-		io.WriteString(w, aliasPageBody(t,
-			newAliasRow("A", "alias", "B"),
-			newAliasRow("B", "alias", "C"),
-		))
-	}))
-	defer server.Close()
-
-	c := newTestAliasCollector(t, map[string]config.Backend{
-		"backend": {URL: server.URL, Diagnostics: "llama_swap"},
-	})
-	report, err := c.Collect(context.Background(), 1)
-	if err != nil {
-		t.Fatal(err)
-	}
+	report, _ := aliasServeAndCollect(t,
+		newAliasRow("A", "alias", "B"),
+		newAliasRow("B", "alias", "C"),
+	)
 	if len(report.Edges) != 2 {
 		t.Fatalf("expected 2 edges (one per row ID), got %d", len(report.Edges))
 	}
@@ -450,31 +427,14 @@ func TestAliasEdgeChainToAliasIsUnknown(t *testing.T) {
 }
 
 func TestAliasTrueCanonicalWithOptionalAliasRow(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		// True canonical model X with an alias A, plus an explicit alias row
-		// A -> X. Both resolve to X.
-		io.WriteString(w, aliasPageBody(t,
-			newAliasRow("X", "model", "", "A"),
-			newAliasRow("A", "alias", "X"),
-		))
-	}))
-	defer server.Close()
-
-	c := newTestAliasCollector(t, map[string]config.Backend{
-		"backend": {URL: server.URL, Diagnostics: "llama_swap"},
-	})
-	report, err := c.Collect(context.Background(), 1)
-	if err != nil {
-		t.Fatal(err)
-	}
+	report, _ := aliasServeAndCollect(t,
+		newAliasRow("X", "model", "", "A"),
+		newAliasRow("A", "alias", "X"),
+	)
 	if len(report.Edges) != 2 {
 		t.Fatalf("expected 2 edges, got %d", len(report.Edges))
 	}
-	xRef, _ := ModelReference("backend", "X")
-	aRef, _ := ModelReference("backend", "A")
-	requireAliasEdge(t, report, "backend", 1, xRef, xRef)
-	requireAliasEdge(t, report, "backend", 1, aRef, xRef)
+	requireAliasEdges(t, report, "backend", 1, 2, [][2]string{{"X", "X"}, {"A", "X"}})
 }
 
 // TestAliasCanonicalOnlyNoAliasRow covers a true canonical model that declares
@@ -482,57 +442,28 @@ func TestAliasTrueCanonicalWithOptionalAliasRow(t *testing.T) {
 // (IncludeAliasesInList=false). The canonical self edge and the alias edge are
 // both produced.
 func TestAliasCanonicalOnlyNoAliasRow(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		// True canonical model X with an alias A declared in metadata.aliases,
-		// but no separate alias row.
-		io.WriteString(w, aliasPageBody(t,
-			newAliasRow("X", "model", "", "A"),
-		))
-	}))
-	defer server.Close()
-
-	c := newTestAliasCollector(t, map[string]config.Backend{
-		"backend": {URL: server.URL, Diagnostics: "llama_swap"},
-	})
-	report, err := c.Collect(context.Background(), 1)
-	if err != nil {
-		t.Fatal(err)
-	}
+	report, _ := aliasServeAndCollect(t,
+		newAliasRow("X", "model", "", "A"),
+	)
 	// Canonical self edge + alias edge: 2 edges total.
 	if len(report.Edges) != 2 {
 		t.Fatalf("expected 2 edges (canonical self + alias), got %d", len(report.Edges))
 	}
-	xRef, _ := ModelReference("backend", "X")
-	aRef, _ := ModelReference("backend", "A")
-	requireAliasEdge(t, report, "backend", 1, xRef, xRef)
-	requireAliasEdge(t, report, "backend", 1, aRef, xRef)
+	requireAliasEdges(t, report, "backend", 1, 2, [][2]string{{"X", "X"}, {"A", "X"}})
 }
 
 func TestAliasEdgeCapDoesNotHideConflict(t *testing.T) {
 	// More than aliasMaxEdgesGlobal distinct refs: the collection must be
 	// bounded and a conflict within the bound must not be hidden as resolved.
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		rows := make([]aliasRow, 0, aliasMaxEdgesGlobal+10)
-		// Conflict ref: alias K points to two canonicals -> ambiguous.
-		rows = append(rows, newAliasRow("K", "alias", "X"))
-		rows = append(rows, newAliasRow("K", "alias", "Y"))
-		// Filler model rows to exceed the edge cap.
-		for i := 0; i < aliasMaxEdgesGlobal; i++ {
-			rows = append(rows, newAliasRow(fmt.Sprintf("filler-%d", i), "model", "", ""))
-		}
-		io.WriteString(w, aliasPageBody(t, rows...))
-	}))
-	defer server.Close()
-
-	c := newTestAliasCollector(t, map[string]config.Backend{
-		"backend": {URL: server.URL, Diagnostics: "llama_swap"},
-	})
-	report, err := c.Collect(context.Background(), 1)
-	if err != nil {
-		t.Fatal(err)
+	rows := make([]aliasRow, 0, aliasMaxEdgesGlobal+10)
+	// Conflict ref: alias K points to two canonicals -> ambiguous.
+	rows = append(rows, newAliasRow("K", "alias", "X"))
+	rows = append(rows, newAliasRow("K", "alias", "Y"))
+	// Filler model rows to exceed the edge cap.
+	for i := 0; i < aliasMaxEdgesGlobal; i++ {
+		rows = append(rows, newAliasRow(fmt.Sprintf("filler-%d", i), "model", "", ""))
 	}
+	report, _ := aliasServeAndCollect(t, rows...)
 	if len(report.Edges) > aliasMaxEdgesGlobal {
 		t.Fatalf("edge count = %d, exceeds cap %d", len(report.Edges), aliasMaxEdgesGlobal)
 	}
@@ -556,22 +487,10 @@ func TestAliasEdgeCapDoesNotHideConflict(t *testing.T) {
 
 func TestAliasOverlongLabelsNotRetained(t *testing.T) {
 	longID := strings.Repeat("model-id-", 100) // well over 256 bytes
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		io.WriteString(w, aliasPageBody(t,
-			newAliasRow(longID, "model", "", "a"),
-			newAliasRow("a", "alias", longID),
-		))
-	}))
-	defer server.Close()
-
-	c := newTestAliasCollector(t, map[string]config.Backend{
-		"backend": {URL: server.URL, Diagnostics: "llama_swap"},
-	})
-	report, err := c.Collect(context.Background(), 1)
-	if err != nil {
-		t.Fatal(err)
-	}
+	report, _ := aliasServeAndCollect(t,
+		newAliasRow(longID, "model", "", "a"),
+		newAliasRow("a", "alias", longID),
+	)
 	// The overlong model row is invalid and skipped. The valid alias "a"
 	// points to an absent (overlong) canonical, so it is unknown, not
 	// resolved; no chain inference is made.
@@ -588,10 +507,7 @@ func TestAliasOverlongLabelsNotRetained(t *testing.T) {
 	if e.Ref != aRef {
 		t.Fatalf("Ref = %q, want opaque hash of 'a': %q", e.Ref, aRef)
 	}
-	encoded, _ := json.Marshal(report)
-	if strings.Contains(string(encoded), longID) {
-		t.Fatal("overlong ID leaked in output")
-	}
+	assertNoSecretLeaks(t, report, longID)
 }
 
 func TestAliasSecretsNeverInJSON(t *testing.T) {
@@ -613,12 +529,7 @@ func TestAliasSecretsNeverInJSON(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	encoded, _ := json.Marshal(report)
-	for _, secret := range []string{short, long} {
-		if strings.Contains(string(encoded), secret) {
-			t.Fatalf("secret leaked in output: %q", secret)
-		}
-	}
+	assertNoSecretLeaks(t, report, short, long)
 	// Only opaque hashes appear.
 	if len(report.Edges) == 0 {
 		t.Fatal("expected at least one edge")
@@ -790,22 +701,11 @@ func TestAliasBounds(t *testing.T) {
 }
 
 func TestAliasStableOutput(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		io.WriteString(w, aliasPageBody(t,
-			newAliasRow("z", "model", "", "a"),
-			newAliasRow("a", "alias", "z"),
-			newAliasRow("m", "model", "", ""),
-		))
-	}))
-	defer server.Close()
-	c := newTestAliasCollector(t, map[string]config.Backend{
-		"backend": {URL: server.URL, Diagnostics: "llama_swap"},
-	})
-	r1, err := c.Collect(context.Background(), 1)
-	if err != nil {
-		t.Fatal(err)
-	}
+	r1, c := aliasServeAndCollect(t,
+		newAliasRow("z", "model", "", "a"),
+		newAliasRow("a", "alias", "z"),
+		newAliasRow("m", "model", "", ""),
+	)
 	r2, err := c.Collect(context.Background(), 1)
 	if err != nil {
 		t.Fatal(err)
@@ -821,14 +721,7 @@ func TestAliasStableOutput(t *testing.T) {
 }
 
 func TestAliasCloneAndConcurrency(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		io.WriteString(w, aliasPageBody(t, newAliasRow("m", "model", "", "a")))
-	}))
-	defer server.Close()
-	c := newTestAliasCollector(t, map[string]config.Backend{
-		"backend": {URL: server.URL, Diagnostics: "llama_swap"},
-	})
+	_, c := aliasServeAndCollect(t, newAliasRow("m", "model", "", "a"))
 
 	var wg sync.WaitGroup
 	reports := make([]AliasReport, 10)
@@ -867,28 +760,16 @@ func TestAliasCloneAndConcurrency(t *testing.T) {
 // truncated/incomplete, none of the retained edges may claim catalog_resolved:
 // the collector marks exact edges unknown.
 func TestAliasLateConflictAfterRowCap(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		rows := make([]aliasRow, 0, aliasMaxRowsPerBackend+2)
-		// Filler model rows fill the row cap.
-		for i := 0; i < aliasMaxRowsPerBackend; i++ {
-			rows = append(rows, newAliasRow(fmt.Sprintf("filler-%d", i), "model", "", ""))
-		}
-		// Late conflict: alias K points to two canonicals. It appears AFTER
-		// the 1000-row cap, so it is never inspected.
-		rows = append(rows, newAliasRow("K", "alias", "X"))
-		rows = append(rows, newAliasRow("K", "alias", "Y"))
-		io.WriteString(w, aliasPageBody(t, rows...))
-	}))
-	defer server.Close()
-
-	c := newTestAliasCollector(t, map[string]config.Backend{
-		"backend": {URL: server.URL, Diagnostics: "llama_swap"},
-	})
-	report, err := c.Collect(context.Background(), 1)
-	if err != nil {
-		t.Fatal(err)
+	rows := make([]aliasRow, 0, aliasMaxRowsPerBackend+2)
+	// Filler model rows fill the row cap.
+	for i := 0; i < aliasMaxRowsPerBackend; i++ {
+		rows = append(rows, newAliasRow(fmt.Sprintf("filler-%d", i), "model", "", ""))
 	}
+	// Late conflict: alias K points to two canonicals. It appears AFTER
+	// the 1000-row cap, so it is never inspected.
+	rows = append(rows, newAliasRow("K", "alias", "X"))
+	rows = append(rows, newAliasRow("K", "alias", "Y"))
+	report, _ := aliasServeAndCollect(t, rows...)
 	if !report.Truncated {
 		t.Fatal("expected report to be truncated by row cap")
 	}

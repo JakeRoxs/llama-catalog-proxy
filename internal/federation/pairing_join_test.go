@@ -21,13 +21,8 @@ import (
 )
 
 func TestJoinExpectedRejectsDiscoveredIdentityBeforeEnrollment(t *testing.T) {
-	ca, caKey := newRevocationTestCA(t, 1)
-	clientCertificate := newPairingJoinCertificate(t, ca, caKey, "node-a", nil)
+	ca, caKey, clientCertificate, roots, now, crl := newPairingJoinTestFixtures(t)
 	serverCertificate := newPairingJoinCertificate(t, ca, caKey, "node-b", []net.IP{net.ParseIP("127.0.0.1")})
-	roots := x509.NewCertPool()
-	roots.AddCert(ca)
-	now := time.Now().UTC()
-	crl := newRevocationTestCRL(t, ca, caKey, 1, now.Add(-time.Minute), now.Add(time.Hour))
 
 	var enrollRequests atomic.Int64
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -67,13 +62,8 @@ func TestJoinExpectedRejectsDiscoveredIdentityBeforeEnrollment(t *testing.T) {
 }
 
 func TestJoinExpectedPairsWithValidPeer(t *testing.T) {
-	ca, caKey := newRevocationTestCA(t, 1)
-	clientCertificate := newPairingJoinCertificate(t, ca, caKey, "node-a", nil)
+	ca, caKey, clientCertificate, roots, now, crl := newPairingJoinTestFixtures(t)
 	serverCertificate := newPairingJoinCertificate(t, ca, caKey, "node-b", []net.IP{net.ParseIP("127.0.0.1")})
-	roots := x509.NewCertPool()
-	roots.AddCert(ca)
-	now := time.Now().UTC()
-	crl := newRevocationTestCRL(t, ca, caKey, 1, now.Add(-time.Minute), now.Add(time.Hour))
 
 	var enrollRequests atomic.Int64
 	var inviteHeader string
@@ -158,6 +148,42 @@ func newPairingJoinCertificate(t *testing.T, ca *x509.Certificate, caKey *ecdsa.
 	return certificate
 }
 
+// newPairingJoinTestFixtures builds the CA, client identity certificate, trust
+// roots, CRL and clock shared by the JoinExpected security tests. The client
+// certificate identifies "node-a" with no SAN IP addresses.
+func newPairingJoinTestFixtures(t *testing.T) (ca *x509.Certificate, caKey *ecdsa.PrivateKey, clientCertificate tls.Certificate, roots *x509.CertPool, now time.Time, crl *x509.RevocationList) {
+	t.Helper()
+	ca, caKey = newRevocationTestCA(t, 1)
+	clientCertificate = newPairingJoinCertificate(t, ca, caKey, "node-a", nil)
+	roots = x509.NewCertPool()
+	roots.AddCert(ca)
+	now = time.Now().UTC()
+	crl = newRevocationTestCRL(t, ca, caKey, 1, now.Add(-time.Minute), now.Add(time.Hour))
+	return
+}
+
+// assertJoinExpectedRejectsPrivateEndpoint verifies that JoinExpected rejects
+// the given private/reserved endpoints before any network connection is
+// attempted, preserving the pre-flight endpoint policy.
+func assertJoinExpectedRejectsPrivateEndpoint(t *testing.T, store *PairingStore, invitationCode string, clientCertificate tls.Certificate, roots *x509.CertPool, crl *x509.RevocationList, endpoints ...string) {
+	t.Helper()
+	for _, ep := range endpoints {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, err := store.JoinExpected(ctx, ep, JoinExpectedOptions{
+			ExpectedNodeID: "node-b",
+			Code:           invitationCode,
+			Certificate:    clientCertificate,
+			Roots:          roots,
+			CRLs:           []*x509.RevocationList{crl},
+			MaxCRLAge:      24 * time.Hour,
+		})
+		if err == nil {
+			t.Fatalf("JoinExpected accepted private endpoint %q", ep)
+		}
+	}
+}
+
 // TestValidEndpointRejectsPrivateReservedIPs ensures validEndpoint rejects peer
 // endpoints whose host resolves to a private or reserved IP address, preventing
 // server-side request forgery to internal services (metadata endpoints,
@@ -228,12 +254,7 @@ func TestValidEndpointRejectsInvalidHostnames(t *testing.T) {
 // endpoints whose host is a private or reserved IP address before any network
 // connection is attempted.
 func TestJoinExpectedRejectsPrivateEndpoint(t *testing.T) {
-	ca, caKey := newRevocationTestCA(t, 1)
-	clientCertificate := newPairingJoinCertificate(t, ca, caKey, "node-a", nil)
-	roots := x509.NewCertPool()
-	roots.AddCert(ca)
-	now := time.Now().UTC()
-	crl := newRevocationTestCRL(t, ca, caKey, 1, now.Add(-time.Minute), now.Add(time.Hour))
+	_, _, clientCertificate, roots, now, crl := newPairingJoinTestFixtures(t)
 
 	_, store := pairingStoreFixture(t)
 	invitation, err := store.CreateInvitation("node-b", now)
@@ -247,21 +268,7 @@ func TestJoinExpectedRejectsPrivateEndpoint(t *testing.T) {
 		"https://[fe80::1]",
 		"https://0.0.0.0",
 	}
-	for _, ep := range privateEndpoints {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_, err := store.JoinExpected(ctx, ep, JoinExpectedOptions{
-			ExpectedNodeID: "node-b",
-			Code:           invitation.Code,
-			Certificate:    clientCertificate,
-			Roots:          roots,
-			CRLs:           []*x509.RevocationList{crl},
-			MaxCRLAge:      24 * time.Hour,
-		})
-		if err == nil {
-			t.Fatalf("JoinExpected accepted private endpoint %q", ep)
-		}
-	}
+	assertJoinExpectedRejectsPrivateEndpoint(t, store, invitation.Code, clientCertificate, roots, crl, privateEndpoints...)
 }
 
 // TestValidEndpointIP verifies validEndpointIP allows public addresses and
@@ -551,12 +558,7 @@ func TestJoinDialContextUnknownHost(t *testing.T) {
 // TestJoinExpectedRejectsLiteralPrivateIP verifies JoinExpected rejects a
 // literal private IP endpoint before any network connection is attempted.
 func TestJoinExpectedRejectsLiteralPrivateIP(t *testing.T) {
-	ca, caKey := newRevocationTestCA(t, 1)
-	clientCertificate := newPairingJoinCertificate(t, ca, caKey, "node-a", nil)
-	roots := x509.NewCertPool()
-	roots.AddCert(ca)
-	now := time.Now().UTC()
-	crl := newRevocationTestCRL(t, ca, caKey, 1, now.Add(-time.Minute), now.Add(time.Hour))
+	_, _, clientCertificate, roots, now, crl := newPairingJoinTestFixtures(t)
 
 	_, store := pairingStoreFixture(t)
 	invitation, err := store.CreateInvitation("node-b", now)
@@ -564,19 +566,7 @@ func TestJoinExpectedRejectsLiteralPrivateIP(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_, err = store.JoinExpected(ctx, "https://10.0.0.5", JoinExpectedOptions{
-		ExpectedNodeID: "node-b",
-		Code:           invitation.Code,
-		Certificate:    clientCertificate,
-		Roots:          roots,
-		CRLs:           []*x509.RevocationList{crl},
-		MaxCRLAge:      24 * time.Hour,
-	})
-	if err == nil {
-		t.Fatal("JoinExpected accepted literal private IP endpoint")
-	}
+	assertJoinExpectedRejectsPrivateEndpoint(t, store, invitation.Code, clientCertificate, roots, crl, "https://10.0.0.5")
 }
 
 // TestJoinDialContextNonLocalRejectsPrivateIP verifies that a non-.local

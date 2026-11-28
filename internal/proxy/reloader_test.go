@@ -24,21 +24,12 @@ func TestReloaderAppliesNewConfigWithoutRestart(t *testing.T) {
 	defer serverB.Close()
 
 	path := configPath(t)
-	writeReloaderConfig(t, path, serverA.URL)
-	reloader, initial, err := NewReloader(path, discardLogger(), nil, nil, nil, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	reloader, initial := newReloaderForTest(t, path, serverA.URL, discardLogger(), nil)
 	if initial.DefaultBackend != "default" {
 		t.Fatalf("DefaultBackend = %q", initial.DefaultBackend)
 	}
-	reloader.SetWatchInterval(20 * time.Millisecond)
-	reloader.Start()
-	t.Cleanup(reloader.Stop)
 
-	if got := probeUpstream(t, reloader); got != "A" {
-		t.Fatalf("initial upstream = %q, want A", got)
-	}
+	assertInitialUpstream(t, reloader, "A")
 
 	writeReloaderConfig(t, path, serverB.URL)
 	if err := waitForUpstream(t, reloader, "B"); err != nil {
@@ -51,18 +42,9 @@ func TestReloaderKeepsPreviousConfigWhenNewConfigIsInvalid(t *testing.T) {
 	defer serverA.Close()
 
 	path := configPath(t)
-	writeReloaderConfig(t, path, serverA.URL)
-	reloader, _, err := NewReloader(path, discardLogger(), nil, nil, nil, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	reloader.SetWatchInterval(20 * time.Millisecond)
-	reloader.Start()
-	t.Cleanup(reloader.Stop)
+	reloader, _ := newReloaderForTest(t, path, serverA.URL, discardLogger(), nil)
 
-	if got := probeUpstream(t, reloader); got != "A" {
-		t.Fatalf("initial upstream = %q, want A", got)
-	}
+	assertInitialUpstream(t, reloader, "A")
 
 	if err := os.WriteFile(path, []byte("unknown_field: true\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -81,17 +63,10 @@ func TestReloaderInvokesReloadCallbackWithNewConfig(t *testing.T) {
 	defer serverB.Close()
 
 	path := configPath(t)
-	writeReloaderConfig(t, path, serverA.URL)
 	reloaded := make(chan config.Config, 1)
-	reloader, _, err := NewReloader(path, discardLogger(), func(cfg config.Config) {
+	reloader, _ := newReloaderForTest(t, path, serverA.URL, discardLogger(), func(cfg config.Config) {
 		reloaded <- cfg
-	}, nil, nil, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	reloader.SetWatchInterval(20 * time.Millisecond)
-	reloader.Start()
-	t.Cleanup(reloader.Stop)
+	})
 
 	contents := "default_backend: default\nhealth_timeout: 40ms\ncatalog_timeout: 80ms\nbackends:\n  default:\n    url: " + serverB.URL + "\n"
 	if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
@@ -124,18 +99,11 @@ func TestReloaderDetectsSameSizeChangeWithUnchangedModTime(t *testing.T) {
 	}
 
 	path := configPath(t)
-	writeReloaderConfig(t, path, serverA.URL)
+	reloader, _ := newReloaderForTest(t, path, serverA.URL, discardLogger(), nil)
 	initial, err := os.Stat(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	reloader, _, err := NewReloader(path, discardLogger(), nil, nil, nil, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	reloader.SetWatchInterval(20 * time.Millisecond)
-	reloader.Start()
-	t.Cleanup(reloader.Stop)
 
 	writeReloaderConfig(t, path, serverB.URL)
 	if err := os.Chtimes(path, initial.ModTime(), initial.ModTime()); err != nil {
@@ -160,18 +128,9 @@ func TestReloaderReloadResetsHistoryStore(t *testing.T) {
 	defer serverB.Close()
 
 	path := configPath(t)
-	writeReloaderConfig(t, path, serverA.URL)
-	reloader, _, err := NewReloader(path, discardLogger(), nil, nil, nil, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	reloader.SetWatchInterval(20 * time.Millisecond)
-	reloader.Start()
-	t.Cleanup(reloader.Stop)
+	reloader, _ := newReloaderForTest(t, path, serverA.URL, discardLogger(), nil)
 
-	if got := probeUpstream(t, reloader); got != "A" {
-		t.Fatalf("initial upstream = %q, want A", got)
-	}
+	assertInitialUpstream(t, reloader, "A")
 
 	// Initial handler should have a nil history store (request_history disabled by default).
 	initialHandler := reloader.state.Load().handler.(*Handler)
@@ -207,18 +166,9 @@ func TestReloaderReloadReconstructsDiagnosticsCollectors(t *testing.T) {
 
 	path := configPath(t)
 	// Start with diagnostics API disabled (no key).
-	writeReloaderConfig(t, path, serverA.URL)
-	reloader, _, err := NewReloader(path, discardLogger(), nil, nil, nil, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	reloader.SetWatchInterval(20 * time.Millisecond)
-	reloader.Start()
-	t.Cleanup(reloader.Stop)
+	reloader, _ := newReloaderForTest(t, path, serverA.URL, discardLogger(), nil)
 
-	if got := probeUpstream(t, reloader); got != "A" {
-		t.Fatalf("initial upstream = %q, want A", got)
-	}
+	assertInitialUpstream(t, reloader, "A")
 
 	// Initial handler should have nil collectors (diagnostics API disabled).
 	initialHandler := reloader.state.Load().handler.(*Handler)
@@ -305,6 +255,31 @@ func waitForUpstream(t *testing.T, reloader *Reloader, want string) error {
 	return fmt.Errorf("timed out waiting for upstream %q", want)
 }
 
+// newReloaderForTest creates a reloader watching path with the given initial
+// backend URL, starts its watcher at a short interval, and registers a cleanup
+// to stop it. It returns the reloader and the config loaded at startup.
+func newReloaderForTest(t *testing.T, path, backendURL string, logger *slog.Logger, onReload func(config.Config)) (*Reloader, config.Config) {
+	t.Helper()
+	writeReloaderConfig(t, path, backendURL)
+	reloader, cfg, err := NewReloader(path, logger, onReload, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reloader.SetWatchInterval(20 * time.Millisecond)
+	reloader.Start()
+	t.Cleanup(reloader.Stop)
+	return reloader, cfg
+}
+
+// assertInitialUpstream probes the reloader and fails if the upstream in effect
+// when the reloader started is not the expected marker.
+func assertInitialUpstream(t *testing.T, reloader *Reloader, want string) {
+	t.Helper()
+	if got := probeUpstream(t, reloader); got != want {
+		t.Fatalf("initial upstream = %q, want %q", got, want)
+	}
+}
+
 func discardLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
@@ -336,19 +311,10 @@ func TestReloaderSuppressesIdenticalReloadFailures(t *testing.T) {
 	defer serverA.Close()
 
 	path := configPath(t)
-	writeReloaderConfig(t, path, serverA.URL)
 	logger, logs := captureLogger()
-	reloader, _, err := NewReloader(path, logger, nil, nil, nil, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	reloader.SetWatchInterval(20 * time.Millisecond)
-	reloader.Start()
-	t.Cleanup(reloader.Stop)
+	reloader, _ := newReloaderForTest(t, path, serverA.URL, logger, nil)
 
-	if got := probeUpstream(t, reloader); got != "A" {
-		t.Fatalf("initial upstream = %q, want A", got)
-	}
+	assertInitialUpstream(t, reloader, "A")
 
 	// Write an invalid config; the first failure is logged.
 	if err := os.WriteFile(path, []byte("unknown_field: true\n"), 0o600); err != nil {
@@ -387,19 +353,10 @@ func TestReloaderLogsRecoveryAndChangedFailure(t *testing.T) {
 	defer serverB.Close()
 
 	path := configPath(t)
-	writeReloaderConfig(t, path, serverA.URL)
 	logger, logs := captureLogger()
-	reloader, _, err := NewReloader(path, logger, nil, nil, nil, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	reloader.SetWatchInterval(20 * time.Millisecond)
-	reloader.Start()
-	t.Cleanup(reloader.Stop)
+	reloader, _ := newReloaderForTest(t, path, serverA.URL, logger, nil)
 
-	if got := probeUpstream(t, reloader); got != "A" {
-		t.Fatalf("initial upstream = %q, want A", got)
-	}
+	assertInitialUpstream(t, reloader, "A")
 
 	// First invalid config failure.
 	if err := os.WriteFile(path, []byte("unknown_field: true\n"), 0o600); err != nil {

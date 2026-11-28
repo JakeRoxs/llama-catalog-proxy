@@ -102,7 +102,7 @@ func TestLifecycleConstructionMakesNoRequestsAndSkipsDisabledBackends(t *testing
 }
 
 func TestLifecycleCollectRealSchemaMapsStates(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	report, err := lifecycleCollectSingleBackend(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet || r.URL.Path != lifecyclePath {
 			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
 		}
@@ -112,13 +112,7 @@ func TestLifecycleCollectRealSchemaMapsStates(t *testing.T) {
 			lifecycleRunningEntry("starting-model", "starting"),
 			lifecycleRunningEntry("stopping-model", "stopping"),
 		))
-	}))
-	defer server.Close()
-
-	c := newTestLifecycleCollector(t, map[string]config.Backend{
-		"backend": {URL: server.URL, Diagnostics: "llama_swap"},
 	})
-	report, err := c.Collect(context.Background(), 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -242,20 +236,41 @@ func lifecycleBackendStateFields(t *testing.T, st LifecycleBackendState, wantRow
 	}
 }
 
-func TestLifecycleRawFieldsAndSecretsNotCopied(t *testing.T) {
-	shortSecret := "SECRET"
-	longSecret := strings.Repeat("SECRET-LONG-", 50)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		// All raw fields carry secrets; only model and state are decoded.
-		io.WriteString(w, `{"running":[{"model":"m1","state":"ready","cmd":"`+shortSecret+`","proxy":"`+longSecret+`","ttl":300,"name":"`+shortSecret+`","description":"`+longSecret+`"}]}`)
-	}))
+// lifecycleCollectSingleBackend sets up a single-backend collector whose
+// /running server uses the given handler, collects, and returns the report.
+// It fails the test on any collection error. The server is closed when the
+// helper returns; the caller does not need to defer server.Close().
+func lifecycleCollectSingleBackend(t *testing.T, handler http.HandlerFunc) (LifecycleReport, error) {
+	t.Helper()
+	server := httptest.NewServer(handler)
 	defer server.Close()
-
 	c := newTestLifecycleCollector(t, map[string]config.Backend{
 		"backend": {URL: server.URL, Diagnostics: "llama_swap"},
 	})
-	report, err := c.Collect(context.Background(), 1)
+	return c.Collect(context.Background(), 1)
+}
+
+// lifecycleAssertBackendState asserts the backend state and reason for the
+// given backend ID. It fails the test if the state or reason does not match.
+func lifecycleAssertBackendState(t *testing.T, report LifecycleReport, backendID, wantState, wantReason string) {
+	t.Helper()
+	st := report.BackendStates[backendID]
+	if st.State != wantState {
+		t.Fatalf("backend %s state = %q, want %q", backendID, st.State, wantState)
+	}
+	if st.Reason != wantReason {
+		t.Fatalf("backend %s reason = %q, want %q", backendID, st.Reason, wantReason)
+	}
+}
+
+func TestLifecycleRawFieldsAndSecretsNotCopied(t *testing.T) {
+	shortSecret := "SECRET"
+	longSecret := strings.Repeat("SECRET-LONG-", 50)
+	report, err := lifecycleCollectSingleBackend(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		// All raw fields carry secrets; only model and state are decoded.
+		io.WriteString(w, `{"running":[{"model":"m1","state":"ready","cmd":"`+shortSecret+`","proxy":"`+longSecret+`","ttl":300,"name":"`+shortSecret+`","description":"`+longSecret+`"}]}`)
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -285,16 +300,10 @@ func TestLifecycleRawFieldsAndSecretsNotCopied(t *testing.T) {
 }
 
 func TestLifecycleReadySinceIsNilWhenNotExposed(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	report, err := lifecycleCollectSingleBackend(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		io.WriteString(w, lifecyclePageBody(t, lifecycleRunningEntry("m", "ready")))
-	}))
-	defer server.Close()
-
-	c := newTestLifecycleCollector(t, map[string]config.Backend{
-		"backend": {URL: server.URL, Diagnostics: "llama_swap"},
 	})
-	report, err := c.Collect(context.Background(), 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -311,16 +320,10 @@ func TestLifecycleReadySinceIsNilWhenNotExposed(t *testing.T) {
 func TestLifecycleAbsentModelsAreNotReported(t *testing.T) {
 	// /running returns only "m1"; "m2" is absent and must not be reported as
 	// unloaded. We simply do not create a row for it.
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	report, err := lifecycleCollectSingleBackend(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		io.WriteString(w, lifecyclePageBody(t, lifecycleRunningEntry("m1", "ready")))
-	}))
-	defer server.Close()
-
-	c := newTestLifecycleCollector(t, map[string]config.Backend{
-		"backend": {URL: server.URL, Diagnostics: "llama_swap"},
 	})
-	report, err := c.Collect(context.Background(), 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -373,192 +376,102 @@ func TestLifecycleDisabledBackendMakesNoRequests(t *testing.T) {
 }
 
 func TestLifecycleUnauthorized(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	report, err := lifecycleCollectSingleBackend(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
-	}))
-	defer server.Close()
-
-	c := newTestLifecycleCollector(t, map[string]config.Backend{
-		"backend": {URL: server.URL, Diagnostics: "llama_swap"},
 	})
-	report, err := c.Collect(context.Background(), 1)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(report.Models) != 0 {
 		t.Fatalf("expected 0 models on 401, got %d", len(report.Models))
 	}
-	st := report.BackendStates["backend"]
-	if st.State != lifecycleUnauthorizedState {
-		t.Fatalf("state = %q, want unauthorized", st.State)
-	}
-	if st.Reason != "authorization_required" {
-		t.Fatalf("reason = %q, want authorization_required", st.Reason)
-	}
-	if st.HTTPStatus != http.StatusUnauthorized {
-		t.Fatalf("http_status = %d, want 401", st.HTTPStatus)
+	lifecycleAssertBackendState(t, report, "backend", lifecycleUnauthorizedState, "authorization_required")
+	if report.BackendStates["backend"].HTTPStatus != http.StatusUnauthorized {
+		t.Fatalf("http_status = %d, want 401", report.BackendStates["backend"].HTTPStatus)
 	}
 }
 
 func TestLifecycleNotFound(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	report, err := lifecycleCollectSingleBackend(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
-	}))
-	defer server.Close()
-
-	c := newTestLifecycleCollector(t, map[string]config.Backend{
-		"backend": {URL: server.URL, Diagnostics: "llama_swap"},
 	})
-	report, err := c.Collect(context.Background(), 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	st := report.BackendStates["backend"]
-	if st.State != lifecycleUnsupportedState {
-		t.Fatalf("state = %q, want unsupported", st.State)
-	}
-	if st.Reason != "not_available" {
-		t.Fatalf("reason = %q, want not_available", st.Reason)
-	}
+	lifecycleAssertBackendState(t, report, "backend", lifecycleUnsupportedState, "not_available")
 }
 
 func TestLifecycleRedirectRefused(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	report, err := lifecycleCollectSingleBackend(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Location", "/elsewhere")
 		w.WriteHeader(http.StatusMovedPermanently)
-	}))
-	defer server.Close()
-
-	c := newTestLifecycleCollector(t, map[string]config.Backend{
-		"backend": {URL: server.URL, Diagnostics: "llama_swap"},
 	})
-	report, err := c.Collect(context.Background(), 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	st := report.BackendStates["backend"]
-	if st.State != lifecycleUnknownState {
-		t.Fatalf("state = %q, want unknown", st.State)
-	}
-	if st.Reason != "redirect_refused" {
-		t.Fatalf("reason = %q, want redirect_refused", st.Reason)
-	}
+	lifecycleAssertBackendState(t, report, "backend", lifecycleUnknownState, "redirect_refused")
 	// No redirect is followed: the client never issues a second request.
 }
 
 func TestLifecycleOversizedBody(t *testing.T) {
 	// Body larger than 1MiB.
 	big := strings.Repeat("x", int(lifecycleMaxResponseBytes)+1)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	report, err := lifecycleCollectSingleBackend(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		io.WriteString(w, `{"running":[],"padding":"`+big+`"}`)
-	}))
-	defer server.Close()
-
-	c := newTestLifecycleCollector(t, map[string]config.Backend{
-		"backend": {URL: server.URL, Diagnostics: "llama_swap"},
 	})
-	report, err := c.Collect(context.Background(), 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	st := report.BackendStates["backend"]
-	if st.State != lifecycleUnknownState {
-		t.Fatalf("state = %q, want unknown", st.State)
-	}
-	if st.Reason != "response_too_large" {
-		t.Fatalf("reason = %q, want response_too_large", st.Reason)
-	}
+	lifecycleAssertBackendState(t, report, "backend", lifecycleUnknownState, "response_too_large")
 	if len(report.Models) != 0 {
 		t.Fatalf("expected 0 models on oversized body, got %d", len(report.Models))
 	}
 }
 
 func TestLifecycleMalformedJSON(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	report, err := lifecycleCollectSingleBackend(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		io.WriteString(w, lifecyclePageBodyRaw(t, `{not valid json}`))
-	}))
-	defer server.Close()
-
-	c := newTestLifecycleCollector(t, map[string]config.Backend{
-		"backend": {URL: server.URL, Diagnostics: "llama_swap"},
 	})
-	report, err := c.Collect(context.Background(), 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	st := report.BackendStates["backend"]
-	if st.State != lifecycleUnknownState {
-		t.Fatalf("state = %q, want unknown", st.State)
-	}
-	if st.Reason != "invalid_json" {
-		t.Fatalf("reason = %q, want invalid_json", st.Reason)
-	}
+	lifecycleAssertBackendState(t, report, "backend", lifecycleUnknownState, "invalid_json")
 }
 
 func TestLifecycleMissingRunningField(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	report, err := lifecycleCollectSingleBackend(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		io.WriteString(w, `{"foo":"bar"}`)
-	}))
-	defer server.Close()
-
-	c := newTestLifecycleCollector(t, map[string]config.Backend{
-		"backend": {URL: server.URL, Diagnostics: "llama_swap"},
 	})
-	report, err := c.Collect(context.Background(), 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	st := report.BackendStates["backend"]
-	if st.State != lifecycleUnknownState {
-		t.Fatalf("state = %q, want unknown", st.State)
-	}
-	if st.Reason != "malformed_page" {
-		t.Fatalf("reason = %q, want malformed_page", st.Reason)
-	}
+	lifecycleAssertBackendState(t, report, "backend", lifecycleUnknownState, "malformed_page")
 }
 
 func TestLifecycleRunningFieldNull(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	report, err := lifecycleCollectSingleBackend(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		io.WriteString(w, `{"running":null}`)
-	}))
-	defer server.Close()
-
-	c := newTestLifecycleCollector(t, map[string]config.Backend{
-		"backend": {URL: server.URL, Diagnostics: "llama_swap"},
 	})
-	report, err := c.Collect(context.Background(), 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	st := report.BackendStates["backend"]
-	if st.State != lifecycleUnknownState {
-		t.Fatalf("state = %q, want unknown", st.State)
-	}
-	if st.Reason != "malformed_page" {
-		t.Fatalf("reason = %q, want malformed_page", st.Reason)
-	}
+	lifecycleAssertBackendState(t, report, "backend", lifecycleUnknownState, "malformed_page")
 }
 
 func TestLifecycleUnknownStateNotGuessed(t *testing.T) {
 	// Unrecognized state strings are reported unknown and never guessed.
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	report, err := lifecycleCollectSingleBackend(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		io.WriteString(w, lifecyclePageBody(t,
 			lifecycleRunningEntry("m1", "ready"),
 			lifecycleRunningEntry("m2", "frobbing"),
 			lifecycleRunningEntry("m3", ""),
 		))
-	}))
-	defer server.Close()
-
-	c := newTestLifecycleCollector(t, map[string]config.Backend{
-		"backend": {URL: server.URL, Diagnostics: "llama_swap"},
 	})
-	report, err := c.Collect(context.Background(), 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -645,16 +558,10 @@ func TestLifecyclePerBackendCountCap(t *testing.T) {
 	for i := 0; i < 150; i++ {
 		entries[i] = lifecycleRunningEntry(fmt.Sprintf("model-%d", i), "ready")
 	}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	report, err := lifecycleCollectSingleBackend(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		io.WriteString(w, lifecyclePageBody(t, entries...))
-	}))
-	defer server.Close()
-
-	c := newTestLifecycleCollector(t, map[string]config.Backend{
-		"backend": {URL: server.URL, Diagnostics: "llama_swap"},
 	})
-	report, err := c.Collect(context.Background(), 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -792,7 +699,7 @@ func TestLifecycleHeadersAndAPIKeyPassthrough(t *testing.T) {
 
 func TestLifecycleNoRedirectFollowing(t *testing.T) {
 	var redirects int
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	report, err := lifecycleCollectSingleBackend(t, func(w http.ResponseWriter, _ *http.Request) {
 		redirects++
 		if redirects == 1 {
 			w.Header().Set("Location", "/running")
@@ -801,13 +708,7 @@ func TestLifecycleNoRedirectFollowing(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		io.WriteString(w, lifecyclePageBody(t, lifecycleRunningEntry("m", "ready")))
-	}))
-	defer server.Close()
-
-	c := newTestLifecycleCollector(t, map[string]config.Backend{
-		"backend": {URL: server.URL, Diagnostics: "llama_swap"},
 	})
-	report, err := c.Collect(context.Background(), 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -878,16 +779,10 @@ func TestLifecycleInvalidURLForms(t *testing.T) {
 func TestLifecycleSourceSnapshotNotActivityCausation(t *testing.T) {
 	// The collector reports the current /running status snapshot only. It does
 	// not infer activity, queue depth, cold start, or time since start.
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	report, err := lifecycleCollectSingleBackend(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		io.WriteString(w, lifecyclePageBody(t, lifecycleRunningEntry("m", "starting")))
-	}))
-	defer server.Close()
-
-	c := newTestLifecycleCollector(t, map[string]config.Backend{
-		"backend": {URL: server.URL, Diagnostics: "llama_swap"},
 	})
-	report, err := c.Collect(context.Background(), 1)
 	if err != nil {
 		t.Fatal(err)
 	}
