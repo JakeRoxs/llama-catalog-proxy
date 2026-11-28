@@ -122,11 +122,18 @@ func compareCommand(args []string) error {
 	if err != nil {
 		return err
 	}
-	baseline, err := benchmark.ReadRun(directory, *baselineID)
+	return compareCommandWithDir(directory, *baselineID, *candidateID)
+}
+
+// compareCommandWithDir is the body of compareCommand extracted so it can be
+// exercised against an arbitrary directory (typically a temporary one)
+// without depending on the process working directory or the repository layout.
+func compareCommandWithDir(directory, baselineID, candidateID string) error {
+	baseline, err := benchmark.ReadRun(directory, baselineID)
 	if err != nil {
 		return err
 	}
-	candidate, err := benchmark.ReadRun(directory, *candidateID)
+	candidate, err := benchmark.ReadRun(directory, candidateID)
 	if err != nil {
 		return err
 	}
@@ -143,24 +150,33 @@ func compareCommand(args []string) error {
 }
 
 func reportDirectory() (string, error) {
-	directory, err := os.Getwd()
+	dir, err := os.Getwd()
 	if err != nil {
 		return "", errors.New("could not determine the working directory")
 	}
+	return reportDirectoryFrom(dir)
+}
+
+// reportDirectoryFrom walks up from startDir to locate the repository root
+// (marked by a .git directory) and returns the benchmark report directory.
+// It is extracted from reportDirectory so the repository-discovery behavior
+// can be exercised against temporary directories without changing the working
+// directory or mutating the repository.
+func reportDirectoryFrom(startDir string) (string, error) {
 	for {
-		gitPath := filepath.Join(directory, ".git")
+		gitPath := filepath.Join(startDir, ".git")
 		if _, err := os.Stat(gitPath); err == nil {
-			ignoreFile, err := os.ReadFile(filepath.Join(directory, ".gitignore"))
+			ignoreFile, err := os.ReadFile(filepath.Join(startDir, ".gitignore"))
 			if err != nil || !containsIgnoreRule(string(ignoreFile), benchmark.DefaultOutputDir+"/") {
 				return "", errors.New("repository .gitignore must exclude benchmark-runs/")
 			}
-			return filepath.Join(directory, benchmark.DefaultOutputDir), nil
+			return filepath.Join(startDir, benchmark.DefaultOutputDir), nil
 		}
-		parent := filepath.Dir(directory)
-		if parent == directory {
+		parent := filepath.Dir(startDir)
+		if parent == startDir {
 			return "", errors.New("could not locate the repository root")
 		}
-		directory = parent
+		startDir = parent
 	}
 }
 
