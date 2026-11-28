@@ -27,14 +27,9 @@ func testSchedulerStartupAndHandoff(t *testing.T, singleBackend bool) {
 	var freeRequests, statsRequests, runningRequests atomic.Int32
 	comfy := newComfyTestServer(t, &freeRequests, &statsRequests)
 	defer comfy.Close()
-	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/running" {
-			runningRequests.Add(1)
-			_, _ = io.WriteString(w, `{"running":[{"model":"resident","state":"ready"}]}`)
-			return
-		}
-		w.WriteHeader(http.StatusAccepted)
-	}))
+	backend := newComfyURunningTestServer(t, `{"running":[{"model":"resident","state":"ready"}]}`, func() {
+		runningRequests.Add(1)
+	})
 	defer backend.Close()
 
 	cfg := baseConfig(backend.URL)
@@ -78,6 +73,22 @@ func testSchedulerStartupAndHandoff(t *testing.T, singleBackend bool) {
 	}
 }
 
+// newComfyURunningTestServer returns a test server that responds to /running
+// with the given JSON body and to every other path with 202 Accepted. An
+// optional onRunning callback is invoked on each /running request, preserving
+// per-test counters that the inline handler previously updated directly.
+func newComfyURunningTestServer(t *testing.T, body string, onRunning func()) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/running" {
+			onRunning()
+			_, _ = io.WriteString(w, body)
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+}
+
 func TestSchedulerStartupProbeRejectsInconclusiveEvidence(t *testing.T) {
 	const ready = `{"running":[{"model":"resident","state":"ready"}]}`
 	tests := []struct {
@@ -93,36 +104,52 @@ func TestSchedulerStartupProbeRejectsInconclusiveEvidence(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			var calls atomic.Int32
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				switch r.URL.Path {
-				case "/running":
-					if calls.Add(1) == 1 {
-						_, _ = io.WriteString(w, tc.first)
-					} else {
-						_, _ = io.WriteString(w, tc.second)
-					}
-				case "/queue":
-					queue := tc.queue
-					if queue == "" {
-						queue = "[]"
-					}
-					_, _ = fmt.Fprintf(w, `{"queue_running":%s,"queue_pending":[]}`, queue)
-				default:
-					t.Errorf("unexpected probe: %s %s", r.Method, r.URL.Path)
-					http.NotFound(w, r)
-				}
-			}))
+			srv := newComfyUIProbeTestServer(t, tc.first, tc.second, tc.queue)
 			defer srv.Close()
-			probe, err := newComfyUISchedulerStartupProbe(config.Backend{URL: srv.URL}, srv.URL, nil,
-				&config.ComfyUILeaseConfig{PollInterval: "100ms"}, srv.Client())
-			if err != nil {
-				t.Fatal(err)
-			}
-			if probe(t.Context()) {
-				t.Fatal("inconclusive startup evidence accepted")
-			}
+			assertProbeStartupRejected(t, srv)
 		})
+	}
+}
+
+// newComfyUIProbeTestServer returns a test server that responds to /running with
+// first on the first call and second on subsequent calls, and to /queue with the
+// given queue body. Any other path is logged as an unexpected probe.
+func newComfyUIProbeTestServer(t *testing.T, first, second, queue string) *httptest.Server {
+	t.Helper()
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/running":
+			if calls.Add(1) == 1 {
+				_, _ = io.WriteString(w, first)
+			} else {
+				_, _ = io.WriteString(w, second)
+			}
+		case "/queue":
+			q := queue
+			if q == "" {
+				q = "[]"
+			}
+			_, _ = fmt.Fprintf(w, `{"queue_running":%s,"queue_pending":[]}`, q)
+		default:
+			t.Errorf("unexpected probe: %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	return srv
+}
+
+// assertProbeStartupRejected creates a scheduler startup probe against the given
+// test server and asserts that it rejects inconclusive evidence.
+func assertProbeStartupRejected(t *testing.T, srv *httptest.Server) {
+	t.Helper()
+	probe, err := newComfyUISchedulerStartupProbe(config.Backend{URL: srv.URL}, srv.URL, nil,
+		&config.ComfyUILeaseConfig{PollInterval: "100ms"}, srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if probe(t.Context()) {
+		t.Fatal("inconclusive startup evidence accepted")
 	}
 }
 
