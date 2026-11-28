@@ -49,7 +49,7 @@ function createUI(publicReadOnly = false) {
     globalThis.displayRun = displayRun;
     globalThis.displayComparison = displayComparison;
     ${source}
-  })()`, context);
+  })()`, context, { filename: join(__dirname, "app.js") });
   return { context, content: document.getElementById("evidence-content"), requests, ready };
 }
 

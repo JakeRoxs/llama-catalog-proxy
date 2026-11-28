@@ -96,27 +96,30 @@ func main() {
 		showDiagnostics: *showDiagnostics,
 	}
 
-	if handled, exitCode := runSpecialSubcommand(os.Args[1:], os.Stdout, os.Stderr); handled {
-		if exitCode != 0 {
-			os.Exit(1)
-		}
-		return
-	}
+	os.Exit(runMain(options, os.Args[1:], os.Stdout, os.Stderr))
+}
 
-	if handled, exitCode := runPreflight(options, os.Stdout, os.Stderr); handled {
-		if exitCode != 0 {
-			os.Exit(1)
-		}
-		return
+// runMain executes the program's dispatch and runtime startup. It returns the
+// exit code so that main() can translate it into an OS exit status. The special
+// subcommand and preflight branches terminate early; otherwise the server
+// runtime is started. Tests can invoke runMain directly with constructed
+// options and arguments without triggering os.Exit or starting production
+// servers.
+func runMain(options mainOptions, args []string, stdout, stderr io.Writer) int {
+	if handled, exitCode := runSpecialSubcommand(args, stdout, stderr); handled {
+		return exitCode
+	}
+	if handled, exitCode := runPreflight(options, stdout, stderr); handled {
+		return exitCode
 	}
 
 	cfg, logger, reloader, err := initializeRuntime(options.configPath)
 	if err != nil {
-		os.Exit(1)
+		return 1
 	}
 	listeners, err := openRuntimeListeners(cfg, reloader, logger)
 	if err != nil {
-		os.Exit(1)
+		return 1
 	}
 
 	reloader.Start()
@@ -127,11 +130,12 @@ func main() {
 
 	failed, err := serveAndShutdown(signals, listeners, reloader, logger)
 	if err != nil {
-		os.Exit(1)
+		return 1
 	}
 	if failed {
-		os.Exit(1)
+		return 1
 	}
+	return 0
 }
 
 // runSpecialSubcommand dispatches to the peer and comfyui-lease subcommands.
@@ -164,7 +168,7 @@ func runSpecialSubcommand(args []string, stdout, stderr io.Writer) (handled bool
 // and errors are returned to main() as exit code 1.
 func runPreflight(options mainOptions, stdout, stderr io.Writer) (handled bool, exitCode int) {
 	if options.showVersion {
-		fmt.Printf("llama-catalog-proxy %s (commit %s, built %s)\n", version, commit, buildDate)
+		fmt.Fprintf(stdout, "llama-catalog-proxy %s (commit %s, built %s)\n", version, commit, buildDate)
 		return true, 0
 	}
 	if options.healthcheckURL != "" {
@@ -179,7 +183,7 @@ func runPreflight(options mainOptions, stdout, stderr io.Writer) (handled bool, 
 			fmt.Fprintf(stderr, "configuration invalid: %v\n", err)
 			return true, 1
 		}
-		fmt.Println("configuration valid")
+		fmt.Fprintln(stdout, "configuration valid")
 		return true, 0
 	}
 	if options.showDiagnostics {

@@ -3,6 +3,7 @@ package proxy
 import (
 	"crypto/x509"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -582,5 +583,801 @@ func assertOwnerGrantRevoked(t *testing.T, reloader *Reloader, grant modelconfig
 	reloader.ServeHTTP(revokeResponse, revokeRequest)
 	if revokeResponse.Code != http.StatusNoContent {
 		t.Fatalf("owner grant revoke = %d %s", revokeResponse.Code, revokeResponse.Body.String())
+	}
+}
+
+// TestServeAdminPairing404AndInvalidRequest covers the default 404 response,
+// invalid query/path rejection, and wrong-method fallthrough for all dispatch
+// routes. No route handler is invoked; only serveAdminPairing and the dispatch
+// default cases execute.
+func TestServeAdminPairing404AndInvalidRequest(t *testing.T) {
+	directory := t.TempDir()
+	if err := os.Chmod(directory, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	store, err := federation.OpenPairingStore(directory, "lab.example", "node-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	audit := newTestAuditStore(t, "node-a")
+	logger := discardLogger()
+	auth, err := newAdminAuth(&config.ManagementUIConfig{
+		IssuerURL:    "https://identity.example",
+		ClientID:     "catalog",
+		ClientSecret: strings.Repeat("c", 32),
+		RedirectURL:  "https://catalog.example/admin/auth/callback",
+		RoleGroups:   map[string][]string{"administer_federation": {"federation-admins"}},
+	}, logger, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	auth.sessions["admin-session"] = adminSession{subject: "operator", roles: []string{"administer_federation"}, csrf: "admin-csrf", lastSeen: now, expiresAt: now.Add(time.Hour)}
+	reloader := &Reloader{logger: logger, adminAuth: auth, auditStore: audit}
+	reloader.state.Store(&reloaderState{
+		peer:         &config.PeerConfig{NodeID: "node-a", FederationID: "lab.example"},
+		pairingStore: store,
+	})
+
+	request := func(method, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "https://catalog.example"+path, strings.NewReader(body))
+		req.AddCookie(&http.Cookie{Name: adminSessionCookie, Value: "admin-session"})
+		req.Header.Set("Origin", "https://catalog.example")
+		req.Header.Set(adminCSRFHeader, "admin-csrf")
+		req.Header.Set("Content-Type", "application/json")
+		response := httptest.NewRecorder()
+		reloader.ServeHTTP(response, req)
+		return response
+	}
+
+	// Unknown route returns 404 with Allow header.
+	response := request(http.MethodGet, "/admin/api/v1/federation/unknown", "")
+	if response.Code != http.StatusNotFound {
+		t.Fatalf("unknown route status = %d body=%q", response.Code, response.Body.String())
+	}
+	allow := response.Header().Get("Allow")
+	if !strings.Contains(allow, "GET") || !strings.Contains(allow, "POST") || !strings.Contains(allow, "DELETE") {
+		t.Fatalf("missing Allow header: %q", allow)
+	}
+
+	// Invalid query string rejected before auth/CSRF.
+	if response := request(http.MethodPost, "/admin/api/v1/federation/invitations?foo=bar", `{"node_id":"node-b"}`); response.Code != http.StatusBadRequest {
+		t.Fatalf("invalid query status = %d", response.Code)
+	}
+
+	// DELETE on the invitations collection is not a route; DELETE requires an ID.
+	if response := request(http.MethodDelete, "/admin/api/v1/federation/invitations", ""); response.Code != http.StatusNotFound {
+		t.Fatalf("DELETE invitations collection status = %d", response.Code)
+	}
+
+	// Wrong method for members (POST instead of GET) falls through to 404.
+	if response := request(http.MethodPost, "/admin/api/v1/federation/members", ""); response.Code != http.StatusNotFound {
+		t.Fatalf("POST members status = %d", response.Code)
+	}
+
+	// Wrong method for join (GET instead of POST) falls through to 404.
+	if response := request(http.MethodGet, "/admin/api/v1/federation/join", ""); response.Code != http.StatusNotFound {
+		t.Fatalf("GET join status = %d", response.Code)
+	}
+
+	// DELETE to collection endpoint (should be DELETE with /{id}) falls through to 404.
+	if response := request(http.MethodDelete, "/admin/api/v1/federation/catalog-grants", ""); response.Code != http.StatusNotFound {
+		t.Fatalf("DELETE catalog-grants status = %d", response.Code)
+	}
+	if response := request(http.MethodDelete, "/admin/api/v1/federation/grants", ""); response.Code != http.StatusNotFound {
+		t.Fatalf("DELETE grants collection status = %d", response.Code)
+	}
+}
+
+// TestAdminPairingInvalidPayloadAndContentType covers decodeAdminPairingJSON
+// validation and input validation for invitation, catalog grant, inference
+// grant, and owner grant create endpoints.
+func TestAdminPairingInvalidPayloadAndContentType(t *testing.T) {
+	directory := t.TempDir()
+	if err := os.Chmod(directory, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	store, err := federation.OpenPairingStore(directory, "lab.example", "node-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if _, err := store.AddMember("node-b", strings.Repeat("a", 64), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	audit := newTestAuditStore(t, "node-a")
+	logger := discardLogger()
+	auth, err := newAdminAuth(&config.ManagementUIConfig{
+		IssuerURL:    "https://identity.example",
+		ClientID:     "catalog",
+		ClientSecret: strings.Repeat("c", 32),
+		RedirectURL:  "https://catalog.example/admin/auth/callback",
+		RoleGroups:   map[string][]string{"administer_federation": {"federation-admins"}},
+	}, logger, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	auth.sessions["admin-session"] = adminSession{subject: "operator", roles: []string{"administer_federation"}, csrf: "admin-csrf", lastSeen: now, expiresAt: now.Add(time.Hour)}
+	reloader := &Reloader{logger: logger, adminAuth: auth, auditStore: audit}
+	reloader.state.Store(&reloaderState{
+		peer:         &config.PeerConfig{NodeID: "node-a", FederationID: "lab.example"},
+		pairingStore: store,
+	})
+
+	post := func(path, contentType, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "https://catalog.example"+path, strings.NewReader(body))
+		req.AddCookie(&http.Cookie{Name: adminSessionCookie, Value: "admin-session"})
+		req.Header.Set("Origin", "https://catalog.example")
+		req.Header.Set(adminCSRFHeader, "admin-csrf")
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
+		}
+		response := httptest.NewRecorder()
+		reloader.ServeHTTP(response, req)
+		return response
+	}
+
+	// Bad JSON body.
+	if response := post("/admin/api/v1/federation/invitations", "application/json", `not json`); response.Code != http.StatusBadRequest {
+		t.Fatalf("bad JSON status = %d", response.Code)
+	}
+
+	// Wrong content type.
+	if response := post("/admin/api/v1/federation/invitations", "text/plain", `{"node_id":"node-b"}`); response.Code != http.StatusBadRequest {
+		t.Fatalf("wrong content type status = %d", response.Code)
+	}
+
+	// Missing node_id.
+	if response := post("/admin/api/v1/federation/invitations", "application/json", `{}`); response.Code != http.StatusBadRequest {
+		t.Fatalf("missing node_id status = %d", response.Code)
+	}
+
+	// Empty node_id.
+	if response := post("/admin/api/v1/federation/invitations", "application/json", `{"node_id":""}`); response.Code != http.StatusBadRequest {
+		t.Fatalf("empty node_id status = %d", response.Code)
+	}
+
+	// Body too long (>4096).
+	bigBody := strings.Repeat("a", 5000)
+	if response := post("/admin/api/v1/federation/invitations", "application/json", bigBody); response.Code != http.StatusBadRequest {
+		t.Fatalf("body too long status = %d", response.Code)
+	}
+
+	// Transfer-Encoding set.
+	req := httptest.NewRequest(http.MethodPost, "https://catalog.example/admin/api/v1/federation/invitations", strings.NewReader(`{"node_id":"node-b"}`))
+	req.AddCookie(&http.Cookie{Name: adminSessionCookie, Value: "admin-session"})
+	req.Header.Set("Origin", "https://catalog.example")
+	req.Header.Set(adminCSRFHeader, "admin-csrf")
+	req.Header.Set("Content-Type", "application/json")
+	req.TransferEncoding = []string{"chunked"}
+	response := httptest.NewRecorder()
+	reloader.ServeHTTP(response, req)
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("transfer encoding status = %d", response.Code)
+	}
+
+	// Unknown fields are rejected by DisallowUnknownFields.
+	if response := post("/admin/api/v1/federation/invitations", "application/json", `{"node_id":"node-b","unknown":"field"}`); response.Code != http.StatusBadRequest {
+		t.Fatalf("unknown fields status = %d", response.Code)
+	}
+
+	// Inference grant: missing both allow and route flags.
+	if response := post("/admin/api/v1/federation/inference-grants", "application/json", `{"node_id":"node-b","allow_incoming_inference":false,"route_outgoing_inference":false}`); response.Code != http.StatusBadRequest {
+		t.Fatalf("inference no flags status = %d", response.Code)
+	}
+
+	// Owner grant: missing confirmation.
+	if response := post("/admin/api/v1/federation/grants", "application/json", `{"requester_node_id":"node-b","backend_id":"backend-a","model_ids":["model"],"expires_in":"24h","confirm_grant":false}`); response.Code != http.StatusBadRequest {
+		t.Fatalf("owner grant missing confirmation status = %d", response.Code)
+	}
+}
+
+type adminPairingStatusCase struct {
+	method string
+	path   string
+	body   string
+}
+
+func sendAdminPairingTestRequest(reloader *Reloader, method, path, body string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, "https://catalog.example"+path, strings.NewReader(body))
+	req.AddCookie(&http.Cookie{Name: adminSessionCookie, Value: "admin-session"})
+	if method != http.MethodGet {
+		req.Header.Set("Origin", "https://catalog.example")
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(adminCSRFHeader, "admin-csrf")
+	}
+	response := httptest.NewRecorder()
+	reloader.ServeHTTP(response, req)
+	return response
+}
+
+func assertAdminPairingStatusCases(t *testing.T, reloader *Reloader, expected int, cases ...adminPairingStatusCase) {
+	t.Helper()
+	for _, testCase := range cases {
+		response := sendAdminPairingTestRequest(reloader, testCase.method, testCase.path, testCase.body)
+		if response.Code != expected {
+			t.Errorf("%s %s status = %d body=%q, want %d", testCase.method, testCase.path, response.Code, response.Body.String(), expected)
+		}
+	}
+}
+
+// TestAdminPairingStoreUnavailable covers nil state, unavailable stores, and a
+// stopped reloader across read, create, and revoke routes.
+func TestAdminPairingStoreUnavailable(t *testing.T) {
+	audit := newTestAuditStore(t, "node-a")
+	logger := discardLogger()
+	auth, err := newAdminAuth(&config.ManagementUIConfig{
+		IssuerURL:    "https://identity.example",
+		ClientID:     "catalog",
+		ClientSecret: strings.Repeat("c", 32),
+		RedirectURL:  "https://catalog.example/admin/auth/callback",
+		RoleGroups:   map[string][]string{"administer_federation": {"federation-admins"}},
+	}, logger, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	auth.sessions["admin-session"] = adminSession{subject: "operator", roles: []string{"administer_federation"}, csrf: "admin-csrf", lastSeen: now, expiresAt: now.Add(time.Hour)}
+	reloader := &Reloader{logger: logger, adminAuth: auth, auditStore: audit}
+
+	// Nil state: every store-dependent handler returns 503.
+	reloader.state.Store(nil)
+	assertAdminPairingStatusCases(t, reloader, http.StatusServiceUnavailable,
+		adminPairingStatusCase{http.MethodGet, "/admin/api/v1/federation/members", ""},
+		adminPairingStatusCase{http.MethodGet, "/admin/api/v1/federation/invitations", ""},
+		adminPairingStatusCase{http.MethodGet, "/admin/api/v1/federation/catalog-grants", ""},
+		adminPairingStatusCase{http.MethodGet, "/admin/api/v1/federation/inference-grants", ""},
+		adminPairingStatusCase{http.MethodGet, "/admin/api/v1/federation/grants", ""},
+		adminPairingStatusCase{http.MethodPost, "/admin/api/v1/federation/invitations", `{"node_id":"node-b"}`},
+		adminPairingStatusCase{http.MethodPost, "/admin/api/v1/federation/catalog-grants", `{"node_id":"node-b"}`},
+		adminPairingStatusCase{http.MethodPost, "/admin/api/v1/federation/inference-grants", `{"node_id":"node-b","allow_incoming_inference":true,"route_outgoing_inference":true}`},
+		adminPairingStatusCase{http.MethodPost, "/admin/api/v1/federation/grants", `{"requester_node_id":"node-b","backend_id":"backend-a","model_ids":["model"],"expires_in":"24h","confirm_grant":true}`},
+	)
+
+	// A valid peer config without a pairing store remains unavailable.
+	reloader.state.Store(&reloaderState{peer: &config.PeerConfig{NodeID: "node-a", FederationID: "lab.example"}})
+	assertAdminPairingStatusCases(t, reloader, http.StatusServiceUnavailable,
+		adminPairingStatusCase{http.MethodGet, "/admin/api/v1/federation/members", ""},
+	)
+
+	// Every mutation route rejects a stopped reloader.
+	reloader.stopped = true
+	assertAdminPairingStatusCases(t, reloader, http.StatusServiceUnavailable,
+		adminPairingStatusCase{http.MethodPost, "/admin/api/v1/federation/invitations", `{"node_id":"node-b"}`},
+		adminPairingStatusCase{http.MethodPost, "/admin/api/v1/federation/catalog-grants", `{"node_id":"node-b"}`},
+		adminPairingStatusCase{http.MethodPost, "/admin/api/v1/federation/inference-grants", `{"node_id":"node-b","allow_incoming_inference":true,"route_outgoing_inference":true}`},
+		adminPairingStatusCase{http.MethodPost, "/admin/api/v1/federation/grants", `{"requester_node_id":"node-b","backend_id":"backend-a","model_ids":["model"],"expires_in":"24h","confirm_grant":true}`},
+		adminPairingStatusCase{http.MethodDelete, "/admin/api/v1/federation/catalog-grants/node-b", ""},
+		adminPairingStatusCase{http.MethodDelete, "/admin/api/v1/federation/inference-grants/node-b", ""},
+		adminPairingStatusCase{http.MethodDelete, "/admin/api/v1/federation/members/node-b", ""},
+		adminPairingStatusCase{http.MethodDelete, "/admin/api/v1/federation/invitations/node-b", ""},
+		adminPairingStatusCase{http.MethodDelete, "/admin/api/v1/federation/grants/" + strings.Repeat("a", 32), ""},
+	)
+}
+
+// TestRevokeNonExistentGrant covers the 404 paths for revoking resources that
+// do not exist in the store, and the 400 path for invalid owner grant IDs.
+func TestRevokeNonExistentGrant(t *testing.T) {
+	root := t.TempDir()
+	membershipDir := filepath.Join(root, "membership")
+	catalogGrantDir := filepath.Join(root, "catalog-grants")
+	ownerGrantDir := filepath.Join(root, "owner-grants")
+	if err := os.Mkdir(membershipDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(catalogGrantDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(ownerGrantDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	members, err := federation.OpenPairingStore(membershipDir, "lab.example", "node-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer members.Close()
+	grants, err := federation.OpenCatalogGrantStore(catalogGrantDir, "lab.example", "node-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer grants.Close()
+	audit := newTestAuditStore(t, "node-a")
+	logger := discardLogger()
+	auth, err := newAdminAuth(&config.ManagementUIConfig{
+		IssuerURL:    "https://identity.example",
+		ClientID:     "catalog",
+		ClientSecret: strings.Repeat("c", 32),
+		RedirectURL:  "https://catalog.example/admin/auth/callback",
+		RoleGroups:   map[string][]string{"administer_federation": {"federation-admins"}},
+	}, logger, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	auth.sessions["admin-session"] = adminSession{subject: "operator", roles: []string{"administer_federation"}, csrf: "admin-csrf", lastSeen: now, expiresAt: now.Add(time.Hour)}
+	reloader := &Reloader{logger: logger, adminAuth: auth, auditStore: audit}
+	reloader.state.Store(&reloaderState{
+		peer:              &config.PeerConfig{NodeID: "node-a", FederationID: "lab.example"},
+		pairingStore:      members,
+		catalogGrantStore: grants,
+		management:        &config.ManagementConfig{DelegatedStore: &config.DelegatedStoreConfig{GrantDirectory: ownerGrantDir}},
+		auditStore:        audit,
+	})
+
+	request := func(method, path, session, csrf, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "https://catalog.example"+path, strings.NewReader(body))
+		req.AddCookie(&http.Cookie{Name: adminSessionCookie, Value: session})
+		if method != http.MethodGet {
+			req.Header.Set("Origin", "https://catalog.example")
+			req.Header.Set("Content-Type", "application/json")
+			if csrf != "" {
+				req.Header.Set(adminCSRFHeader, csrf)
+			}
+		}
+		response := httptest.NewRecorder()
+		reloader.ServeHTTP(response, req)
+		return response
+	}
+
+	// Revoke catalog grant for non-existent node -> 404.
+	if response := request(http.MethodDelete, "/admin/api/v1/federation/catalog-grants/nonexistent", "admin-session", "admin-csrf", ""); response.Code != http.StatusNotFound {
+		t.Fatalf("revoke nonexistent catalog grant status = %d", response.Code)
+	}
+
+	// Revoke inference grant for non-existent node -> 404.
+	if response := request(http.MethodDelete, "/admin/api/v1/federation/inference-grants/nonexistent", "admin-session", "admin-csrf", ""); response.Code != http.StatusNotFound {
+		t.Fatalf("revoke nonexistent inference grant status = %d", response.Code)
+	}
+
+	// Remove member that does not exist -> 404.
+	if response := request(http.MethodDelete, "/admin/api/v1/federation/members/nonexistent", "admin-session", "admin-csrf", ""); response.Code != http.StatusNotFound {
+		t.Fatalf("remove nonexistent member status = %d", response.Code)
+	}
+
+	// Remove invitation that does not exist -> 404.
+	if response := request(http.MethodDelete, "/admin/api/v1/federation/invitations/nonexistent", "admin-session", "admin-csrf", ""); response.Code != http.StatusNotFound {
+		t.Fatalf("remove nonexistent invitation status = %d", response.Code)
+	}
+
+	// Revoke owner grant with invalid ID -> 400.
+	if response := request(http.MethodDelete, "/admin/api/v1/federation/grants/invalid-id", "admin-session", "admin-csrf", ""); response.Code != http.StatusBadRequest {
+		t.Fatalf("revoke invalid owner grant ID status = %d", response.Code)
+	}
+
+	// Revoke owner grant for non-existent grant -> 404.
+	if response := request(http.MethodDelete, "/admin/api/v1/federation/grants/"+strings.Repeat("a", 32), "admin-session", "admin-csrf", ""); response.Code != http.StatusNotFound {
+		t.Fatalf("revoke nonexistent owner grant status = %d body=%q", response.Code, response.Body.String())
+	}
+}
+
+// TestDuplicateInvitationRejected covers the store rejecting a second active
+// invitation for the same node.
+func TestDuplicateInvitationRejected(t *testing.T) {
+	directory := t.TempDir()
+	if err := os.Chmod(directory, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	store, err := federation.OpenPairingStore(directory, "lab.example", "node-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	audit := newTestAuditStore(t, "node-a")
+	logger := discardLogger()
+	auth, err := newAdminAuth(&config.ManagementUIConfig{
+		IssuerURL:    "https://identity.example",
+		ClientID:     "catalog",
+		ClientSecret: strings.Repeat("c", 32),
+		RedirectURL:  "https://catalog.example/admin/auth/callback",
+		RoleGroups:   map[string][]string{"administer_federation": {"federation-admins"}},
+	}, logger, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	auth.sessions["admin-session"] = adminSession{subject: "operator", roles: []string{"administer_federation"}, csrf: "admin-csrf", lastSeen: now, expiresAt: now.Add(time.Hour)}
+	reloader := &Reloader{logger: logger, adminAuth: auth, auditStore: audit}
+	reloader.state.Store(&reloaderState{
+		peer:         &config.PeerConfig{NodeID: "node-a", FederationID: "lab.example"},
+		pairingStore: store,
+	})
+
+	createInvitation := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "https://catalog.example/admin/api/v1/federation/invitations", strings.NewReader(`{"node_id":"node-b"}`))
+		req.AddCookie(&http.Cookie{Name: adminSessionCookie, Value: "admin-session"})
+		req.Header.Set("Origin", "https://catalog.example")
+		req.Header.Set(adminCSRFHeader, "admin-csrf")
+		req.Header.Set("Content-Type", "application/json")
+		response := httptest.NewRecorder()
+		reloader.ServeHTTP(response, req)
+		return response
+	}
+	if response := createInvitation(); response.Code != http.StatusCreated {
+		t.Fatalf("first invitation status = %d %s", response.Code, response.Body.String())
+	}
+	if response := createInvitation(); response.Code != http.StatusBadRequest {
+		t.Fatalf("duplicate invitation status = %d %s", response.Code, response.Body.String())
+	}
+}
+
+// TestConfiguredPairingJoinOrigin covers the origin-matching helper used by the
+// join handler to approve or reject web pairing origins.
+func TestConfiguredPairingJoinOrigin(t *testing.T) {
+	// Exact match.
+	if origin, ok := configuredPairingJoinOrigin([]string{"https://peer.example"}, "https://peer.example"); !ok || origin != "https://peer.example" {
+		t.Fatalf("exact match = %q, %v", origin, ok)
+	}
+
+	// Submitted URL with trailing slash matches configured origin without.
+	if origin, ok := configuredPairingJoinOrigin([]string{"https://peer.example"}, "https://peer.example/"); !ok || origin != "https://peer.example" {
+		t.Fatalf("trailing slash submitted = %q, %v", origin, ok)
+	}
+
+	// Configured origin with trailing slash matches submitted URL without.
+	if origin, ok := configuredPairingJoinOrigin([]string{"https://peer.example/"}, "https://peer.example"); !ok || origin != "https://peer.example/" {
+		t.Fatalf("configured trailing slash = %q, %v", origin, ok)
+	}
+
+	// No match for unconfigured origin.
+	if _, ok := configuredPairingJoinOrigin([]string{"https://peer.example"}, "https://other.example"); ok {
+		t.Fatal("unexpected match for unconfigured origin")
+	}
+
+	// Empty origins list never matches.
+	if _, ok := configuredPairingJoinOrigin([]string{}, "https://peer.example"); ok {
+		t.Fatal("unexpected match with empty origins")
+	}
+
+	// Empty submitted URL never matches.
+	if _, ok := configuredPairingJoinOrigin([]string{"https://peer.example"}, ""); ok {
+		t.Fatal("unexpected match with empty submitted URL")
+	}
+}
+
+// TestFindOwnerGrantMetadata covers the pure metadata lookup helper.
+func TestFindOwnerGrantMetadata(t *testing.T) {
+	grants := []modelconfig.OwnerGrant{
+		{ID: "grant-1", TargetID: "target-a", ModelIDs: []string{"model"}},
+		{ID: "grant-2", TargetID: "target-b", ModelIDs: []string{"model-1", "model-2"}},
+		{ID: "grant-3", TargetID: "target-c"},
+	}
+
+	// Grant found with exactly one model returns that model ID.
+	targetID, modelID := findOwnerGrantMetadata(grants, "grant-1")
+	if targetID != "target-a" || modelID != "model" {
+		t.Fatalf("single model metadata = %q, %q", targetID, modelID)
+	}
+
+	// Grant found with multiple models returns blank model ID.
+	targetID, modelID = findOwnerGrantMetadata(grants, "grant-2")
+	if targetID != "target-b" || modelID != "" {
+		t.Fatalf("multiple models metadata = %q, %q", targetID, modelID)
+	}
+
+	// Grant found with no models returns blank model ID.
+	targetID, modelID = findOwnerGrantMetadata(grants, "grant-3")
+	if targetID != "target-c" || modelID != "" {
+		t.Fatalf("no models metadata = %q, %q", targetID, modelID)
+	}
+
+	// Grant not found returns blank values.
+	targetID, modelID = findOwnerGrantMetadata(grants, "nonexistent")
+	if targetID != "" || modelID != "" {
+		t.Fatalf("not found metadata = %q, %q", targetID, modelID)
+	}
+
+	// Empty list returns blank values.
+	targetID, modelID = findOwnerGrantMetadata(nil, "grant-1")
+	if targetID != "" || modelID != "" {
+		t.Fatalf("empty list metadata = %q, %q", targetID, modelID)
+	}
+}
+
+// TestRandomOwnerGrantID covers random owner grant ID generation.
+func TestRandomOwnerGrantID(t *testing.T) {
+	id1, err := randomOwnerGrantID()
+	if err != nil {
+		t.Fatalf("random owner grant ID error = %v", err)
+	}
+	if len(id1) != 32 {
+		t.Fatalf("random owner grant ID length = %d", len(id1))
+	}
+	for _, c := range id1 {
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			t.Fatalf("random owner grant ID not hex: %q", id1)
+		}
+	}
+
+	// IDs are unique across calls.
+	id2, err := randomOwnerGrantID()
+	if err != nil {
+		t.Fatalf("random owner grant ID error = %v", err)
+	}
+	if id1 == id2 {
+		t.Fatal("random owner grant IDs are not unique")
+	}
+}
+
+// TestValidateOwnerGrantRequest covers all validation paths for owner grant
+// create requests: confirmation, node IDs, model count, and expiry lifetime.
+func TestValidateOwnerGrantRequest(t *testing.T) {
+	invalidRequests := []struct {
+		name string
+		body string
+	}{
+		{"missing confirmation", `{"requester_node_id":"node-b","backend_id":"backend-a","model_ids":["model"],"expires_in":"24h","confirm_grant":false}`},
+		{"invalid requester node ID", `{"requester_node_id":"invalid!","backend_id":"backend-a","model_ids":["model"],"expires_in":"24h","confirm_grant":true}`},
+		{"invalid backend ID", `{"requester_node_id":"node-b","backend_id":"invalid!","model_ids":["model"],"expires_in":"24h","confirm_grant":true}`},
+		{"empty model IDs", `{"requester_node_id":"node-b","backend_id":"backend-a","model_ids":[],"expires_in":"24h","confirm_grant":true}`},
+		{"invalid expiry", `{"requester_node_id":"node-b","backend_id":"backend-a","model_ids":["model"],"expires_in":"invalid","confirm_grant":true}`},
+		{"expiry too short", `{"requester_node_id":"node-b","backend_id":"backend-a","model_ids":["model"],"expires_in":"1m","confirm_grant":true}`},
+		{"expiry too long", `{"requester_node_id":"node-b","backend_id":"backend-a","model_ids":["model"],"expires_in":"100d","confirm_grant":true}`},
+	}
+	for _, testCase := range invalidRequests {
+		t.Run(testCase.name, func(t *testing.T) {
+			assertOwnerGrantRequestRejected(t, testCase.body)
+		})
+	}
+
+	manyModels := make([]string, 0, modelconfig.MaxOwnerGrantModels+1)
+	for i := 0; i < modelconfig.MaxOwnerGrantModels+1; i++ {
+		manyModels = append(manyModels, fmt.Sprintf("model-%d", i))
+	}
+	modelIDsBytes, err := json.Marshal(manyModels)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertOwnerGrantRequestRejected(t, fmt.Sprintf(
+		`{"requester_node_id":"node-b","backend_id":"backend-a","model_ids":%s,"expires_in":"24h","confirm_grant":true}`,
+		modelIDsBytes,
+	))
+
+	response, input, lifetime, ok := validateOwnerGrantRequestBody(
+		`{"requester_node_id":"node-b","backend_id":"backend-a","model_ids":["model"],"expires_in":"24h","confirm_grant":true}`,
+	)
+	if !ok {
+		t.Fatalf("valid request rejected: status=%d body=%q", response.Code, response.Body.String())
+	}
+	if input.RequesterNodeID != "node-b" || input.BackendID != "backend-a" || len(input.ModelIDs) != 1 || input.ModelIDs[0] != "model" {
+		t.Fatalf("parsed request = %+v", input)
+	}
+	if lifetime != 24*time.Hour {
+		t.Fatalf("lifetime = %v", lifetime)
+	}
+}
+
+func validateOwnerGrantRequestBody(body string) (*httptest.ResponseRecorder, *ownerGrantCreateRequest, time.Duration, bool) {
+	req := httptest.NewRequest(http.MethodPost, "https://catalog.example/admin/api/v1/federation/grants", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+	input, lifetime, ok := validateOwnerGrantRequest(response, req)
+	return response, input, lifetime, ok
+}
+
+func assertOwnerGrantRequestRejected(t *testing.T, body string) {
+	t.Helper()
+	response, _, _, ok := validateOwnerGrantRequestBody(body)
+	if ok || response.Code != http.StatusBadRequest {
+		t.Fatalf("invalid owner grant request = %v, status=%d body=%q", ok, response.Code, response.Body.String())
+	}
+}
+
+// TestAuthorizeOwnerGrantTarget covers all authorization paths: stopped state,
+// store unavailable, non-local backend, missing manage_settings ceiling,
+// unpaired requester, and missing management target.
+func TestAuthorizeOwnerGrantTarget(t *testing.T) {
+	root := t.TempDir()
+	membershipDir := filepath.Join(root, "membership")
+	grantDir := filepath.Join(root, "grants")
+	targetDir := filepath.Join(root, "target")
+	for _, directory := range []string{membershipDir, grantDir, targetDir} {
+		if err := os.Mkdir(directory, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(targetDir, "config.yaml"), []byte("models:\n  model:\n    cmd: llama-server -c 1024\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := federation.OpenPairingStore(membershipDir, "lab.example", "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if _, err := store.AddMember("node-b", strings.Repeat("b", 64), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	audit := newTestAuditStore(t, "owner")
+	logger := discardLogger()
+	auth, err := newAdminAuth(&config.ManagementUIConfig{
+		IssuerURL:    "https://identity.example",
+		ClientID:     "catalog",
+		ClientSecret: strings.Repeat("c", 32),
+		RedirectURL:  "https://catalog.example/admin/auth/callback",
+		RoleGroups:   map[string][]string{"administer_federation": {"federation-admins"}},
+	}, logger, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth.sessions["admin-session"] = adminSession{subject: "operator", roles: []string{"administer_federation"}, csrf: "admin-csrf", lastSeen: time.Now(), expiresAt: time.Now().Add(time.Hour)}
+	management := &config.ManagementConfig{
+		Targets:        map[string]config.ManagementTarget{"target-a": {Directory: targetDir, Filename: "config.yaml"}},
+		DelegatedStore: &config.DelegatedStoreConfig{GrantDirectory: grantDir},
+	}
+	peer := &config.PeerConfig{
+		NodeID:            "owner",
+		FederationID:      "lab.example",
+		LocalBackends:     []string{"backend-a"},
+		ManagementTargets: map[string]string{"backend-a": "target-a"},
+		Peers:             map[string]config.PeerGrant{"node-b": {Token: strings.Repeat("b", 32), ManageSettings: true}},
+	}
+	reloader := &Reloader{logger: logger, adminAuth: auth, auditStore: audit}
+	reloader.state.Store(&reloaderState{
+		peer:         peer,
+		management:   management,
+		pairingStore: store,
+		auditStore:   audit,
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "https://catalog.example/admin/api/v1/federation/grants", nil)
+	req.Header.Set("Content-Type", "application/json")
+	grantReq := &ownerGrantCreateRequest{RequesterNodeID: "node-b", BackendID: "backend-a"}
+	response := httptest.NewRecorder()
+
+	// Stopped reloader.
+	reloader.stopped = true
+	if _, _, _, _, ok := reloader.authorizeOwnerGrantTarget(response, grantReq); ok {
+		t.Fatal("stopped reloader should not authorize")
+	}
+	reloader.stopped = false
+
+	// Nil management (store unavailable).
+	reloader.state.Store(&reloaderState{peer: peer, pairingStore: store, auditStore: audit})
+	if _, _, _, _, ok := reloader.authorizeOwnerGrantTarget(response, grantReq); ok {
+		t.Fatal("nil management should not authorize")
+	}
+
+	// Backend not locally owned.
+	reloader.state.Store(&reloaderState{
+		peer: &config.PeerConfig{
+			NodeID:            "owner",
+			FederationID:      "lab.example",
+			LocalBackends:     []string{"other-backend"},
+			ManagementTargets: map[string]string{"backend-a": "target-a"},
+			Peers:             map[string]config.PeerGrant{"node-b": {Token: strings.Repeat("b", 32), ManageSettings: true}},
+		},
+		management:   management,
+		pairingStore: store,
+		auditStore:   audit,
+	})
+	if _, _, _, _, ok := reloader.authorizeOwnerGrantTarget(response, grantReq); ok {
+		t.Fatal("non-local backend should not authorize")
+	}
+
+	// Requester has no manage_settings ceiling.
+	reloader.state.Store(&reloaderState{
+		peer: &config.PeerConfig{
+			NodeID:            "owner",
+			FederationID:      "lab.example",
+			LocalBackends:     []string{"backend-a"},
+			ManagementTargets: map[string]string{"backend-a": "target-a"},
+			Peers:             map[string]config.PeerGrant{"node-b": {Token: strings.Repeat("b", 32), ManageSettings: false}},
+		},
+		management:   management,
+		pairingStore: store,
+		auditStore:   audit,
+	})
+	if _, _, _, _, ok := reloader.authorizeOwnerGrantTarget(response, grantReq); ok {
+		t.Fatal("no manage_settings should not authorize")
+	}
+
+	// Requester is not a paired identity.
+	if err := store.RemoveMember("node-b", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	reloader.state.Store(&reloaderState{
+		peer: &config.PeerConfig{
+			NodeID:            "owner",
+			FederationID:      "lab.example",
+			LocalBackends:     []string{"backend-a"},
+			ManagementTargets: map[string]string{"backend-a": "target-a"},
+			Peers:             map[string]config.PeerGrant{"node-b": {Token: strings.Repeat("b", 32), ManageSettings: true}},
+		},
+		management:   management,
+		pairingStore: store,
+		auditStore:   audit,
+	})
+	if _, _, _, _, ok := reloader.authorizeOwnerGrantTarget(response, grantReq); ok {
+		t.Fatal("unpaired requester should not authorize")
+	}
+	if _, err := store.AddMember("node-b", strings.Repeat("a", 64), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	// No local management target for the backend.
+	reloader.state.Store(&reloaderState{
+		peer: &config.PeerConfig{
+			NodeID:            "owner",
+			FederationID:      "lab.example",
+			LocalBackends:     []string{"backend-a"},
+			ManagementTargets: map[string]string{"backend-a": "target-a"},
+			Peers:             map[string]config.PeerGrant{"node-b": {Token: strings.Repeat("b", 32), ManageSettings: true}},
+		},
+		management: &config.ManagementConfig{
+			Targets:        map[string]config.ManagementTarget{},
+			DelegatedStore: &config.DelegatedStoreConfig{GrantDirectory: grantDir},
+		},
+		pairingStore: store,
+		auditStore:   audit,
+	})
+	if _, _, _, _, ok := reloader.authorizeOwnerGrantTarget(response, grantReq); ok {
+		t.Fatal("no management target should not authorize")
+	}
+
+	// Valid authorization.
+	reloader.state.Store(&reloaderState{
+		peer:         peer,
+		management:   management,
+		pairingStore: store,
+		auditStore:   audit,
+	})
+	targetID, dir, gotTargetDir, gotTargetFile, ok := reloader.authorizeOwnerGrantTarget(response, grantReq)
+	if !ok || targetID != "target-a" || dir != grantDir || gotTargetDir != targetDir || gotTargetFile != "config.yaml" {
+		t.Fatalf("valid authorization = %q, %q, %q, %q, %v", targetID, dir, gotTargetDir, gotTargetFile, ok)
+	}
+}
+
+// TestValidateOwnerGrantModels covers model ID validation: invalid model ID,
+// duplicate model ID, and model not safely manageable on the target.
+func TestValidateOwnerGrantModels(t *testing.T) {
+	root := t.TempDir()
+	targetDir := filepath.Join(root, "target")
+	if err := os.Mkdir(targetDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(targetDir, "config.yaml"), []byte("models:\n  model:\n    cmd: llama-server -c 1024\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Valid model passes.
+	response := httptest.NewRecorder()
+	if !validateOwnerGrantModels(response, targetDir, "config.yaml", "target-a", []string{"model"}) {
+		t.Fatal("valid model should pass")
+	}
+	// Invalid model ID.
+	response = httptest.NewRecorder()
+	if validateOwnerGrantModels(response, targetDir, "config.yaml", "target-a", []string{"invalid!"}) {
+		t.Fatal("invalid model ID should fail")
+	}
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("invalid model ID status = %d", response.Code)
+	}
+
+	// Empty model ID.
+	response = httptest.NewRecorder()
+	if validateOwnerGrantModels(response, targetDir, "config.yaml", "target-a", []string{""}) {
+		t.Fatal("empty model ID should fail")
+	}
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("empty model ID status = %d", response.Code)
+	}
+
+	// Duplicate model ID.
+	response = httptest.NewRecorder()
+	if validateOwnerGrantModels(response, targetDir, "config.yaml", "target-a", []string{"model", "model"}) {
+		t.Fatal("duplicate model ID should fail")
+	}
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("duplicate model ID status = %d", response.Code)
+	}
+
+	// Model not manageable on this target.
+	response = httptest.NewRecorder()
+	if validateOwnerGrantModels(response, targetDir, "config.yaml", "target-a", []string{"nonexistent"}) {
+		t.Fatal("nonexistent model should fail")
+	}
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("nonexistent model status = %d", response.Code)
 	}
 }

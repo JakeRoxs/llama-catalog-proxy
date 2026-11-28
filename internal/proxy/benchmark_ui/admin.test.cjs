@@ -36,7 +36,7 @@ async function createDashboard(fetchImpl) {
     crypto: { getRandomValues(bytes) { bytes.fill(0x2a); return bytes; } },
   };
   const source = fs.readFileSync(path.join(__dirname, "admin.js"), "utf8");
-  await vm.runInNewContext(`(async () => {\n${source}\n})()`, context, { filename: "admin.js" });
+  await vm.runInNewContext(`(async () => {\n${source}\n})()`, context, { filename: path.join(__dirname, "admin.js") });
   return { context, elements };
 }
 

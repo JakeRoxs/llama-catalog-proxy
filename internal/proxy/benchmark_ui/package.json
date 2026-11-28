@@ -1,0 +1,13 @@
+{
+  "name": "benchmark-ui",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Benchmark UI test suite with V8 coverage",
+  "devDependencies": {
+    "c8": "^8.0.0"
+  },
+  "scripts": {
+    "test": "node --test",
+    "coverage": "c8 --reporter=lcov --reporter=text --output-dir=coverage node --test"
+  }
+}

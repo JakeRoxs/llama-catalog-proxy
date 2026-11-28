@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -945,5 +946,264 @@ func TestRunDiagnosticsSSEFixtureNeverRead(t *testing.T) {
 		if strings.Contains(output, secret) {
 			t.Fatalf("secret leaked in output: %q", secret)
 		}
+	}
+}
+
+func TestParseLogLevel(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		input string
+		want  slog.Level
+	}{
+		{"DEBUG", slog.LevelDebug},
+		{"WARN", slog.LevelWarn},
+		{"ERROR", slog.LevelError},
+		{"INFO", slog.LevelInfo},
+		{"", slog.LevelInfo},
+		{"  debug  ", slog.LevelDebug},
+		{"Debug", slog.LevelDebug},
+		{"warn", slog.LevelWarn},
+		{"error", slog.LevelError},
+	}
+	for _, tt := range tests {
+		if got := parseLogLevel(tt.input); got != tt.want {
+			t.Errorf("parseLogLevel(%q) = %v, want %v", tt.input, got, tt.want)
+		}
+	}
+}
+
+func TestRunSpecialSubcommand(t *testing.T) {
+	t.Parallel()
+
+	var stdout, stderr bytes.Buffer
+
+	// Not handled: no args
+	if handled, exitCode := runSpecialSubcommand(nil, &stdout, &stderr); handled || exitCode != 0 {
+		t.Errorf("no args: handled=%v exitCode=%d, want handled=false exitCode=0", handled, exitCode)
+	}
+
+	// Not handled: unknown command
+	stdout.Reset()
+	stderr.Reset()
+	if handled, exitCode := runSpecialSubcommand([]string{"unknown"}, &stdout, &stderr); handled || exitCode != 0 {
+		t.Errorf("unknown command: handled=%v exitCode=%d, want handled=false exitCode=0", handled, exitCode)
+	}
+
+	// Peer: no subcommand -> usage error
+	stdout.Reset()
+	stderr.Reset()
+	if handled, exitCode := runSpecialSubcommand([]string{"peer"}, &stdout, &stderr); !handled || exitCode != 1 {
+		t.Errorf("peer no subcommand: handled=%v exitCode=%d, want handled=true exitCode=1", handled, exitCode)
+	}
+
+	// ComfyUI lease: no release -> usage error
+	stdout.Reset()
+	stderr.Reset()
+	if handled, exitCode := runSpecialSubcommand([]string{"comfyui-lease"}, &stdout, &stderr); !handled || exitCode != 1 {
+		t.Errorf("comfyui-lease no release: handled=%v exitCode=%d, want handled=true exitCode=1", handled, exitCode)
+	}
+
+	// Peer invite with no action -> usage error
+	stdout.Reset()
+	stderr.Reset()
+	if handled, exitCode := runSpecialSubcommand([]string{"peer", "invite"}, &stdout, &stderr); !handled || exitCode != 1 {
+		t.Errorf("peer invite no action: handled=%v exitCode=%d, want handled=true exitCode=1", handled, exitCode)
+	}
+}
+
+func TestRunPreflight(t *testing.T) {
+	t.Parallel()
+
+	t.Run("version", testRunPreflightVersion)
+	t.Run("healthcheck_success", testRunPreflightHealthcheckSuccess)
+	t.Run("healthcheck_failure", testRunPreflightHealthcheckFailure)
+	t.Run("healthcheck_connection_error", testRunPreflightHealthcheckConnectionError)
+	t.Run("check_config_valid", testRunPreflightCheckConfigValid)
+	t.Run("check_config_invalid", testRunPreflightCheckConfigInvalid)
+	t.Run("diagnostics", testRunPreflightDiagnostics)
+	t.Run("no_flags", testRunPreflightNoFlags)
+}
+
+func testRunPreflightVersion(t *testing.T) {
+	t.Helper()
+	var stdout, stderr bytes.Buffer
+	if handled, exitCode := runPreflight(mainOptions{showVersion: true}, &stdout, &stderr); !handled || exitCode != 0 {
+		t.Errorf("version: handled=%v exitCode=%d, want handled=true exitCode=0", handled, exitCode)
+	}
+	if stdout.String() != "llama-catalog-proxy dev (commit unknown, built unknown)\n" {
+		t.Errorf("version output = %q, want version line", stdout.String())
+	}
+}
+
+func testRunPreflightHealthcheckSuccess(t *testing.T) {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	var stdout, stderr bytes.Buffer
+	if handled, exitCode := runPreflight(mainOptions{healthcheckURL: server.URL}, &stdout, &stderr); !handled || exitCode != 0 {
+		t.Errorf("healthcheck success: handled=%v exitCode=%d, want handled=true exitCode=0", handled, exitCode)
+	}
+}
+
+func testRunPreflightHealthcheckFailure(t *testing.T) {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server.Close()
+
+	var stdout, stderr bytes.Buffer
+	if handled, exitCode := runPreflight(mainOptions{healthcheckURL: server.URL}, &stdout, &stderr); !handled || exitCode != 1 {
+		t.Errorf("healthcheck failure: handled=%v exitCode=%d, want handled=true exitCode=1", handled, exitCode)
+	}
+}
+
+func testRunPreflightHealthcheckConnectionError(t *testing.T) {
+	t.Helper()
+	var stdout, stderr bytes.Buffer
+	if handled, exitCode := runPreflight(mainOptions{healthcheckURL: "http://127.0.0.1:0"}, &stdout, &stderr); !handled || exitCode != 1 {
+		t.Errorf("healthcheck connection error: handled=%v exitCode=%d, want handled=true exitCode=1", handled, exitCode)
+	}
+}
+
+func testRunPreflightCheckConfigValid(t *testing.T) {
+	t.Helper()
+	path := writeTempConfig(t, `
+listen: 127.0.0.1:0
+default_backend: test
+backends:
+  test:
+    url: http://127.0.0.1:0
+`)
+
+	var stdout, stderr bytes.Buffer
+	if handled, exitCode := runPreflight(mainOptions{checkConfig: true, configPath: path}, &stdout, &stderr); !handled || exitCode != 0 {
+		t.Errorf("check config valid: handled=%v exitCode=%d, want handled=true exitCode=0", handled, exitCode)
+	}
+}
+
+func testRunPreflightCheckConfigInvalid(t *testing.T) {
+	t.Helper()
+	badPath := writeTempConfig(t, "not: valid: yaml: [")
+
+	var stdout, stderr bytes.Buffer
+	if handled, exitCode := runPreflight(mainOptions{checkConfig: true, configPath: badPath}, &stdout, &stderr); !handled || exitCode != 1 {
+		t.Errorf("check config invalid: handled=%v exitCode=%d, want handled=true exitCode=1", handled, exitCode)
+	}
+}
+
+func testRunPreflightDiagnostics(t *testing.T) {
+	t.Helper()
+	testServer, _ := newTestServer(t, "/proxy", "sentinel-key", "sentinel-header", activitySchema(), "", "")
+	defer testServer.Close()
+
+	path := writeTempConfig(t, diagnosticsConfig(t, testServer.URL+"/proxy", "llama_swap", false))
+
+	var stdout, stderr bytes.Buffer
+	if handled, exitCode := runPreflight(mainOptions{showDiagnostics: true, configPath: path}, &stdout, &stderr); !handled || exitCode != 0 {
+		t.Errorf("diagnostics: handled=%v exitCode=%d, want handled=true exitCode=0", handled, exitCode)
+	}
+}
+
+func testRunPreflightNoFlags(t *testing.T) {
+	t.Helper()
+	var stdout, stderr bytes.Buffer
+	if handled, exitCode := runPreflight(mainOptions{}, &stdout, &stderr); handled || exitCode != 0 {
+		t.Errorf("no flags: handled=%v exitCode=%d, want handled=false exitCode=0", handled, exitCode)
+	}
+}
+
+func TestRunHealthcheck(t *testing.T) {
+	t.Parallel()
+
+	// Success
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	if err := runHealthcheck(server.URL); err != nil {
+		t.Errorf("healthcheck success: unexpected error: %v", err)
+	}
+
+	// Failure (non-2xx)
+	server2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server2.Close()
+	if err := runHealthcheck(server2.URL); err == nil {
+		t.Errorf("healthcheck failure: expected error, got nil")
+	}
+
+	// Connection error
+	if err := runHealthcheck("http://127.0.0.1:0"); err == nil {
+		t.Errorf("healthcheck connection error: expected error, got nil")
+	}
+}
+
+func TestRunDiagnosticsConfigLoadFailure(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	var buf bytes.Buffer
+	missingPath := filepath.Join(t.TempDir(), "missing-config.yaml")
+	if err := runDiagnostics(ctx, missingPath, &buf); err == nil {
+		t.Errorf("runDiagnostics with missing config: expected error, got nil")
+	}
+	if buf.Len() != 0 {
+		t.Errorf("incomplete JSON written on config load failure")
+	}
+}
+
+func TestRunDiagnosticsUnsupportedAdapter(t *testing.T) {
+	t.Parallel()
+	path := writeTempConfig(t, `
+listen: 127.0.0.1:0
+default_backend: test
+backends:
+  test:
+    url: http://127.0.0.1:0
+    diagnostics: invalid
+`)
+	ctx := context.Background()
+	var buf bytes.Buffer
+	if err := runDiagnostics(ctx, path, &buf); err == nil {
+		t.Errorf("runDiagnostics with unsupported adapter: expected error, got nil")
+	}
+}
+
+func TestRunMainDispatch(t *testing.T) {
+	t.Parallel()
+
+	var stdout, stderr bytes.Buffer
+
+	// Peer branch: runPeerCommand([""]) returns usage error -> exitCode 1
+	if code := runMain(mainOptions{}, []string{"peer"}, &stdout, &stderr); code != 1 {
+		t.Errorf("runMain peer: exitCode=%d, want 1", code)
+	}
+
+	// ComfyUI lease branch: runComfyUILeaseCommand([""]) returns usage error -> exitCode 1
+	stdout.Reset()
+	stderr.Reset()
+	if code := runMain(mainOptions{}, []string{"comfyui-lease"}, &stdout, &stderr); code != 1 {
+		t.Errorf("runMain comfyui-lease: exitCode=%d, want 1", code)
+	}
+
+	// Version flag: runPreflight prints version -> exitCode 0
+	stdout.Reset()
+	stderr.Reset()
+	if code := runMain(mainOptions{showVersion: true}, nil, &stdout, &stderr); code != 0 {
+		t.Errorf("runMain version: exitCode=%d, want 0", code)
+	}
+	if stdout.String() != "llama-catalog-proxy dev (commit unknown, built unknown)\n" {
+		t.Errorf("runMain version output = %q, want version line", stdout.String())
+	}
+
+	// No flags/args: falls through to initializeRuntime which fails -> exitCode 1
+	stdout.Reset()
+	stderr.Reset()
+	if code := runMain(mainOptions{}, nil, &stdout, &stderr); code != 1 {
+		t.Errorf("runMain no flags: exitCode=%d, want 1 (initializeRuntime fails)", code)
 	}
 }
