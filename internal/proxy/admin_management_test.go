@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/JakeRoxs/llama-catalog-proxy/internal/auditlog"
 	"github.com/JakeRoxs/llama-catalog-proxy/internal/config"
 	"github.com/JakeRoxs/llama-catalog-proxy/internal/modelconfig"
 )
@@ -78,6 +79,21 @@ func TestAdminManagementBFFRequiresConfigureModelsRoleAndCSRF(t *testing.T) {
 }
 
 func TestAdminSettingsBFFUsesPeerCredentialAndReturnsTypedSnapshot(t *testing.T) {
+	_, snapshot := setupAdminAuthAndSnapshot(t)
+	remoteBody := marshalRemoteBody(t, snapshot)
+	previewBody := marshalPreviewBody(t, snapshot)
+	ownerGrant := buildOwnerGrant(t)
+	grantsBody := marshalGrantsBody(t, ownerGrant)
+	ownerPeerClient := setupOwnerPeerClient(t, remoteBody, grantsBody, previewBody)
+	audit := newTestAuditStore(t, "node-a")
+	reloader := setupReloader(t, audit, ownerPeerClient)
+	assertAdminGrantList(t, reloader, ownerGrant.ID)
+	assertAdminSettingsSnapshot(t, reloader, snapshot)
+	assertAdminSettingsPreview(t, reloader, snapshot)
+}
+
+func setupAdminAuthAndSnapshot(t *testing.T) (*adminAuth, modelconfig.SettingsSnapshot) {
+	t.Helper()
 	logger := discardLogger()
 	auth, err := newAdminAuth(&config.ManagementUIConfig{
 		IssuerURL: "https://identity.example", ClientID: "catalog", ClientSecret: strings.Repeat("c", 32),
@@ -93,14 +109,24 @@ func TestAdminSettingsBFFUsesPeerCredentialAndReturnsTypedSnapshot(t *testing.T)
 		Settings:   modelconfig.CommandSettings{ContextSize: func() *int32 { value := int32(4096); return &value }()},
 		Validation: "yaml_syntax_and_supported_command_only",
 	}
-	remoteBody, err := json.Marshal(map[string]any{
+	return auth, snapshot
+}
+
+func marshalRemoteBody(t *testing.T, snapshot modelconfig.SettingsSnapshot) []byte {
+	t.Helper()
+	body, err := json.Marshal(map[string]any{
 		"owner":    modelconfig.DelegatedOwner{NodeID: "owner-b", ProxyInstanceID: strings.Repeat("b", 32), ConfigGeneration: 2},
 		"snapshot": snapshot,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	previewBody, err := json.Marshal(map[string]any{
+	return body
+}
+
+func marshalPreviewBody(t *testing.T, snapshot modelconfig.SettingsSnapshot) []byte {
+	t.Helper()
+	body, err := json.Marshal(map[string]any{
 		"owner": modelconfig.DelegatedOwner{NodeID: "owner-b", ProxyInstanceID: strings.Repeat("b", 32), ConfigGeneration: 2},
 		"preview": modelconfig.Preview{TargetID: "target-a", ModelID: "repo/model-a", Revision: snapshot.Revision,
 			Changes:    []modelconfig.SettingChange{{Setting: "context", Before: "2048", After: "4096"}},
@@ -109,19 +135,33 @@ func TestAdminSettingsBFFUsesPeerCredentialAndReturnsTypedSnapshot(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	remoteGrant := modelconfig.OwnerGrant{
+	return body
+}
+
+func buildOwnerGrant(t *testing.T) modelconfig.OwnerGrant {
+	t.Helper()
+	return modelconfig.OwnerGrant{
 		ID: strings.Repeat("c", 32), RequesterNodeID: "node-a", Action: "manage_settings",
 		BackendID: "backend-a", TargetID: "target-a", ModelIDs: []string{"repo/model-a"},
 		CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour), ApprovedBy: "oidc_admin",
 	}
-	grantsBody, err := json.Marshal(map[string]any{
+}
+
+func marshalGrantsBody(t *testing.T, grant modelconfig.OwnerGrant) []byte {
+	t.Helper()
+	body, err := json.Marshal(map[string]any{
 		"owner":  modelconfig.DelegatedOwner{NodeID: "owner-b", ProxyInstanceID: strings.Repeat("b", 32), ConfigGeneration: 2},
-		"grants": []modelconfig.OwnerGrant{remoteGrant},
+		"grants": []modelconfig.OwnerGrant{grant},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	ownerPeerClient := &peerClient{id: "owner-b", origin: "https://owner-b.example", token: strings.Repeat("p", 32), routeManagement: true,
+	return body
+}
+
+func setupOwnerPeerClient(t *testing.T, remoteBody, grantsBody, previewBody []byte) *peerClient {
+	t.Helper()
+	return &peerClient{id: "owner-b", origin: "https://owner-b.example", token: strings.Repeat("p", 32), routeManagement: true,
 		client: &http.Client{Transport: managementRoundTripper(func(req *http.Request) (*http.Response, error) {
 			if req.Header.Get("Authorization") != "Bearer "+strings.Repeat("p", 32) ||
 				req.Header.Get("Cookie") != "" {
@@ -138,19 +178,33 @@ func TestAdminSettingsBFFUsesPeerCredentialAndReturnsTypedSnapshot(t *testing.T)
 			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}},
 				Body: io.NopCloser(strings.NewReader(string(body)))}, nil
 		})}}
-	audit := newTestAuditStore(t, "node-a")
+}
+
+func setupReloader(t *testing.T, audit *auditlog.Store, ownerPeerClient *peerClient) *Reloader {
+	t.Helper()
+	logger := discardLogger()
+	auth, _ := setupAdminAuthAndSnapshot(t)
 	reloader := &Reloader{logger: logger, adminAuth: auth, auditStore: audit, managementSlots: make(chan struct{}, 1)}
 	reloader.state.Store(&reloaderState{
 		peer:       &config.PeerConfig{NodeID: "node-a", Peers: map[string]config.PeerGrant{}},
 		management: &config.ManagementConfig{}, peerClients: map[string]*peerClient{"owner-b": ownerPeerClient},
 	})
+	return reloader
+}
+
+func assertAdminGrantList(t *testing.T, reloader *Reloader, grantID string) {
+	t.Helper()
 	grantRequest := httptest.NewRequest(http.MethodGet, "https://catalog.example/admin/api/v1/management/grants?owner_node_id=owner-b", nil)
 	grantRequest.AddCookie(&http.Cookie{Name: adminSessionCookie, Value: "operator"})
 	grantResponse := httptest.NewRecorder()
 	reloader.ServeHTTP(grantResponse, grantRequest)
-	if grantResponse.Code != http.StatusOK || !strings.Contains(grantResponse.Body.String(), remoteGrant.ID) {
+	if grantResponse.Code != http.StatusOK || !strings.Contains(grantResponse.Body.String(), grantID) {
 		t.Fatalf("typed owner grant list = %d %s", grantResponse.Code, grantResponse.Body.String())
 	}
+}
+
+func assertAdminSettingsSnapshot(t *testing.T, reloader *Reloader, snapshot modelconfig.SettingsSnapshot) {
+	t.Helper()
 	body := `{"owner_node_id":"owner-b","backend_id":"backend-a","target_id":"target-a","model_id":"repo/model-a"}`
 	req := httptest.NewRequest(http.MethodPost, "https://catalog.example/admin/api/v1/management/settings/snapshot", strings.NewReader(body))
 	req.AddCookie(&http.Cookie{Name: adminSessionCookie, Value: "operator"})
@@ -166,6 +220,10 @@ func TestAdminSettingsBFFUsesPeerCredentialAndReturnsTypedSnapshot(t *testing.T)
 		result.Snapshot.ModelID != snapshot.ModelID || result.Snapshot.Settings.ContextSize == nil || *result.Snapshot.Settings.ContextSize != 4096 {
 		t.Fatalf("typed settings snapshot = %d %s", response.Code, response.Body.String())
 	}
+}
+
+func assertAdminSettingsPreview(t *testing.T, reloader *Reloader, snapshot modelconfig.SettingsSnapshot) {
+	t.Helper()
 	previewRequest := httptest.NewRequest(http.MethodPost, "https://catalog.example/admin/api/v1/management/settings/preview",
 		strings.NewReader(`{"owner_node_id":"owner-b","backend_id":"backend-a","target_id":"target-a","model_id":"repo/model-a","settings":{"context_size":4096}}`))
 	previewRequest.AddCookie(&http.Cookie{Name: adminSessionCookie, Value: "operator"})

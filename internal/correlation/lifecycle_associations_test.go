@@ -530,27 +530,7 @@ func TestAssociateLifecycleEventsJSONNoSecretLeak(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	data, err := json.Marshal(rows)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Unmarshal into maps so we inspect values, not field names.
-	var raw []map[string]interface{}
-	if err := json.Unmarshal(data, &raw); err != nil {
-		t.Fatal(err)
-	}
-	for _, row := range raw {
-		for _, v := range row {
-			if s, ok := v.(string); ok {
-				if strings.Contains(s, "secret-event-id") {
-					t.Fatal("source event id (secret) must not appear in JSON output")
-				}
-				if strings.Contains(s, "canon") {
-					t.Fatal("raw model ID must not appear in JSON output")
-				}
-			}
-		}
-	}
+	assertNoSecretLeak(t, rows)
 }
 
 func TestAssociateLifecycleEventsSourceTimeOutsideWindow(t *testing.T) {
@@ -949,5 +929,33 @@ func TestAssociateLifecycleEventsNoSourceTimeMatchedZeroObservedN(t *testing.T) 
 	}
 	if !r.FirstEventTime.IsZero() || !r.LastEventTime.IsZero() {
 		t.Fatal("first/last event time should be zero when no source clock")
+	}
+}
+
+// assertNoSecretLeak verifies that no serialized association row contains the
+// source event id (a secret) or the raw model ID. It inspects the JSON value
+// tree rather than field names so that opaque refs cannot leak raw labels.
+func assertNoSecretLeak(t *testing.T, rows []ActivityLifecycleAssociation) {
+	t.Helper()
+	data, err := json.Marshal(rows)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Unmarshal into maps so we inspect values, not field names.
+	var raw []map[string]interface{}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range raw {
+		for _, v := range row {
+			if s, ok := v.(string); ok {
+				if strings.Contains(s, "secret-event-id") {
+					t.Fatal("source event id (secret) must not appear in JSON output")
+				}
+				if strings.Contains(s, "canon") {
+					t.Fatal("raw model ID must not appear in JSON output")
+				}
+			}
+		}
 	}
 }

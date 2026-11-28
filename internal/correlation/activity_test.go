@@ -316,32 +316,17 @@ func TestRepeatedPollsDedupAndEpochResetSeparatesReusedIDs(t *testing.T) {
 	})
 
 	// First poll: one new record under the stable epoch 1.
-	records, err := c.Refresh(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(records) != 1 || records[0].ActivityID != "1" {
+	records := pollRefresh(t, c, 1)
+	if records[0].ActivityID != "1" {
 		t.Fatalf("first poll wrong: %#v", records)
 	}
-	if c.Epoch() != 1 {
-		t.Fatalf("epoch = %d, want 1", c.Epoch())
-	}
-	if len(c.Snapshot()) != 1 {
-		t.Fatalf("store count = %d, want 1", len(c.Snapshot()))
-	}
+	assertEpoch(t, c, 1)
+	assertSnapshotCount(t, c, 1)
 
 	// Second poll (stable epoch 1): backend returns a new ID. The full
 	// snapshot includes the earlier record plus the new one.
-	records, err = c.Refresh(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(records) != 2 {
-		t.Fatalf("second poll wrong: %#v", records)
-	}
-	if len(c.Snapshot()) != 2 {
-		t.Fatalf("store count = %d, want 2", len(c.Snapshot()))
-	}
+	pollRefresh(t, c, 2)
+	assertSnapshotCount(t, c, 2)
 
 	// Replay the same IDs: idempotent, no growth.
 	replayServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -352,38 +337,20 @@ func TestRepeatedPollsDedupAndEpochResetSeparatesReusedIDs(t *testing.T) {
 	c2 := newTestCollector(t, map[string]config.Backend{
 		"backend": {URL: replayServer.URL, Diagnostics: "llama_swap"},
 	})
-	if _, err := c2.Refresh(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if len(c2.Snapshot()) != 2 {
-		t.Fatalf("first replay store count = %d, want 2", len(c2.Snapshot()))
-	}
-	if _, err := c2.Refresh(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if len(c2.Snapshot()) != 2 {
-		t.Fatalf("second replay store count = %d, want 2 (dedup)", len(c2.Snapshot()))
-	}
+	pollRefresh(t, c2, 2)
+	assertSnapshotCount(t, c2, 2)
+	pollRefresh(t, c2, 2)
+	assertSnapshotCount(t, c2, 2)
 
 	// ResetEpoch bumps the epoch and clears records/dedup; reused IDs become
 	// re-collectable under the new epoch.
 	c2.ResetEpoch()
-	if c2.Epoch() != 2 {
-		t.Fatalf("epoch after reset = %d, want 2 (bumped)", c2.Epoch())
-	}
-	if len(c2.Snapshot()) != 0 {
-		t.Fatalf("store count after reset = %d, want 0 (cleared)", len(c2.Snapshot()))
-	}
+	assertEpoch(t, c2, 2)
+	assertSnapshotCount(t, c2, 0)
 	// Re-poll after reset: same IDs stored under the new epoch.
-	if _, err := c2.Refresh(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if c2.Epoch() != 2 {
-		t.Fatalf("epoch after reset+refresh = %d, want 2", c2.Epoch())
-	}
-	if len(c2.Snapshot()) != 2 {
-		t.Fatalf("store count after reset+refresh = %d, want 2", len(c2.Snapshot()))
-	}
+	pollRefresh(t, c2, 2)
+	assertEpoch(t, c2, 2)
+	assertSnapshotCount(t, c2, 2)
 }
 
 func TestStableEpochRepeatedRefreshDedups(t *testing.T) {
@@ -1111,38 +1078,28 @@ func TestMetricFieldsPreservedPositiveZeroSentinelMissing(t *testing.T) {
 	}
 	r := records[0]
 
-	// Positive values preserved as pointers.
-	if r.InputTokens == nil || *r.InputTokens != 10 {
-		t.Fatalf("InputTokens = %#v, want pointer(10)", r.InputTokens)
-	}
-	if r.OutputTokens != nil {
-		t.Fatalf("OutputTokens = %#v, zero without a source presence marker must remain unknown", r.OutputTokens)
-	}
-	if r.DraftTokens == nil || *r.DraftTokens != 5 {
-		t.Fatalf("DraftTokens = %#v, want pointer(5)", r.DraftTokens)
-	}
-	if r.DurationMS == nil || *r.DurationMS != 100 {
-		t.Fatalf("DurationMS = %#v, want pointer(100)", r.DurationMS)
-	}
-	if r.PromptTokensPerSecond == nil || *r.PromptTokensPerSecond != 2.5 {
-		t.Fatalf("PromptTokensPerSecond = %#v, want pointer(2.5)", r.PromptTokensPerSecond)
-	}
+	input := int64(10)
+	draft := int64(5)
+	dur := int64(100)
+	pps := float64(2.5)
+	zero := int64(0)
 
-	// Sentinel -1 -> nil (missing), never zero or rejection.
-	if r.CachedTokens != nil {
-		t.Fatalf("CachedTokens should be nil (sentinel -1), got %#v", r.CachedTokens)
-	}
-	if r.ReasoningTokens != nil {
-		t.Fatalf("ReasoningTokens should be nil (sentinel -1), got %#v", r.ReasoningTokens)
-	}
-	if r.TokensPerSecond != nil {
-		t.Fatalf("TokensPerSecond should be nil (sentinel -1), got %#v", r.TokensPerSecond)
-	}
+	// Positive values preserved as pointers.
+	assertMetricPtr(t, "InputTokens", r.InputTokens, &input)
+	assertMetricPtr(t, "DraftTokens", r.DraftTokens, &draft)
+	assertMetricPtr(t, "DurationMS", r.DurationMS, &dur)
+	assertMetricPtr(t, "PromptTokensPerSecond", r.PromptTokensPerSecond, &pps)
+
+	// OutputTokens: explicit zero without a presence marker -> unknown (nil).
+	assertMetricNil(t, "OutputTokens", r.OutputTokens)
+
+	// Sentinel -1 -> nil (missing).
+	assertMetricNil(t, "CachedTokens", r.CachedTokens)
+	assertMetricNil(t, "ReasoningTokens", r.ReasoningTokens)
+	assertMetricNil(t, "TokensPerSecond", r.TokensPerSecond)
 
 	// Explicit zero is a distinct pointer to zero, not nil.
-	if r.DraftAcceptedTokens == nil || *r.DraftAcceptedTokens != 0 {
-		t.Fatalf("DraftAcceptedTokens = %#v, want pointer(0)", r.DraftAcceptedTokens)
-	}
+	assertMetricPtr(t, "DraftAcceptedTokens", r.DraftAcceptedTokens, &zero)
 }
 
 func TestOmittedDurationDiffersFromExplicitZero(t *testing.T) {
@@ -1686,5 +1643,51 @@ func TestSizeTrackingWithMetrics(t *testing.T) {
 	}
 	if totalSize <= 0 {
 		t.Fatalf("total_size = %d, want positive", totalSize)
+	}
+}
+
+// pollRefresh calls Refresh and asserts it succeeds and returns exactly want
+// records. It returns the records for further assertions by the caller.
+func pollRefresh(t *testing.T, c *ActivityCollector, want int) []*ActivityRecord {
+	t.Helper()
+	records, err := c.Refresh(context.Background())
+	if err != nil {
+		t.Fatalf("Refresh failed: %v", err)
+	}
+	if len(records) != want {
+		t.Fatalf("expected %d records, got %d", want, len(records))
+	}
+	return records
+}
+
+// assertEpoch verifies the collector epoch.
+func assertEpoch(t *testing.T, c *ActivityCollector, want int64) {
+	t.Helper()
+	if c.Epoch() != want {
+		t.Fatalf("epoch = %d, want %d", c.Epoch(), want)
+	}
+}
+
+// assertSnapshotCount verifies the number of records stored in the collector.
+func assertSnapshotCount(t *testing.T, c *ActivityCollector, want int) {
+	t.Helper()
+	if len(c.Snapshot()) != want {
+		t.Fatalf("store count = %d, want %d", len(c.Snapshot()), want)
+	}
+}
+
+// assertMetricPtr verifies got is a non-nil pointer whose value equals want.
+func assertMetricPtr[T comparable](t *testing.T, name string, got, want *T) {
+	t.Helper()
+	if got == nil || *got != *want {
+		t.Fatalf("%s = %#v, want pointer(%v)", name, got, *want)
+	}
+}
+
+// assertMetricNil verifies got is a nil pointer (sentinel/unknown metric).
+func assertMetricNil[T any](t *testing.T, name string, got *T) {
+	t.Helper()
+	if got != nil {
+		t.Fatalf("%s should be nil (sentinel/unknown), got %#v", name, got)
 	}
 }

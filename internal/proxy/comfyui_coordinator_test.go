@@ -454,58 +454,79 @@ func TestComfyUICoordinatorUsesQueueAndVRAMVerifierAgainstFakeHTTP(t *testing.T)
 
 func TestComfyUICoordinatorAdmissionBoundsAndFailure(t *testing.T) {
 	var fail atomic.Bool
-	c := newComfyUICoordinator(func(context.Context) (ComfyUIReleaseResult, error) {
+	coordinator := newComfyUICoordinator(func(context.Context) (ComfyUIReleaseResult, error) {
 		if fail.Load() {
 			return confirmedCoordinatorEvidence(), errors.New("ambiguous release failure")
 		}
 		return confirmedCoordinatorEvidence(), nil
 	})
-	if _, err := c.reconcile(context.Background()); err != nil {
+	if _, err := coordinator.reconcile(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	assertCompetingAdmissionBound(t, coordinator)
+	leaseID := activateLease(t, coordinator)
+	assertSubmissionAdmissionBound(t, coordinator, leaseID)
+	assertFailedReleaseBehavior(t, coordinator, leaseID, &fail)
+}
+
+func assertCompetingAdmissionBound(t *testing.T, coordinator *comfyUICoordinator) {
+	t.Helper()
 	var cleanup []func()
 	for i := 0; i < 128; i++ {
-		finish, err := c.reserveCompeting()
+		finish, err := coordinator.reserveCompeting()
 		if err != nil {
 			t.Fatal(err)
 		}
 		cleanup = append(cleanup, finish)
 	}
-	if _, err := c.reserveCompeting(); !errors.Is(err, errComfyUIAdmissionBlocked) {
+	if _, err := coordinator.reserveCompeting(); !errors.Is(err, errComfyUIAdmissionBlocked) {
 		t.Fatal("competing admission exceeded bound")
 	}
 	for _, finish := range cleanup {
 		finish()
 	}
-	id, err := c.beginLease()
+}
+
+func activateLease(t *testing.T, coordinator *comfyUICoordinator) string {
+	t.Helper()
+	id, err := coordinator.beginLease()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := c.activate(id); err != nil {
+	if err := coordinator.activate(id); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.activate(id); err != nil {
+	if err := coordinator.activate(id); err != nil {
 		t.Fatalf("duplicate registration for active lease failed: %v", err)
 	}
-	cleanup = nil
+	return id
+}
+
+func assertSubmissionAdmissionBound(t *testing.T, coordinator *comfyUICoordinator, leaseID string) {
+	t.Helper()
+	var cleanup []func()
 	for i := 0; i < 128; i++ {
-		finish, err := c.reserveSubmission(id)
+		finish, err := coordinator.reserveSubmission(leaseID)
 		if err != nil {
 			t.Fatal(err)
 		}
 		cleanup = append(cleanup, finish)
 	}
-	if _, err := c.reserveSubmission(id); !errors.Is(err, errComfyUIAdmissionBlocked) {
+	if _, err := coordinator.reserveSubmission(leaseID); !errors.Is(err, errComfyUIAdmissionBlocked) {
 		t.Fatal("submission admission exceeded bound")
 	}
 	for _, finish := range cleanup {
 		finish()
 	}
+}
+
+func assertFailedReleaseBehavior(t *testing.T, coordinator *comfyUICoordinator, leaseID string, fail *atomic.Bool) {
+	t.Helper()
 	fail.Store(true)
-	if _, err := c.release(context.Background(), id); !errors.Is(err, ErrComfyUIReleaseUnknown) || c.snapshot().State != "unknown" {
-		t.Fatalf("release failure accepted: state=%s err=%v", c.snapshot().State, err)
+	if _, err := coordinator.release(context.Background(), leaseID); !errors.Is(err, ErrComfyUIReleaseUnknown) || coordinator.snapshot().State != "unknown" {
+		t.Fatalf("release failure accepted: state=%s err=%v", coordinator.snapshot().State, err)
 	}
-	if _, err := c.reserveCompeting(); !errors.Is(err, errComfyUIAdmissionBlocked) {
+	if _, err := coordinator.reserveCompeting(); !errors.Is(err, errComfyUIAdmissionBlocked) {
 		t.Fatal("failed release admitted competing work")
 	}
 }

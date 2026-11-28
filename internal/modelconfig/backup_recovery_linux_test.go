@@ -16,6 +16,17 @@ func TestBackupRecoveryListsInvalidAndOverLimitWithoutSource(t *testing.T) {
 	if err := os.Chmod(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	valid, invalidID := setupOverLimitStore(t, dir)
+	summaries := assertOverLimitListing(t, dir, valid, invalidID)
+	assertListingRedacted(t, dir, summaries)
+	assertValidMetadataReadable(t, dir, valid)
+	assertInvalidRecordRejected(t, dir, invalidID)
+	assertInvalidRecordDeletable(t, dir, invalidID)
+	assertValidBackupSurvives(t, dir, valid)
+}
+
+func setupOverLimitStore(t *testing.T, dir string) (backupRecord, string) {
+	t.Helper()
 	source := []byte("# confidential\nmodels: {m: {cmd: 'llama-server -c 1024'}}")
 	_, valid := backupFixture(t, source)
 	if err := saveBackup(dir, valid, 1); err != nil {
@@ -25,6 +36,11 @@ func TestBackupRecoveryListsInvalidAndOverLimitWithoutSource(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, backupFilename(invalidID)), []byte("confidential malformed backup"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	return valid, invalidID
+}
+
+func assertOverLimitListing(t *testing.T, dir string, valid backupRecord, invalidID string) []BackupSummary {
+	t.Helper()
 	summaries, err := ListBackups(dir)
 	if err != nil || len(summaries) != 2 {
 		t.Fatalf("list over-limit store: %v", err)
@@ -38,23 +54,47 @@ func TestBackupRecoveryListsInvalidAndOverLimitWithoutSource(t *testing.T) {
 			invalidSeen = summary.Status == "unreadable_or_invalid" && summary.Info == nil
 		}
 	}
+	if !validSeen || !invalidSeen {
+		t.Fatalf("invalid or unreadable listing: valid=%v invalid=%v", validSeen, invalidSeen)
+	}
+	return summaries
+}
+
+func assertListingRedacted(t *testing.T, dir string, summaries []BackupSummary) {
+	t.Helper()
 	data, err := json.Marshal(summaries)
-	if err != nil || strings.Contains(string(data), "confidential") || !validSeen || !invalidSeen {
+	if err != nil || strings.Contains(string(data), "confidential") {
 		t.Fatalf("invalid or unredacted listing: %v", err)
 	}
+}
+
+func assertValidMetadataReadable(t *testing.T, dir string, valid backupRecord) {
+	t.Helper()
 	info, err := ReadBackupInfo(dir, valid.Info.ID)
 	if err != nil || info != valid.Info {
 		t.Fatalf("read metadata: %v", err)
 	}
+}
+
+func assertInvalidRecordRejected(t *testing.T, dir string, invalidID string) {
+	t.Helper()
 	if _, err := ReadBackupInfo(dir, invalidID); !errors.Is(err, ErrBackupStore) {
 		t.Fatalf("invalid record accepted: %v", err)
 	}
+}
+
+func assertInvalidRecordDeletable(t *testing.T, dir string, invalidID string) {
+	t.Helper()
 	if err := DeleteBackup(dir, invalidID); err != nil {
 		t.Fatalf("remove invalid record: %v", err)
 	}
 	if _, err := ReadBackupInfo(dir, invalidID); !errors.Is(err, ErrBackupNotFound) {
 		t.Fatalf("deleted record exists: %v", err)
 	}
+}
+
+func assertValidBackupSurvives(t *testing.T, dir string, valid backupRecord) {
+	t.Helper()
 	if _, err := loadBackup(dir, valid.Info.ID); err != nil {
 		t.Fatalf("valid backup lost during recovery: %v", err)
 	}

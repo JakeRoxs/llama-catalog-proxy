@@ -51,13 +51,26 @@ peer:
 }
 
 func TestPeerCLIInvitationAndMembershipCommandsSharePersistentStore(t *testing.T) {
+	configPath, serverStore := setupPeerCLIStore(t)
+	defer serverStore.Close()
+
+	invitation := createAndVerifyInvitation(t, configPath)
+	consumeInvitation(t, serverStore, invitation.Code)
+	assertMembersListAndAudit(t, configPath, invitation)
+}
+
+func setupPeerCLIStore(t *testing.T) (string, *federation.PairingStore) {
+	t.Helper()
 	configPath, storeDirectory := peerCLIConfig(t)
-	serverStore, err := federation.OpenPairingStore(storeDirectory, "lab.example", "node-a")
+	store, err := federation.OpenPairingStore(storeDirectory, "lab.example", "node-a")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer serverStore.Close()
+	return configPath, store
+}
 
+func createAndVerifyInvitation(t *testing.T, configPath string) federation.Invitation {
+	t.Helper()
 	var created bytes.Buffer
 	if err := runPeerCommand([]string{"invite", "create", "--config", configPath, "--node-id", "node-b"}, &created, &bytes.Buffer{}); err != nil {
 		t.Fatal(err)
@@ -73,9 +86,18 @@ func TestPeerCLIInvitationAndMembershipCommandsSharePersistentStore(t *testing.T
 	if strings.Contains(listed.String(), invitation.Code) || !strings.Contains(listed.String(), "node-b") {
 		t.Fatalf("CLI list exposed a code or omitted the expected node: %s", listed.String())
 	}
-	if _, err := serverStore.ConsumeInvitation(invitation.Code, "node-b", strings.Repeat("a", 64), time.Now()); err != nil {
+	return invitation
+}
+
+func consumeInvitation(t *testing.T, store *federation.PairingStore, code string) {
+	t.Helper()
+	if _, err := store.ConsumeInvitation(code, "node-b", strings.Repeat("a", 64), time.Now()); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func assertMembersListAndAudit(t *testing.T, configPath string, invitation federation.Invitation) {
+	t.Helper()
 	var members bytes.Buffer
 	if err := runPeerCommand([]string{"members", "list", "--config", configPath}, &members, &bytes.Buffer{}); err != nil {
 		t.Fatal(err)

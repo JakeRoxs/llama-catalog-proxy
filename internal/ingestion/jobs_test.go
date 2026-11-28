@@ -55,52 +55,62 @@ func TestJobManagerBoundsJobsAndReportsCancellation(t *testing.T) {
 	}
 }
 
-func TestJobManagerPreservesPublicationWhenCancellationRaces(t *testing.T) {
-	for _, tt := range []struct {
-		name        string
-		publication PublicationState
-		err         error
-		state       string
-		code        string
-	}{
+type cancellationRaceCase struct {
+	name        string
+	publication PublicationState
+	err         error
+	state       string
+	code        string
+}
+
+func cancellationRaceCases() []cancellationRaceCase {
+	return []cancellationRaceCase{
 		{"published successfully", PublicationPublished, nil, "succeeded", ""},
 		{"published with durability error", PublicationPublished, errors.Join(context.Canceled, ErrStageDurability), "failed", "durability_uncertain"},
 		{"unknown publication", PublicationUnknown, errors.Join(context.Canceled, ErrStageCommitUnknown), "failed", "publication_unknown"},
-	} {
+	}
+}
+
+func testCancellationRace(t *testing.T, tt cancellationRaceCase) {
+	manager, err := NewJobManager(context.Background(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan struct{})
+	manager.run = func(ctx context.Context, _ StageOptions, _ time.Duration, _ string) (StageResult, error) {
+		close(started)
+		<-ctx.Done()
+		name := "fixture"
+		return StageResult{Publication: tt.publication, Metadata: &GGUFMetadata{Name: &name}}, tt.err
+	}
+	options := StageOptions{Directory: t.TempDir(), Source: Source{Repository: "owner/repo", Filename: "model.gguf", Revision: "main"},
+		MaxBytes: 1024, MaxDirectoryBytes: 1024, MinFreeBytes: 1, FileMode: 0o600, AllowDownload: true}
+	job, err := manager.Start(options, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-started
+	if err := manager.Cancel(job.ID); err != nil {
+		t.Fatal(err)
+	}
+	manager.wg.Wait()
+	status, err := manager.Status(job.ID)
+	if err != nil || status.State != tt.state || status.Result.Publication != tt.publication ||
+		(tt.code != "" && !slices.Contains(status.ErrorCodes, tt.code)) {
+		t.Fatalf("status = %+v, error = %v", status, err)
+	}
+	*status.Result.Metadata.Name = "modified"
+	again, err := manager.Status(job.ID)
+	if err != nil || *again.Result.Metadata.Name != "fixture" {
+		t.Fatalf("metadata snapshot was mutable: %+v, %v", again, err)
+	}
+	manager.Stop()
+}
+
+func TestJobManagerPreservesPublicationWhenCancellationRaces(t *testing.T) {
+	for _, tt := range cancellationRaceCases() {
 		t.Run(tt.name, func(t *testing.T) {
-			manager, err := NewJobManager(context.Background(), "")
-			if err != nil {
-				t.Fatal(err)
-			}
-			started := make(chan struct{})
-			manager.run = func(ctx context.Context, _ StageOptions, _ time.Duration, _ string) (StageResult, error) {
-				close(started)
-				<-ctx.Done()
-				name := "fixture"
-				return StageResult{Publication: tt.publication, Metadata: &GGUFMetadata{Name: &name}}, tt.err
-			}
-			options := StageOptions{Directory: t.TempDir(), Source: Source{Repository: "owner/repo", Filename: "model.gguf", Revision: "main"},
-				MaxBytes: 1024, MaxDirectoryBytes: 1024, MinFreeBytes: 1, FileMode: 0o600, AllowDownload: true}
-			job, err := manager.Start(options, time.Minute)
-			if err != nil {
-				t.Fatal(err)
-			}
-			<-started
-			if err := manager.Cancel(job.ID); err != nil {
-				t.Fatal(err)
-			}
-			manager.wg.Wait()
-			status, err := manager.Status(job.ID)
-			if err != nil || status.State != tt.state || status.Result.Publication != tt.publication ||
-				(tt.code != "" && !slices.Contains(status.ErrorCodes, tt.code)) {
-				t.Fatalf("status = %+v, error = %v", status, err)
-			}
-			*status.Result.Metadata.Name = "modified"
-			again, err := manager.Status(job.ID)
-			if err != nil || *again.Result.Metadata.Name != "fixture" {
-				t.Fatalf("metadata snapshot was mutable: %+v, %v", again, err)
-			}
-			manager.Stop()
+			testCancellationRace(t, tt)
 		})
 	}
 }

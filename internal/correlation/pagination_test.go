@@ -489,22 +489,14 @@ func TestQueryPageCaps(t *testing.T) {
 	c.snapshotSizeCap = 0
 
 	// Register 5 records.
-	for i := 0; i < 5; i++ {
-		c.RegisterRequest(fmt.Sprintf("req-%d", i), "backend-A", "model-1", fixtureTime.Add(time.Duration(i)*time.Minute))
-	}
+	registerNRequests(t, c, 5, "req")
 
 	// Create one snapshot with multiple pages (Limit: 1).
 	var cursors []string
 	for i := 0; i < 5; i++ {
-		resp, err := c.QueryPage(QueryFilter{}, PageRequest{Limit: 1})
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if len(resp.Records) != 1 {
-			t.Fatalf("expected 1 record, got %d", len(resp.Records))
-		}
-		if resp.Cursor != "" {
-			cursors = append(cursors, resp.Cursor)
+		cursor := querySinglePage(t, c)
+		if cursor != "" {
+			cursors = append(cursors, cursor)
 		}
 	}
 
@@ -512,21 +504,14 @@ func TestQueryPageCaps(t *testing.T) {
 		t.Fatal("expected at least 2 non-empty cursors for cap test")
 	}
 
-	// Create a second snapshot to evict the oldest due to count cap.
+	// Create additional snapshots to fill the count cap (3), then evict the
+	// oldest cursor.
 	c.RegisterRequest("req-extra", "backend-A", "model-1", fixtureTime.Add(5*time.Minute))
-	_, _ = c.QueryPage(QueryFilter{}, PageRequest{Limit: 1})
-
-	// The oldest cursors should be evicted due to count cap (cap=3).
-	// After creating the second snapshot, we have 2 snapshots total, which is
-	// under the cap of 3, so no eviction yet. Create a third snapshot.
+	querySinglePage(t, c)
 	c.RegisterRequest("req-extra2", "backend-A", "model-1", fixtureTime.Add(6*time.Minute))
-	_, _ = c.QueryPage(QueryFilter{}, PageRequest{Limit: 1})
-
-	// Now we have 3 snapshots, which is at the cap. The first cursor from the
-	// original snapshot should still be valid (3 snapshots total, cap=3).
-	// Create a fourth snapshot to evict the oldest.
+	querySinglePage(t, c)
 	c.RegisterRequest("req-extra3", "backend-A", "model-1", fixtureTime.Add(7*time.Minute))
-	_, _ = c.QueryPage(QueryFilter{}, PageRequest{Limit: 1})
+	querySinglePage(t, c)
 
 	// The oldest cursor should now be evicted.
 	if len(cursors) > 0 {
@@ -1227,4 +1212,27 @@ func TestQueryPageCursorZeroID(t *testing.T) {
 		t.Fatalf("resumed record = %q, want req-1", resp2.Records[0].RequestID)
 	}
 	assertSizeConsistent(t, c)
+}
+
+// registerNRequests registers n requests with the given prefix, spaced one
+// minute apart starting at fixtureTime.
+func registerNRequests(t *testing.T, c *Correlator, n int, prefix string) {
+	t.Helper()
+	for i := 0; i < n; i++ {
+		c.RegisterRequest(fmt.Sprintf("%s-%d", prefix, i), "backend-A", "model-1", fixtureTime.Add(time.Duration(i)*time.Minute))
+	}
+}
+
+// querySinglePage fetches a single page with Limit: 1, asserting success and
+// exactly one record, and returns the page cursor (empty on the last page).
+func querySinglePage(t *testing.T, c *Correlator) string {
+	t.Helper()
+	resp, err := c.QueryPage(QueryFilter{}, PageRequest{Limit: 1})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(resp.Records) != 1 {
+		t.Fatalf("expected 1 record, got %d", len(resp.Records))
+	}
+	return resp.Cursor
 }

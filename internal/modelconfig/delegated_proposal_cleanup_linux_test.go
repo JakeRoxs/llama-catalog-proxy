@@ -83,6 +83,14 @@ func TestCleanupExpiredOrphanedDelegatedProposalIsExplicitAndIdempotent(t *testi
 func TestRecoveryAuditSurvivesCleanupAndRemainsBoundedAfterRestart(t *testing.T) {
 	proposals, operations := privateTestDir(t), privateTestDir(t)
 	owner, base := delegatedFixture(t)
+	setupRecoveryAuditProposals(t, proposals, operations, owner, base)
+	records := assertAuditBounded(t, proposals)
+	assertAuditRetention(t, records, MaxDelegatedProposalRecoveryAuditRecords/MaxDelegatedProposalRecoveryAudit+2)
+	assertAuditSurvivesRestart(t, proposals, records)
+}
+
+func setupRecoveryAuditProposals(t *testing.T, proposals, operations string, owner DelegatedOwner, base DelegatedProposal) {
+	t.Helper()
 	const proposalCount = MaxDelegatedProposalRecoveryAuditRecords/MaxDelegatedProposalRecoveryAudit + 2
 	for i := range proposalCount {
 		proposal := cleanupProposal(t, base, fmt.Sprintf("%032x", i+1))
@@ -101,7 +109,10 @@ func TestRecoveryAuditSurvivesCleanupAndRemainsBoundedAfterRestart(t *testing.T)
 			t.Fatalf("cleanup proposal %d: %v, %v", i, removed, err)
 		}
 	}
+}
 
+func assertAuditBounded(t *testing.T, proposals string) []DelegatedProposalRecoveryAudit {
+	t.Helper()
 	var records []DelegatedProposalRecoveryAudit
 	err := withProposalStore(proposals, func(root *os.Root, _ *os.File) error {
 		var err error
@@ -111,13 +122,21 @@ func TestRecoveryAuditSurvivesCleanupAndRemainsBoundedAfterRestart(t *testing.T)
 	if err != nil || len(records) != MaxDelegatedProposalRecoveryAuditRecords {
 		t.Fatalf("bounded audit records = %d, %v", len(records), err)
 	}
+	return records
+}
+
+func assertAuditRetention(t *testing.T, records []DelegatedProposalRecoveryAudit, proposalCount int) {
+	t.Helper()
 	wantFirst := fmt.Sprintf("%032x", proposalCount-MaxDelegatedProposalRecoveryAuditRecords/MaxDelegatedProposalRecoveryAudit+1)
 	if records[0].ProposalID != wantFirst || records[len(records)-1].ProposalID != fmt.Sprintf("%032x", proposalCount) {
 		t.Fatalf("audit retention did not keep newest events: first=%s last=%s", records[0].ProposalID, records[len(records)-1].ProposalID)
 	}
-	// Reopen the directory-backed store and verify the durable audit survives a process restart.
+}
+
+func assertAuditSurvivesRestart(t *testing.T, proposals string, records []DelegatedProposalRecoveryAudit) {
+	t.Helper()
 	var afterRestart []DelegatedProposalRecoveryAudit
-	err = withProposalStore(proposals, func(root *os.Root, _ *os.File) error {
+	err := withProposalStore(proposals, func(root *os.Root, _ *os.File) error {
 		var err error
 		afterRestart, err = readDelegatedProposalRecoveryAudit(root, delegatedProposalAuditFilename)
 		return err
@@ -206,6 +225,17 @@ func TestCleanupFailsClosedWhileOperationStoreIsLocked(t *testing.T) {
 func TestCleanupDoesNotTouchOperationLedgerOrOperationBackedProposal(t *testing.T) {
 	proposals, operations := privateTestDir(t), privateTestDir(t)
 	_, base := delegatedFixture(t)
+	operationProposal, orphanProposal := setupOperationLedgerTest(t, proposals, operations, base)
+	assertOrphanNotEligible(t, proposals, operations, base, orphanProposal)
+	assertMixedCleanupRejected(t, proposals, operations, operationProposal, orphanProposal, base)
+	before := readPrivateDirectory(t, operations)
+	assertOrphanCleanup(t, proposals, operations, orphanProposal, base)
+	assertOperationLedgerUntouched(t, operations, before)
+	assertOperationRecordUnchanged(t, operations, operationProposal)
+}
+
+func setupOperationLedgerTest(t *testing.T, proposals, operations string, base DelegatedProposal) (DelegatedProposal, DelegatedProposal) {
+	t.Helper()
 	operationProposal := cleanupProposal(t, base, strings.Repeat("a", 32))
 	orphanProposal := cleanupProposal(t, base, strings.Repeat("b", 32))
 	for _, proposal := range []DelegatedProposal{operationProposal, orphanProposal} {
@@ -217,19 +247,35 @@ func TestCleanupDoesNotTouchOperationLedgerOrOperationBackedProposal(t *testing.
 	if _, reserved, err := ReserveDelegatedOperation(operations, operationProposal, operationID, operationProposal.Proposal.CreatedAt); err != nil || !reserved {
 		t.Fatalf("reserve operation = %v, %v", reserved, err)
 	}
-	before := readPrivateDirectory(t, operations)
+	return operationProposal, orphanProposal
+}
+
+func assertOrphanNotEligible(t *testing.T, proposals, operations string, base DelegatedProposal, orphanProposal DelegatedProposal) {
+	t.Helper()
 	candidates, err := ListExpiredOrphanedDelegatedProposals(proposals, operations, base.ExpiresAt)
 	if err != nil || len(candidates) != 1 || candidates[0].ProposalID != orphanProposal.Proposal.ID {
 		t.Fatalf("operation-backed proposal was eligible: %#v, %v", candidates, err)
 	}
+}
+
+func assertMixedCleanupRejected(t *testing.T, proposals, operations string, operationProposal, orphanProposal DelegatedProposal, base DelegatedProposal) {
+	t.Helper()
 	if removed, err := CleanupExpiredOrphanedDelegatedProposals(proposals, operations,
 		[]string{operationProposal.Proposal.ID, orphanProposal.Proposal.ID}, base.ExpiresAt); !errors.Is(err, ErrDelegatedProposalCleanup) || len(removed) != 0 {
 		t.Fatalf("mixed cleanup was not rejected atomically: %v, %v", removed, err)
 	}
+}
+
+func assertOrphanCleanup(t *testing.T, proposals, operations string, orphanProposal DelegatedProposal, base DelegatedProposal) {
+	t.Helper()
 	if removed, err := CleanupExpiredOrphanedDelegatedProposals(proposals, operations,
 		[]string{orphanProposal.Proposal.ID}, base.ExpiresAt); err != nil || len(removed) != 1 {
 		t.Fatalf("orphan cleanup = %v, %v", removed, err)
 	}
+}
+
+func assertOperationLedgerUntouched(t *testing.T, operations string, before map[string][]byte) {
+	t.Helper()
 	after := readPrivateDirectory(t, operations)
 	if len(before) != len(after) {
 		t.Fatalf("cleanup changed operation ledger entries: before=%v after=%v", before, after)
@@ -239,6 +285,11 @@ func TestCleanupDoesNotTouchOperationLedgerOrOperationBackedProposal(t *testing.
 			t.Fatalf("cleanup modified operation ledger file %s", name)
 		}
 	}
+}
+
+func assertOperationRecordUnchanged(t *testing.T, operations string, operationProposal DelegatedProposal) {
+	t.Helper()
+	operationID := strings.Repeat("e", 32)
 	record, err := LoadDelegatedOperation(operations, operationProposal.Proposal.ID)
 	if err != nil || record.OperationID != operationID || record.Outcome != "unknown" {
 		t.Fatalf("unknown operation recovery was changed: %+v, %v", record, err)

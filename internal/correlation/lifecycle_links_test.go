@@ -54,47 +54,8 @@ func TestLinkCurrentLifecycleExactResolutionLinksCanonicalRef(t *testing.T) {
 		t.Fatalf("expected 1 observation, got %d", len(obs))
 	}
 	o := obs[0]
-	// Canonical ref agrees between identity and lifecycle.
-	if o.CanonicalRef != canonRef {
-		t.Fatalf("canonical_ref = %q, want %q", o.CanonicalRef, canonRef)
-	}
-	if o.ReportedModelRef != aliasRef {
-		t.Fatalf("reported_model_ref = %q, want %q", o.ReportedModelRef, aliasRef)
-	}
-	// CurrentState is the observed lifecycle enum.
-	if o.CurrentState != lifecycleStateReady {
-		t.Fatalf("current_state = %q, want ready", o.CurrentState)
-	}
-	// ObservedAt points to the actual row.
-	if o.ObservedAt == nil || !o.ObservedAt.Equal(lifecycleLinksFixtureTime) {
-		t.Fatalf("observed_at = %v, want fixture time", o.ObservedAt)
-	}
-	if !o.Observed {
-		t.Fatal("observed should be true")
-	}
-	// Fixed attribution fields.
-	if o.StateAtActivity != activityLifecycleStateAtActivityUnknown {
-		t.Fatalf("state_at_activity = %q, want unknown", o.StateAtActivity)
-	}
-	if o.Kind != activityLifecycleKind {
-		t.Fatalf("kind = %q, want %q", o.Kind, activityLifecycleKind)
-	}
-	if o.ClockAlignmentUnverified != activityLifecycleClockAlignmentUnverified {
-		t.Fatalf("clock_alignment_unverified = %v, want %v", o.ClockAlignmentUnverified, activityLifecycleClockAlignmentUnverified)
-	}
-	if o.UpstreamGeneration != activityLifecycleUpstreamGenerationUnknown {
-		t.Fatalf("upstream_generation = %q", o.UpstreamGeneration)
-	}
-	if o.RequestIDMapping != activityLifecycleRequestIDMappingUnsupported {
-		t.Fatalf("request_id_mapping = %q", o.RequestIDMapping)
-	}
-	if o.ExecutionAttribution != activityLifecycleExecutionAttributionUnverified {
-		t.Fatalf("execution_attribution = %q", o.ExecutionAttribution)
-	}
-	// No raw labels leaked.
-	if strings.Contains(o.CanonicalRef, "canon") || strings.Contains(o.ReportedModelRef, "shortalias") {
-		t.Fatal("opaque ref must not leak raw model ID")
-	}
+	assertExactResolutionCore(t, &o, canonRef, aliasRef)
+	assertExactResolutionAttribution(t, &o)
 }
 
 func TestLinkCurrentLifecycleAbsentModelUnknownNotUnloaded(t *testing.T) {
@@ -589,5 +550,56 @@ func TestLinkCurrentLifecycleStateAtActivityUnknownEvenReady(t *testing.T) {
 	}
 	if o.StateAtActivity != activityLifecycleStateAtActivityUnknown {
 		t.Fatalf("state_at_activity = %q, want unknown even when current_state is ready", o.StateAtActivity)
+	}
+}
+
+// assertExactResolutionCore verifies the core fields of an exact
+// alias->canonical resolution observation.
+func assertExactResolutionCore(t *testing.T, o *ActivityLifecycleObservation, canonRef, aliasRef string) {
+	t.Helper()
+	if o.CanonicalRef != canonRef {
+		t.Fatalf("canonical_ref = %q, want %q", o.CanonicalRef, canonRef)
+	}
+	if o.ReportedModelRef != aliasRef {
+		t.Fatalf("reported_model_ref = %q, want %q", o.ReportedModelRef, aliasRef)
+	}
+	if o.CurrentState != lifecycleStateReady {
+		t.Fatalf("current_state = %q, want ready", o.CurrentState)
+	}
+	if o.ObservedAt == nil || !o.ObservedAt.Equal(lifecycleLinksFixtureTime) {
+		t.Fatalf("observed_at = %v, want fixture time", o.ObservedAt)
+	}
+	if !o.Observed {
+		t.Fatal("observed should be true")
+	}
+	if o.StateAtActivity != activityLifecycleStateAtActivityUnknown {
+		t.Fatalf("state_at_activity = %q, want unknown", o.StateAtActivity)
+	}
+	if o.Kind != activityLifecycleKind {
+		t.Fatalf("kind = %q, want %q", o.Kind, activityLifecycleKind)
+	}
+	if o.ClockAlignmentUnverified != activityLifecycleClockAlignmentUnverified {
+		t.Fatalf("clock_alignment_unverified = %v, want %v", o.ClockAlignmentUnverified, activityLifecycleClockAlignmentUnverified)
+	}
+}
+
+// assertExactResolutionAttribution verifies the fixed attribution fields and
+// that no raw model labels are leaked in an exact resolution observation.
+func assertExactResolutionAttribution(t *testing.T, o *ActivityLifecycleObservation) {
+	t.Helper()
+	if o.UpstreamGeneration != activityLifecycleUpstreamGenerationUnknown {
+		t.Fatalf("upstream_generation = %q", o.UpstreamGeneration)
+	}
+	if o.RequestIDMapping != activityLifecycleRequestIDMappingUnsupported {
+		t.Fatalf("request_id_mapping = %q", o.RequestIDMapping)
+	}
+	if o.ExecutionAttribution != activityLifecycleExecutionAttributionUnverified {
+		t.Fatalf("execution_attribution = %q", o.ExecutionAttribution)
+	}
+	if strings.Contains(o.CanonicalRef, "canon") {
+		t.Fatal("opaque ref must not leak raw model ID")
+	}
+	if strings.Contains(o.ReportedModelRef, "shortalias") {
+		t.Fatal("opaque ref must not leak raw model ID")
 	}
 }

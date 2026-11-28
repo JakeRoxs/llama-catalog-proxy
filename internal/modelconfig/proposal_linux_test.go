@@ -17,6 +17,21 @@ func TestProposalStorePersistsUntilDeleted(t *testing.T) {
 	if err := os.Chmod(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	proposal := newTestProposal(t)
+	if err := SaveProposal(dir, proposal); err != nil {
+		t.Fatal(err)
+	}
+	assertProposalFileProperties(t, dir, proposal)
+	assertProposalReadableAndEqual(t, dir, proposal)
+	assertProposalListed(t, dir, proposal)
+	assertProposalDeleted(t, dir, proposal)
+	assertInvalidIDRejected(t, dir, proposal.ID)
+	assertCorruptRecordRejected(t, dir, proposal.ID)
+	assertProposalDeletedAfterCorruption(t, dir, proposal.ID)
+}
+
+func newTestProposal(t *testing.T) Proposal {
+	t.Helper()
 	data := []byte("secret: confidential\nmodels: {m: {cmd: 'llama-server -m /private/model.gguf -c 1024'}}")
 	size := int32(4096)
 	settings := CommandSettings{ContextSize: &size}
@@ -28,9 +43,11 @@ func TestProposalStorePersistsUntilDeleted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := SaveProposal(dir, proposal); err != nil {
-		t.Fatal(err)
-	}
+	return proposal
+}
+
+func assertProposalFileProperties(t *testing.T, dir string, proposal Proposal) {
+	t.Helper()
 	path := filepath.Join(dir, proposalFilename(proposal.ID))
 	info, err := os.Stat(path)
 	if err != nil || info.Mode().Perm() != 0o600 {
@@ -40,6 +57,10 @@ func TestProposalStorePersistsUntilDeleted(t *testing.T) {
 	if err != nil || strings.Contains(string(disk), "confidential") || strings.Contains(string(disk), "/private/") {
 		t.Fatalf("proposal leaked source or could not be read: %v", err)
 	}
+}
+
+func assertProposalReadableAndEqual(t *testing.T, dir string, proposal Proposal) {
+	t.Helper()
 	got, err := LoadProposal(dir, proposal.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -53,26 +74,47 @@ func TestProposalStorePersistsUntilDeleted(t *testing.T) {
 	if string(expectedJSON) != string(actualJSON) {
 		t.Fatalf("proposal changed across reads: %s", actualJSON)
 	}
+}
+
+func assertProposalListed(t *testing.T, dir string, proposal Proposal) {
+	t.Helper()
 	ids, err := ListProposals(dir)
 	if err != nil || len(ids) != 1 || ids[0] != proposal.ID {
 		t.Fatalf("list = %v, %v", ids, err)
 	}
+}
+
+func assertProposalDeleted(t *testing.T, dir string, proposal Proposal) {
+	t.Helper()
 	if err := DeleteProposal(dir, proposal.ID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := LoadProposal(dir, proposal.ID); !errors.Is(err, ErrProposalNotFound) {
 		t.Fatalf("deleted proposal still available: %v", err)
 	}
+}
+
+func assertInvalidIDRejected(t *testing.T, dir string, id string) {
+	t.Helper()
 	if err := DeleteProposal(dir, "../config.yaml"); !errors.Is(err, ErrProposalNotFound) {
 		t.Fatalf("invalid ID accepted: %v", err)
 	}
-	if err := os.WriteFile(path, []byte(`{"id":"`+proposal.ID+`"}`), 0o600); err != nil {
+}
+
+func assertCorruptRecordRejected(t *testing.T, dir string, id string) {
+	t.Helper()
+	path := filepath.Join(dir, proposalFilename(id))
+	if err := os.WriteFile(path, []byte(`{"id":"`+id+`"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := LoadProposal(dir, proposal.ID); !errors.Is(err, ErrProposalStore) {
+	if _, err := LoadProposal(dir, id); !errors.Is(err, ErrProposalStore) {
 		t.Fatalf("incomplete record accepted: %v", err)
 	}
-	if err := DeleteProposal(dir, proposal.ID); err != nil {
+}
+
+func assertProposalDeletedAfterCorruption(t *testing.T, dir string, id string) {
+	t.Helper()
+	if err := DeleteProposal(dir, id); err != nil {
 		t.Fatal(err)
 	}
 }

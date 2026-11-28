@@ -39,6 +39,18 @@ func oidcAuditEvent() Event {
 
 func TestAuditStorePersistsVerifiedLocalAndUnknownRemoteIdentity(t *testing.T) {
 	directory, store := newAuditStoreFixture(t)
+	beginOIDCTransaction(t, store)
+	recordUnknownPeerEvent(t, store)
+	assertEventIdentitiesPreserved(t, store)
+	assertNoForbiddenMaterialAndMode(t, directory)
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	assertEventsPersistAfterRestart(t, directory)
+}
+
+func beginOIDCTransaction(t *testing.T, store *Store) {
+	t.Helper()
 	tx, err := store.Begin(oidcAuditEvent())
 	if err != nil {
 		t.Fatal(err)
@@ -46,12 +58,20 @@ func TestAuditStorePersistsVerifiedLocalAndUnknownRemoteIdentity(t *testing.T) {
 	if err := tx.Finish("succeeded"); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func recordUnknownPeerEvent(t *testing.T, store *Store) {
+	t.Helper()
 	if err := store.Record(Event{
 		LocalNodeID: "node-a", RequesterNodeID: "node-b", PrincipalType: "peer_node", UserIdentityState: "unknown",
 		Action: "settings.proposal.create", TargetID: "target-a", ModelID: "repo/model-a", Phase: "event", Outcome: "succeeded",
 	}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func assertEventIdentitiesPreserved(t *testing.T, store *Store) {
+	t.Helper()
 	events, err := store.ListRecent(10)
 	if err != nil || len(events) != 2 {
 		t.Fatalf("audit events = %d, %v", len(events), err)
@@ -60,6 +80,10 @@ func TestAuditStorePersistsVerifiedLocalAndUnknownRemoteIdentity(t *testing.T) {
 		events[1].RequesterNodeID != "node-b" || events[1].UserIdentityState != "unknown" || events[1].VerifiedUserSubject != "" || events[1].AssertedUserSubject != "" {
 		t.Fatalf("audit identity distinctions were lost: %+v", events)
 	}
+}
+
+func assertNoForbiddenMaterialAndMode(t *testing.T, directory string) {
+	t.Helper()
 	data, err := os.ReadFile(filepath.Join(directory, auditFilename(time.Now())))
 	if err != nil {
 		t.Fatal(err)
@@ -73,9 +97,10 @@ func TestAuditStorePersistsVerifiedLocalAndUnknownRemoteIdentity(t *testing.T) {
 	if err != nil || info.Mode().Perm() != 0o600 {
 		t.Fatalf("audit event file mode = %v, err=%v", info.Mode().Perm(), err)
 	}
-	if err := store.Close(); err != nil {
-		t.Fatal(err)
-	}
+}
+
+func assertEventsPersistAfterRestart(t *testing.T, directory string) {
+	t.Helper()
 	reopened, err := Open(directory, "node-a")
 	if err != nil {
 		t.Fatal(err)
