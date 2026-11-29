@@ -1,4 +1,6 @@
 listen: 0.0.0.0:8080
+# DEBUG, INFO, WARN, or ERROR. INFO keeps per-request access logs; DEBUG also
+# includes routine catalog refresh details.
 log_level: INFO
 
 default_backend: default

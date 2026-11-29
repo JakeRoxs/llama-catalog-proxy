@@ -465,7 +465,7 @@ func TestCatalogRefreshLogsDurationOnSuccess(t *testing.T) {
 	defer server.Close()
 	parsed, _ := url.Parse(server.URL)
 	var logs bytes.Buffer
-	logger := slog.New(slog.NewJSONHandler(&logs, nil))
+	logger := slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	service := New([]Backend{{ID: "default", URL: parsed, Default: true}}, &http.Client{Timeout: time.Second}, time.Minute, time.Second, time.Minute, logger)
 	backendState := &backendState{Backend: Backend{ID: "default", URL: parsed, Default: true}}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -493,7 +493,7 @@ func TestCatalogRefreshDurationIncludesOllamaEnrichment(t *testing.T) {
 	defer server.Close()
 	parsed := mustParseURL(t, server.URL)
 	var logs bytes.Buffer
-	logger := slog.New(slog.NewJSONHandler(&logs, nil))
+	logger := slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	backend := Backend{ID: "default", URL: parsed, Default: true, ShowEnrichment: true}
 	service := New([]Backend{backend}, &http.Client{Timeout: time.Second}, time.Minute, time.Second, time.Second, logger)
 	state := &backendState{Backend: backend}

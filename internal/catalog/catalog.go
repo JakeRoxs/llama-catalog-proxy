@@ -483,7 +483,7 @@ func cacheHit(backend *backendState, now time.Time, ttl time.Duration) (map[stri
 // failures are returned as errors; the response header is returned only on
 // success.
 func (s *Service) fetchBackendCatalog(ctx context.Context, backend *backendState, requestHeader http.Header) (map[string]any, []map[string]any, http.Header, error) {
-	s.logger.Info("refreshing backend model catalog", "backend_id", backend.ID, "backend_url", safeBackendURL(backend.URL))
+	s.logger.Debug("refreshing backend model catalog", "backend_id", backend.ID, "backend_url", safeBackendURL(backend.URL))
 	response, err := s.fetch(ctx, endpointURL(backend.URL, "/v1/models"), requestHeader, backend)
 	if err == nil && (response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices) {
 		err = fmt.Errorf("backend returned HTTP %d", response.StatusCode)
@@ -559,7 +559,7 @@ func (s *Service) backendCatalogWithTTL(ctx context.Context, backend *backendSta
 		s.enrichWithShow(operationCtx, backend, models)
 	}
 	refreshDuration := time.Since(refreshStart)
-	s.logger.Info("backend model catalog refreshed",
+	s.logger.Debug("backend model catalog refreshed",
 		"backend_id", backend.ID,
 		"models", len(models),
 		"refresh_duration_ms", refreshDuration.Seconds()*1000,

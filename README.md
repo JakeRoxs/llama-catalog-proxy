@@ -109,6 +109,7 @@ must be unique. The default file is `/config/config.yaml`; use `--config` to sel
 | Setting | Default or behavior |
 | --- | --- |
 | `listen` | `0.0.0.0:8080` (Compose publishes host port `9292` by default) |
+| `log_level` | `INFO` (valid values: `DEBUG`, `INFO`, `WARN`, `ERROR`). `INFO` includes per-request access logs; routine catalog refresh details are `DEBUG`. Changes apply on config reload. |
 | `models_cache_ttl` | `5m` per backend |
 | `request_timeout` | `10s`; fallback for health/catalog budgets and the startup HTTP header-read timeout, not a generation deadline |
 | `health_timeout`, `catalog_timeout` | Inherit `request_timeout` when omitted |
