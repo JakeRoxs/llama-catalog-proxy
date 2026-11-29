@@ -33,6 +33,7 @@ const (
 const (
 	envHealthTimeout  = "LLAMA_CATALOG_HEALTH_TIMEOUT"
 	envCatalogTimeout = "LLAMA_CATALOG_CATALOG_TIMEOUT"
+	envLogLevel       = "LLAMA_CATALOG_LOG_LEVEL"
 )
 
 type Config struct {
@@ -1318,7 +1319,7 @@ func applyEnvironment(raw *fileConfig) {
 	if value := os.Getenv(envCatalogTimeout); value != "" {
 		raw.CatalogTimeout = value
 	}
-	if value := os.Getenv("LLAMA_CATALOG_LOG_LEVEL"); value != "" {
+	if value := os.Getenv(envLogLevel); value != "" {
 		raw.LogLevel = value
 	}
 }
