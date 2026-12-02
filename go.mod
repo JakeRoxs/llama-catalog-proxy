@@ -1,6 +1,6 @@
 module github.com/JakeRoxs/llama-catalog-proxy
 
-go 1.24.0
+go 1.26.0
 
 require (
 	github.com/coreos/go-oidc/v3 v3.14.1
@@ -8,7 +8,7 @@ require (
 	github.com/hashicorp/mdns v1.0.6
 	github.com/modelcontextprotocol/go-sdk v1.3.1
 	golang.org/x/oauth2 v0.30.0
-	golang.org/x/sys v0.35.0
+	golang.org/x/sys v0.50.0
 	gopkg.in/yaml.v3 v3.0.1
 )
 
