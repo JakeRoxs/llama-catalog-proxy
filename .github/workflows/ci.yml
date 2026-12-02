@@ -56,7 +56,7 @@ jobs:
         run: internal/proxy/benchmark_ui/node_modules/.bin/c8 --reporter=lcov --reporter=text --output-dir=coverage node --test internal/proxy/benchmark_ui/admin.test.cjs internal/proxy/benchmark_ui/app.test.cjs
 
       - name: Upload coverage reports
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: coverage-report
           path: |
