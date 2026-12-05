@@ -4,6 +4,15 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    groups:
+      go-minor-patch:
+        applies-to: version-updates
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
+      # Major Go updates remain separate for focused compatibility review.
 
   - package-ecosystem: docker
     directory: /
@@ -14,3 +23,9 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    groups:
+      workflow-actions:
+        applies-to: version-updates
+        patterns:
+          - "*"
+      # Action majors are grouped too; CI validates the combined workflow update.
