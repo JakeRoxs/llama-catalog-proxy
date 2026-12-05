@@ -7,10 +7,8 @@ main { max-width: 1500px; margin: auto; padding: 1.5rem clamp(1rem, 3vw, 3rem) 4
 h1, h2, h3, p { margin: 0; }
 h1 { font-size: 1.2rem; } h3 { font-size: 1.3rem; }
 .eyebrow { color: var(--muted); font: 700 .68rem monospace; letter-spacing: .12em; margin-bottom: .45rem; }
-.accent { color: var(--accent); }
 .connection { margin-left: auto; color: var(--muted); font: .75rem monospace; }
-.intro { display: grid; grid-template-columns: 1.5fr 1fr; gap: 3rem; align-items: end; padding: clamp(3rem, 7vw, 6rem) 0 2.5rem; }
-.intro h2 { font-size: clamp(2.6rem, 5vw, 5rem); line-height: 1; letter-spacing: -.05em; margin-bottom: 1rem; }
+.intro { padding: 1.25rem 0; }
 .intro p, .panel p, li { color: var(--muted); line-height: 1.6; }
 .notice, .warning { border-left: 3px solid var(--amber); background: #28251c; padding: 1rem 1.2rem; }
 .notice strong { color: var(--amber); } .notice p { margin-top: .5rem; font-size: .9rem; }
@@ -54,5 +52,5 @@ td button { padding: .35rem .6rem; font-size: .8rem; }
 .evidence p + p { margin-top: .5rem; }
 [hidden] { display: none !important; }
 #workspace.read-only .workspace, #workspace.read-only .comparison-column { display: none; }
-@media (max-width: 850px) { .intro, .workspace, .unlock { grid-template-columns: 1fr; } .intro { gap: 2rem; } .workspace .panel + .panel { border-left: 1px solid var(--line); border-top: 0; } }
+@media (max-width: 850px) { .workspace, .unlock { grid-template-columns: 1fr; } .workspace .panel + .panel { border-left: 1px solid var(--line); border-top: 0; } }
 @media (max-width: 520px) { .fields { grid-template-columns: 1fr; } .inline { flex-direction: column; } main { padding-inline: .75rem; } }

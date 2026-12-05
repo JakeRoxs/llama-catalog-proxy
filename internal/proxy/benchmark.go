@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/JakeRoxs/llama-catalog-proxy/internal/benchmark"
+	"github.com/JakeRoxs/llama-catalog-proxy/internal/catalog"
 	"github.com/JakeRoxs/llama-catalog-proxy/internal/config"
 )
 
@@ -217,12 +218,54 @@ func decodeBenchmarkJSON(req *http.Request, dst any) error {
 	return nil
 }
 
+// resolveBenchmarkRequestModel maps the requested benchmark model to exactly
+// one canonical public ID using the cached catalog. Public IDs, local IDs, and
+// advertised aliases all resolve to the canonical row; zero matches and
+// multiple distinct canonical matches are client errors.
+func resolveBenchmarkRequestModel(backendModels []catalog.BackendModel, backend, model string) (string, error) {
+	ids, resolved := resolveModelFilterIDs(backendModels, backend, model)
+	if resolved != "" {
+		return resolved, nil
+	}
+	if len(ids) > 1 {
+		return "", errors.New("ambiguous model: multiple catalog matches")
+	}
+	return "", errors.New("model not found in catalog")
+}
+
+// benchmarkCatalogBackendModels returns the cached catalog snapshot from the
+// active handler. It fails closed when the reloader state, handler, or catalog
+// service is unavailable so job requests resolve models from real evidence.
+func (r *Reloader) benchmarkCatalogBackendModels() ([]catalog.BackendModel, error) {
+	state := r.state.Load()
+	if state == nil {
+		return nil, errors.New("benchmark catalog unavailable")
+	}
+	handler, ok := state.handler.(*Handler)
+	if !ok || handler.catalog == nil {
+		return nil, errors.New("benchmark catalog unavailable")
+	}
+	return handler.catalog.BackendModels(), nil
+}
+
 func (r *Reloader) startBenchmarkJob(w http.ResponseWriter, req *http.Request) {
 	options, err := decodeBenchmarkJobRequest(req, r.benchmark.client)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	backendModels, err := r.benchmarkCatalogBackendModels()
+	if err != nil {
+		r.logger.Warn("benchmark catalog unavailable", "error", err)
+		http.Error(w, "benchmark catalog unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	model, err := resolveBenchmarkRequestModel(backendModels, options.Backend, options.Model)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	options.Model = model
 	job, err := r.benchmark.jobs.Start(options)
 	if err != nil {
 		if errors.Is(err, benchmark.ErrJobActive) {

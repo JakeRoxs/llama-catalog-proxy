@@ -44,7 +44,12 @@ func newBenchmarkAPIFixture(t *testing.T) *benchmarkAPIFixture {
 		fixture.calls.Add(1)
 		switch req.URL.Path {
 		case "/diagnostics/v1/models":
-			serveBenchmarkModelObservation(t, w, req, fixture.diagnostic)
+			serveBenchmarkModelObservation(t, w, req, fixture.diagnostic, "m")
+		case "/v1/models":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{map[string]any{
+				"id":   "m",
+				"meta": map[string]any{"llamaswap": map[string]any{"aliases": []any{"short"}}},
+			}}})
 		case "/v1/chat/completions":
 			once.Do(func() { close(fixture.started) })
 			select {
@@ -78,6 +83,17 @@ benchmark: {token: %q, proxy_origin: %q, report_directory: %q, public_read_only:
 		t.Fatal(err)
 	}
 	fixture.reloader = reloader
+	state := reloader.state.Load()
+	handler, ok := state.handler.(*Handler)
+	if !ok {
+		t.Fatal("reloader state did not install a handler")
+	}
+	handler.catalog.RefreshBackendModels(t.Context(), []string{"local"}, time.Minute)
+	if len(handler.catalog.BackendModels()) == 0 {
+		t.Fatal("benchmark catalog warm-up returned no models")
+	}
+	// Warm-up consumed backend catalog fetches; job tests assert zero calls.
+	fixture.calls.Store(0)
 	fixture.request = func(method, path, credential, origin, body string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(method, "http://proxy.test"+path, strings.NewReader(body))
 		setBenchmarkRequestHeaders(req, credential, origin)
@@ -89,14 +105,14 @@ benchmark: {token: %q, proxy_origin: %q, report_directory: %q, public_read_only:
 	return fixture
 }
 
-func serveBenchmarkModelObservation(t *testing.T, w http.ResponseWriter, req *http.Request, diagnostic string) {
+func serveBenchmarkModelObservation(t *testing.T, w http.ResponseWriter, req *http.Request, diagnostic string, model string) {
 	t.Helper()
 	if req.Header.Get("Authorization") != "Bearer "+diagnostic {
 		t.Error("wrong diagnostics credential")
 	}
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"models": []any{map[string]any{
-			"identity":  map[string]string{"backend_id": "local", "public_id": "m", "local_id": "m"},
+			"identity":  map[string]string{"backend_id": "local", "public_id": model, "local_id": model},
 			"lifecycle": map[string]any{"observed": true, "current_state": "ready", "observed_at": time.Now().UTC()},
 		}},
 	})
@@ -156,6 +172,44 @@ func TestDecodeBenchmarkJobRequestWorkloadModes(t *testing.T) {
 		if _, err := decode(body); err == nil {
 			t.Errorf("%s was accepted", name)
 		}
+	}
+}
+
+func TestBenchmarkJobNormalizesAliasModel(t *testing.T) {
+	fixture := newBenchmarkAPIFixture(t)
+	body := `{"backend":"local","model":"short","allow_interference":true,"time_budget_seconds":15}`
+	response := fixture.request(http.MethodPost, "/benchmark/v1/jobs", fixture.token, "https://proxy.test", body)
+	var job struct {
+		ID string `json:"id"`
+	}
+	if response.Code != http.StatusAccepted || json.Unmarshal(response.Body.Bytes(), &job) != nil || !strings.HasPrefix(job.ID, "job-") {
+		t.Fatalf("alias start = %d %s", response.Code, response.Body.String())
+	}
+	select {
+	case <-fixture.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("alias job did not start inference")
+	}
+	if got := fixture.request(http.MethodPost, "/benchmark/v1/jobs/"+job.ID+"/cancel", fixture.token, "", ""); got.Code != http.StatusAccepted {
+		t.Fatalf("alias cancel = %d %s", got.Code, got.Body.String())
+	}
+	waitForCanceledBenchmark(t, fixture, job.ID)
+}
+
+func TestBenchmarkJobRejectsUnknownModel(t *testing.T) {
+	fixture := newBenchmarkAPIFixture(t)
+	body := `{"backend":"local","model":"nope","allow_interference":true,"time_budget_seconds":15}`
+	response := fixture.request(http.MethodPost, "/benchmark/v1/jobs", fixture.token, "https://proxy.test", body)
+	if response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), "model not found") {
+		t.Fatalf("unknown model = %d %s", response.Code, response.Body.String())
+	}
+	select {
+	case <-fixture.started:
+		t.Fatal("unknown model started inference")
+	default:
+	}
+	if fixture.calls.Load() != 0 {
+		t.Fatal("unknown model request contacted the proxy")
 	}
 }
 

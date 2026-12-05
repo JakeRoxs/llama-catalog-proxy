@@ -119,11 +119,11 @@ func (m *JobManager) run(ctx context.Context, options RunOptions) {
 			state, errorCode = "canceled", "report_not_created"
 		} else {
 			errorCode = "run_failed"
-			m.logger.Error("benchmark job failed", "error", err)
+			m.logger.Error("benchmark job failed", "error", err, "backend", options.Backend, "model", options.Model)
 		}
 	} else if _, err := WriteRun(m.directory, record); err != nil {
 		errorCode, runID = "report_write_outcome_unknown", record.RunID
-		m.logger.Error("benchmark report write failed", "error", err)
+		m.logger.Error("benchmark report write failed", "error", err, "backend", options.Backend, "model", options.Model)
 	} else {
 		state, runID = string(record.Status), record.RunID
 	}

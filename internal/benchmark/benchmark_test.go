@@ -618,6 +618,41 @@ func TestJobManagerPersistsCompletedRun(t *testing.T) {
 	}
 }
 
+func TestJobManagerFailureLogsIncludeBackendAndModel(t *testing.T) {
+	server := newFakeProxy(t, false)
+	defer server.Close()
+	client, err := NewAPIClient(server.URL, "test-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.diagnosticInterval = 0
+	path := filepath.Join(t.TempDir(), "not-a-directory")
+	if err := os.WriteFile(path, []byte("fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var logs strings.Builder
+	manager, err := NewJobManager(context.Background(), path,
+		slog.New(slog.NewTextHandler(&logs, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Stop()
+	job, err := manager.Start(testRunOptions(client))
+	if err != nil {
+		t.Fatal(err)
+	}
+	status := waitForJobState(t, manager, job.ID, "failed", time.Now().Add(5*time.Second))
+	if status.State != "failed" {
+		t.Fatalf("failed job = %+v", status)
+	}
+	logged := logs.String()
+	for _, want := range []string{"benchmark report write failed", "backend=default", "model=test-model"} {
+		if !strings.Contains(logged, want) {
+			t.Errorf("failure log missing %q: %s", want, logged)
+		}
+	}
+}
+
 func TestSummarizeUsesSampleStandardDeviation(t *testing.T) {
 	stats := summarize([]float64{2, 4})
 	if stats.SampleCount != 2 || stats.Mean == nil || *stats.Mean != 3 ||
