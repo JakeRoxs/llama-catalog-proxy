@@ -58,7 +58,7 @@ footer { padding-top:22px; text-align:center; }
 .pairing-forms form,.grant-form { display:grid; align-content:start; gap:10px; padding:16px; border:1px solid var(--line); border-radius:10px; }
 .pairing-forms h3,.pairing-columns h3 { margin:0 0 8px; font-size:14px; }
 .pairing-forms label { color:var(--muted); font-size:12px; }
-.pairing-forms input,.grant-form input:not([type=checkbox]) { width:100%; min-height:40px; padding:8px 10px; border:1px solid var(--line); border-radius:8px; background:#111518; color:var(--ink); font:inherit; }
+.pairing-forms input,.grant-form input:not([type=checkbox]),.grant-form select { width:100%; min-height:40px; padding:8px 10px; border:1px solid var(--line); border-radius:8px; background:#111518; color:var(--ink); font:inherit; }
 .confirm-row { display:flex; align-items:center; gap:8px; color:var(--muted); font-size:12px; }
 .confirm-row input { width:auto; }
 .invite-result { display:grid; gap:8px; margin:16px 0; padding:14px; border:1px solid var(--accent); border-radius:10px; overflow-wrap:anywhere; }

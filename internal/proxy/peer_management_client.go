@@ -370,14 +370,21 @@ func validDelegatedOwnerIdentity(owner modelconfig.DelegatedOwner, expectedNodeI
 }
 
 func validDelegatedSettingChanges(changes []modelconfig.SettingChange) bool {
-	if len(changes) > 5 {
+	if len(changes) > 12 {
 		return false
 	}
-	allowed := map[string]bool{"context": true, "fit": true, "fit_context": true, "fit_target": true, "cache_ram": true}
+	allowed := map[string]bool{
+		"context": true, "fit": true, "fit_context": true, "fit_target": true, "cache_ram": true,
+		"batch": true, "ubatch": true, "parallel": true,
+		"flash_attn": true, "cache_type_k": true, "cache_type_v": true,
+		"gpu_layers": true,
+	}
+	seen := make(map[string]bool, len(changes))
 	for _, change := range changes {
-		if !allowed[change.Setting] || len(change.Before) > 256 || len(change.After) > 256 {
+		if !allowed[change.Setting] || len(change.Before) > 256 || len(change.After) > 256 || seen[change.Setting] {
 			return false
 		}
+		seen[change.Setting] = true
 	}
 	return true
 }

@@ -103,6 +103,7 @@ type ContextComparison struct {
 
 type ComparisonReport struct {
 	SchemaVersion  int                  `json:"schema_version"`
+	WorkloadMode   WorkloadMode         `json:"workload_mode"`
 	BaselineRunID  string               `json:"baseline_run_id"`
 	CandidateRunID string               `json:"candidate_run_id"`
 	Confounders    []string             `json:"confounders"`
@@ -121,13 +122,26 @@ func Compare(baseline, candidate RunRecord) (ComparisonReport, error) {
 	if baseline.WorkloadVersion != candidate.WorkloadVersion {
 		return ComparisonReport{}, errors.New("runs use different workload versions")
 	}
-
+	baselineMode := baseline.Requested.workloadMode()
+	candidateMode := candidate.Requested.workloadMode()
+	if baselineMode != candidateMode {
+		return ComparisonReport{}, errors.New("runs use different workload modes")
+	}
+	if baselineMode == WorkloadRetrieval &&
+		!retrievalSettingsEqual(baseline.Requested.Retrieval, candidate.Requested.Retrieval) {
+		return ComparisonReport{}, errors.New("runs use different retrieval settings")
+	}
+	if baselineMode == WorkloadRetrieval && !retrievalRequestSettingsEqual(baseline.Requested, candidate.Requested) {
+		return ComparisonReport{}, errors.New("retrieval runs use different request settings or cache evidence")
+	}
+	specs := baseline.Requested.workloadSpecs()
 	report := ComparisonReport{
 		SchemaVersion:  SchemaVersion,
+		WorkloadMode:   baselineMode,
 		BaselineRunID:  baseline.RunID,
 		CandidateRunID: candidate.RunID,
 		Confounders:    compareConfounders(baseline, candidate),
-		Workloads:      make([]WorkloadComparison, 0, len(syntheticWorkloads)),
+		Workloads:      make([]WorkloadComparison, 0, len(specs)),
 		Context: ContextComparison{
 			BaselineBefore:          contextMetrics(baseline.ModelBefore),
 			BaselineAfter:           contextMetrics(baseline.ModelAfter),
@@ -138,7 +152,7 @@ func Compare(baseline, candidate RunRecord) (ComparisonReport, error) {
 		Interpretation: "Performance metrics are descriptive; correctness is reported separately. Aggregate backend metrics and shared GPU samples are contextual, not attributed to this run. A higher acceptance percentage alone is not evidence of faster performance.",
 	}
 
-	for i, expected := range syntheticWorkloads {
+	for i, expected := range specs {
 		base := WorkloadResult{Name: expected.Name, Category: expected.Category}
 		candidateResult := base
 		baseRecorded := i < len(baseline.Workloads)
@@ -365,6 +379,24 @@ func metricAttribution(name string) string {
 	default:
 		return "exact proxy request observation retrieved by the returned proxy request ID"
 	}
+}
+
+// retrievalSettingsEqual compares two optional retrieval settings blocks for
+// exact equality so divergent settings are rejected rather than compared.
+func retrievalSettingsEqual(a, b *RetrievalOptions) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return a.equals(*b)
+}
+
+func retrievalRequestSettingsEqual(a, b RequestedConfiguration) bool {
+	return a.Temperature == b.Temperature &&
+		a.TopP == b.TopP &&
+		a.MaxOutput == b.MaxOutput &&
+		a.Reasoning == b.Reasoning &&
+		a.CacheState == b.CacheState &&
+		a.CacheEvidence == b.CacheEvidence
 }
 
 func compareConfounders(a, b RunRecord) []string {

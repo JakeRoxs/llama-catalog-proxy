@@ -56,12 +56,12 @@ func (r *Reloader) serveProposalSpecialRoutes(w http.ResponseWriter, req *http.R
 		return true
 	}
 	if req.URL.Path == proposalsBasePath+"/creation" {
-		r.serveCreation(w, req, state, true)
+		r.serveCreation(w, req, state, true, false)
 		return true
 	}
 	if strings.HasPrefix(req.URL.Path, proposalsBasePath+"/") && strings.HasSuffix(req.URL.Path, "/catalog") {
 		id := strings.TrimSuffix(strings.TrimPrefix(req.URL.Path, proposalsBasePath+"/"), "/catalog")
-		r.serveCreationCatalog(w, req, state, directory, id)
+		r.serveCreationCatalog(w, req, state, directory, id, false)
 		return true
 	}
 	if strings.HasPrefix(req.URL.Path, proposalsBasePath+"/") && strings.HasSuffix(req.URL.Path, "/verify") && req.Method == http.MethodPost {

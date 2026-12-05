@@ -13,6 +13,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/JakeRoxs/llama-catalog-proxy/internal/benchmark"
 )
 
 type benchmarkAPIFixture struct {
@@ -120,6 +122,43 @@ func TestBenchmarkAPIConsentAndCancellation(t *testing.T) {
 	assertBenchmarkConfigRestartRequired(t, fixture)
 }
 
+func TestDecodeBenchmarkJobRequestWorkloadModes(t *testing.T) {
+	decode := func(body string) (benchmark.RunOptions, error) {
+		req := httptest.NewRequest(http.MethodPost, "/benchmark/v1/jobs", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		return decodeBenchmarkJobRequest(req, nil)
+	}
+
+	standard, err := decode(`{"backend":"local","model":"m","allow_interference":true}`)
+	if err != nil {
+		t.Fatalf("omitted mode rejected: %v", err)
+	}
+	if standard.WorkloadMode != benchmark.WorkloadStandard || standard.Retrieval != nil {
+		t.Fatalf("omitted mode mapped to %+v", standard)
+	}
+
+	retrieval, err := decode(`{"backend":"local","model":"m","allow_interference":true,"workload_mode":"retrieval","prompt_target_tokens":8192,"needle_position":0.75,"corpus_style":"technical","seed":42}`)
+	if err != nil {
+		t.Fatalf("retrieval mode rejected: %v", err)
+	}
+	if retrieval.WorkloadMode != benchmark.WorkloadRetrieval || retrieval.Retrieval == nil ||
+		retrieval.Retrieval.TargetTokens != 8192 || retrieval.Retrieval.Position != 0.75 ||
+		retrieval.Retrieval.Corpus != "technical" || retrieval.Retrieval.Seed != 42 ||
+		retrieval.Retrieval.MaxRequestBytes != benchmark.MaxRetrievalRequestBytes {
+		t.Fatalf("retrieval mode mapped to %+v", retrieval)
+	}
+
+	for name, body := range map[string]string{
+		"unknown mode":                      `{"backend":"local","model":"m","allow_interference":true,"workload_mode":"future"}`,
+		"missing retrieval fields":          `{"backend":"local","model":"m","allow_interference":true,"workload_mode":"retrieval"}`,
+		"retrieval fields in standard mode": `{"backend":"local","model":"m","allow_interference":true,"prompt_target_tokens":4096}`,
+	} {
+		if _, err := decode(body); err == nil {
+			t.Errorf("%s was accepted", name)
+		}
+	}
+}
+
 func assertBenchmarkUIAndInvalidRequests(t *testing.T, fixture *benchmarkAPIFixture) {
 	t.Helper()
 	page := fixture.request(http.MethodGet, "/benchmark/", "", "", "")
@@ -144,6 +183,9 @@ func assertBenchmarkUIAndInvalidRequests(t *testing.T, fixture *benchmarkAPIFixt
 		{fixture.token, "", `{"backend":"local","model":"m","allow_interference":true,"max_output_tokens":0}`, http.StatusBadRequest},
 		{fixture.token, "", `{"backend":"local","model":"m","allow_interference":true,"repetitions":4}`, http.StatusBadRequest},
 		{fixture.token, "", `{"backend":"local","model":"m","allow_interference":true,"allow_interference":false}`, http.StatusBadRequest},
+		{fixture.token, "", `{"backend":"local","model":"m","allow_interference":true,"workload_mode":"unknown"}`, http.StatusBadRequest},
+		{fixture.token, "", `{"backend":"local","model":"m","allow_interference":true,"workload_mode":"retrieval","prompt_target_tokens":1,"needle_position":0.5,"corpus_style":"repetitive","seed":1}`, http.StatusBadRequest},
+		{fixture.token, "", `{"backend":"local","model":"m","allow_interference":true,"workload_mode":"retrieval","prompt_target_tokens":4096,"needle_position":0.5,"corpus_style":"unsupported","seed":1}`, http.StatusBadRequest},
 	} {
 		response := fixture.request(http.MethodPost, "/benchmark/v1/jobs", invalid.credential, invalid.origin, invalid.body)
 		if response.Code != invalid.status {

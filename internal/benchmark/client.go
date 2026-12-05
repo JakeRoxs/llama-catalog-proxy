@@ -286,7 +286,7 @@ func (c *APIClient) Complete(ctx context.Context, model string, messages []chatM
 		}}
 	}
 	body, err := json.Marshal(requestBody)
-	if err != nil || len(body) > maxChatRequestBytes {
+	if err != nil || len(body) > chatRequestLimit(config) {
 		measurement.EndedAt = time.Now()
 		measurement.ErrorClass = "request_failed"
 		return chatResult{Measure: measurement}, "request_failed"
@@ -357,6 +357,17 @@ func (c *APIClient) attachObservation(ctx context.Context, measurement *RequestM
 	observation, state := c.RequestObservation(ctx, measurement.RequestID, backend)
 	measurement.ProxyObservation = observation
 	measurement.DiagnosticState = state
+}
+
+// chatRequestLimit returns the maximum serialized chat request size for the
+// run's configuration. Retrieval mode may raise the standard 64 KiB cap up to
+// MaxRetrievalRequestBytes via an explicitly validated ceiling; a ceiling of
+// zero keeps the standard cap.
+func chatRequestLimit(config RequestedConfiguration) int {
+	if config.Retrieval != nil && config.Retrieval.MaxRequestBytes > 0 {
+		return config.Retrieval.MaxRequestBytes
+	}
+	return maxChatRequestBytes
 }
 
 func promptBytes(messages []chatMessage) int {

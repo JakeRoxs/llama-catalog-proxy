@@ -382,3 +382,154 @@ func TestAdminOIDCProviderOutageDoesNotFallBackToAnonymous(t *testing.T) {
 		t.Fatalf("OIDC provider outage fell back to access: %d", response.Code)
 	}
 }
+
+func TestSameIngestionOriginSchemePolicy(t *testing.T) {
+	cases := []struct {
+		origin    string
+		allowHTTP bool
+		want      bool
+	}{
+		{"", false, true},
+		{"", true, true},
+		{"https://catalog.example", false, true},
+		{"https://catalog.example", true, true},
+		{"http://catalog.example", false, false},
+		{"http://catalog.example", true, true},
+		{"http://attacker.example", true, false},
+		{"http://catalog.example/", true, false},
+		{"http://catalog.example?query", true, false},
+		{"http://catalog.example#fragment", true, false},
+		{"http://user@catalog.example", true, false},
+		{"ftp://catalog.example", true, false},
+		{"not-an-origin", true, false},
+	}
+	for _, testCase := range cases {
+		req := httptest.NewRequest(http.MethodPost, "https://catalog.example/management/v1/ingestion/jobs", nil)
+		if testCase.origin != "" {
+			req.Header.Set("Origin", testCase.origin)
+		}
+		if got := sameIngestionOrigin(req, testCase.allowHTTP); got != testCase.want {
+			t.Fatalf("origin %q allowHTTP=%v = %v, want %v", testCase.origin, testCase.allowHTTP, got, testCase.want)
+		}
+	}
+	duplicated := httptest.NewRequest(http.MethodPost, "https://catalog.example/x", nil)
+	duplicated.Header.Add("Origin", "http://catalog.example")
+	duplicated.Header.Add("Origin", "http://catalog.example")
+	if sameIngestionOrigin(duplicated, true) {
+		t.Fatal("duplicated Origin headers accepted")
+	}
+}
+
+func TestAdminLogoutHTTPOriginPolicy(t *testing.T) {
+	auth, err := newAdminAuth(&config.ManagementUIConfig{
+		IssuerURL: "https://identity.example", ClientID: "catalog-client", ClientSecret: strings.Repeat("c", 32),
+		RedirectURL: "https://catalog.example/admin/auth/callback", RoleGroups: map[string][]string{"configure_models": {"model-admins"}},
+	}, discardLogger(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	auth.sessions["operator"] = adminSession{subject: "operator", roles: []string{"configure_models"}, csrf: "operator-csrf", lastSeen: now, expiresAt: now.Add(time.Hour)}
+	logout := func(cookieName, origin string) int {
+		request := httptest.NewRequest(http.MethodPost, "http://catalog.example"+adminOIDCLogoutPath, nil)
+		request.AddCookie(&http.Cookie{Name: cookieName, Value: "operator"})
+		request.Header.Set("Origin", origin)
+		request.Header.Set(adminCSRFHeader, "operator-csrf")
+		response := httptest.NewRecorder()
+		auth.ServeHTTP(response, request)
+		return response.Code
+	}
+	// Default mode rejects plaintext same-origin logout.
+	if code := logout(adminSessionCookie, "http://catalog.example"); code != http.StatusForbidden {
+		t.Fatalf("default-mode http-origin logout = %d, want 403", code)
+	}
+	auth.config.AllowHTTPOrigin = true
+	// Opt-in mode accepts the plaintext same-origin logout with the unprefixed cookie.
+	if code := logout(adminSessionCookieHTTP, "http://catalog.example"); code != http.StatusNoContent {
+		t.Fatalf("opt-in http-origin logout = %d, want 204", code)
+	}
+	// Cross-origin and malformed origins remain rejected with the opt-in.
+	auth.sessions["operator"] = adminSession{subject: "operator", roles: []string{"configure_models"}, csrf: "operator-csrf", lastSeen: time.Now(), expiresAt: time.Now().Add(time.Hour)}
+	if code := logout(adminSessionCookieHTTP, "http://attacker.example"); code != http.StatusForbidden {
+		t.Fatalf("opt-in cross-origin logout = %d, want 403", code)
+	}
+	auth.sessions["operator"] = adminSession{subject: "operator", roles: []string{"configure_models"}, csrf: "operator-csrf", lastSeen: time.Now(), expiresAt: time.Now().Add(time.Hour)}
+	if code := logout(adminSessionCookieHTTP, "http://catalog.example/path"); code != http.StatusForbidden {
+		t.Fatalf("opt-in malformed-origin logout = %d, want 403", code)
+	}
+}
+
+func TestAdminOIDCHTTPOriginCookieFlow(t *testing.T) {
+	idp := newFakeOIDCProvider(t)
+	auth, err := newAdminAuth(&config.ManagementUIConfig{
+		IssuerURL: idp.server.URL, ClientID: "catalog-client", ClientSecret: strings.Repeat("c", 32),
+		RedirectURL: "https://catalog.example/admin/auth/callback", GroupsClaim: "groups",
+		RoleGroups:      map[string][]string{"configure_models": {"model-admins"}},
+		AllowHTTPOrigin: true,
+	}, discardLogger(), idp.server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	login := httptest.NewRequest(http.MethodGet, "http://catalog.example/admin/auth/login", nil)
+	loginResponse := httptest.NewRecorder()
+	auth.ServeHTTP(loginResponse, login)
+	if loginResponse.Code != http.StatusFound {
+		t.Fatalf("login start = %d %s", loginResponse.Code, loginResponse.Body.String())
+	}
+	authorizeURL, err := url.Parse(loginResponse.Header().Get("Location"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, nonce := authorizeURL.Query().Get("state"), authorizeURL.Query().Get("nonce")
+	idp.mu.Lock()
+	idp.nonce, idp.challenge = nonce, authorizeURL.Query().Get("code_challenge")
+	idp.mu.Unlock()
+	var stateCookie *http.Cookie
+	for _, cookie := range loginResponse.Result().Cookies() {
+		if cookie.Name == adminStateCookie {
+			t.Fatal("HTTPS-mode state cookie issued in plaintext mode")
+		}
+		if cookie.Name == adminStateCookieHTTP {
+			stateCookie = cookie
+		}
+	}
+	if stateCookie == nil || stateCookie.Secure || !stateCookie.HttpOnly || stateCookie.SameSite != http.SameSiteLaxMode {
+		t.Fatalf("plaintext state cookie is not correctly shaped: %+v", stateCookie)
+	}
+	callback := httptest.NewRequest(http.MethodGet, "http://catalog.example"+adminOIDCCallbackPath+"?state="+url.QueryEscape(state)+"&code=valid-code", nil)
+	callback.AddCookie(stateCookie)
+	callbackResponse := httptest.NewRecorder()
+	auth.ServeHTTP(callbackResponse, callback)
+	if callbackResponse.Code != http.StatusSeeOther || callbackResponse.Header().Get("Location") != "/admin/" {
+		t.Fatalf("plaintext OIDC callback = %d %s", callbackResponse.Code, callbackResponse.Body.String())
+	}
+	var sessionCookie *http.Cookie
+	for _, cookie := range callbackResponse.Result().Cookies() {
+		if cookie.Name == adminSessionCookie {
+			t.Fatal("HTTPS-mode session cookie issued in plaintext mode")
+		}
+		if cookie.Name == adminSessionCookieHTTP {
+			sessionCookie = cookie
+		}
+	}
+	if sessionCookie == nil || sessionCookie.Secure || !sessionCookie.HttpOnly || sessionCookie.SameSite != http.SameSiteLaxMode {
+		t.Fatalf("plaintext session cookie is not correctly shaped: %+v", sessionCookie)
+	}
+	csrf := auth.sessions[sessionCookie.Value].csrf
+	logout := httptest.NewRequest(http.MethodPost, "http://catalog.example"+adminOIDCLogoutPath, nil)
+	logout.AddCookie(sessionCookie)
+	logout.Header.Set("Origin", "http://catalog.example")
+	logout.Header.Set(adminCSRFHeader, csrf)
+	logoutResponse := httptest.NewRecorder()
+	auth.ServeHTTP(logoutResponse, logout)
+	if logoutResponse.Code != http.StatusNoContent {
+		t.Fatalf("plaintext logout = %d %s", logoutResponse.Code, logoutResponse.Body.String())
+	}
+	if _, ok := auth.sessionForRequest(func() *http.Request {
+		request := httptest.NewRequest(http.MethodGet, "http://catalog.example"+adminSessionPath, nil)
+		request.AddCookie(sessionCookie)
+		return request
+	}()); ok {
+		t.Fatal("logged-out plaintext session remained valid")
+	}
+}

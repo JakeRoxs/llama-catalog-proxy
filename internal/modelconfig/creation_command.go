@@ -100,6 +100,62 @@ func applyExplicitSettings(command string, options []CreationOption, input Creat
 			return "", nil, err
 		}
 	}
+	addBatch := func(name, flag string, value *int32) error {
+		if value == nil {
+			return nil
+		}
+		if *value < batchSettingMin || *value > batchSettingMax {
+			return errors.New("invalid explicit command setting")
+		}
+		v := strconv.FormatInt(int64(*value), 10)
+		command += " " + flag + " " + v
+		options = append(options, CreationOption{Name: name, Value: v})
+		return nil
+	}
+	if err := addBatch("batch", "--batch-size", input.Settings.Batch); err != nil {
+		return "", nil, err
+	}
+	if err := addBatch("ubatch", "--ubatch-size", input.Settings.Ubatch); err != nil {
+		return "", nil, err
+	}
+	if input.Settings.Parallel != nil {
+		if *input.Settings.Parallel != -1 && *input.Settings.Parallel < 1 {
+			return "", nil, errors.New("invalid explicit command setting")
+		}
+		v := strconv.FormatInt(int64(*input.Settings.Parallel), 10)
+		command += " --parallel " + v
+		options = append(options, CreationOption{Name: "parallel", Value: v})
+	}
+	addEnum := func(name, flag string, value *string, valid func(string) bool) error {
+		if value == nil {
+			return nil
+		}
+		if !valid(*value) {
+			return errors.New("invalid explicit command setting")
+		}
+		command += " " + flag + " " + *value
+		options = append(options, CreationOption{Name: name, Value: *value})
+		return nil
+	}
+	if err := addEnum("flash_attn", "--flash-attn", input.Settings.FlashAttn, validFlashAttnValue); err != nil {
+		return "", nil, err
+	}
+	if err := addEnum("cache_type_k", "--cache-type-k", input.Settings.CacheTypeK, validCacheTypeValue); err != nil {
+		return "", nil, err
+	}
+	if err := addEnum("cache_type_v", "--cache-type-v", input.Settings.CacheTypeV, validCacheTypeValue); err != nil {
+		return "", nil, err
+	}
+	if input.Settings.GPUOffload != nil {
+		if input.GPULayers != nil {
+			return "", nil, errors.New("invalid explicit command setting")
+		}
+		if !validGPUOffloadValue(*input.Settings.GPUOffload) {
+			return "", nil, errors.New("invalid explicit command setting")
+		}
+		command += " --gpu-layers " + *input.Settings.GPUOffload
+		options = append(options, CreationOption{Name: "gpu_layers", Value: *input.Settings.GPUOffload})
+	}
 	if input.Settings.Fit != nil {
 		value := "off"
 		if *input.Settings.Fit {
@@ -112,7 +168,9 @@ func applyExplicitSettings(command string, options []CreationOption, input Creat
 }
 
 func hasCreationSettings(s CommandSettings) bool {
-	return s.ContextSize != nil || s.Fit != nil || s.FitContext != nil || s.FitTarget != nil || s.CacheRAM != nil
+	return s.ContextSize != nil || s.Fit != nil || s.FitContext != nil || s.FitTarget != nil ||
+		s.CacheRAM != nil || s.Batch != nil || s.Ubatch != nil || s.Parallel != nil ||
+		s.FlashAttn != nil || s.CacheTypeK != nil || s.CacheTypeV != nil || s.GPUOffload != nil
 }
 
 func quoteModelPath(model string) (string, error) {
@@ -258,23 +316,19 @@ func validCreationValue(name, value string) bool {
 		return err == nil
 	case "port":
 		return value == "${PORT}"
-	case "context", "fit_context", "fit_target", "cache_ram", "fit":
+	case "context", "fit_context", "fit_target", "cache_ram", "fit", "batch", "ubatch", "parallel":
 		return validateExistingSetting(name, value) == nil
 	case "gpu_layers":
-		n, err := strconv.ParseInt(value, 10, 32)
-		return err == nil && n >= -1
-	case "parallel", "log_level":
+		return validGPUOffloadValue(value)
+	case "log_level":
 		n, err := strconv.ParseInt(value, 10, 32)
 		return err == nil && n >= 0
 	case "host":
 		return value == "localhost" || value == "127.0.0.1" || value == "0.0.0.0"
 	case "flash_attn":
-		return value == "on" || value == "off" || value == "auto"
+		return validFlashAttnValue(value)
 	case "cache_type_k", "cache_type_v":
-		switch value {
-		case "f32", "f16", "bf16", "q8_0", "q4_0", "q4_1", "iq4_nl", "q5_0", "q5_1":
-			return true
-		}
+		return validCacheTypeValue(value)
 	}
 	return false
 }

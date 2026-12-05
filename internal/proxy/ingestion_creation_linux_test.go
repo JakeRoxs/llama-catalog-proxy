@@ -771,7 +771,7 @@ func TestCreationCatalogPreFetchStateChangedReturns503(t *testing.T) {
 		strings.NewReader(`{"backend_id":"selected"}`))
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
-	reloader.serveCreationCatalog(w, req, stateOld, fx.proposals, proposal.ID)
+	reloader.serveCreationCatalog(w, req, stateOld, fx.proposals, proposal.ID, false)
 
 	if w.Code != http.StatusServiceUnavailable {
 		t.Fatalf("expected 503, got %d %s", w.Code, w.Body.String())

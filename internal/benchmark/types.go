@@ -63,18 +63,20 @@ const (
 )
 
 type RequestedConfiguration struct {
-	Backend       string     `json:"backend"`
-	Model         string     `json:"model"`
-	Temperature   float64    `json:"temperature"`
-	TopP          float64    `json:"top_p"`
-	MaxOutput     int        `json:"max_output_tokens"`
-	Reasoning     string     `json:"reasoning_effort,omitempty"`
-	CacheState    CacheState `json:"declared_cache_state"`
-	CacheEvidence string     `json:"cache_state_verification"`
-	Repetitions   int        `json:"repetitions"`
-	Concurrency   int        `json:"concurrency"`
-	TimeBudget    string     `json:"time_budget"`
-	TokenBudget   int        `json:"max_output_token_budget"`
+	Backend       string            `json:"backend"`
+	Model         string            `json:"model"`
+	Temperature   float64           `json:"temperature"`
+	TopP          float64           `json:"top_p"`
+	MaxOutput     int               `json:"max_output_tokens"`
+	Reasoning     string            `json:"reasoning_effort,omitempty"`
+	CacheState    CacheState        `json:"declared_cache_state"`
+	CacheEvidence string            `json:"cache_state_verification"`
+	Repetitions   int               `json:"repetitions"`
+	Concurrency   int               `json:"concurrency"`
+	TimeBudget    string            `json:"time_budget"`
+	TokenBudget   int               `json:"max_output_token_budget"`
+	WorkloadMode  WorkloadMode      `json:"workload_mode"`
+	Retrieval     *RetrievalOptions `json:"retrieval,omitempty"`
 }
 
 type ModelObservation struct {
@@ -227,10 +229,11 @@ func (r RunRecord) validateLimitations() error {
 	return nil
 }
 
-// validateWorkloadCount checks the workload count against the run status.
+// validateWorkloadCount checks the workload count against the mode's specs.
 func (r RunRecord) validateWorkloadCount() error {
-	if len(r.Workloads) > len(syntheticWorkloads) ||
-		(r.Status == RunCompleted && len(r.Workloads) != len(syntheticWorkloads)) {
+	specs := r.Requested.workloadSpecs()
+	if specs == nil || len(r.Workloads) > len(specs) ||
+		(r.Status == RunCompleted && len(r.Workloads) != len(specs)) {
 		return errors.New("benchmark run has an unexpected workload count")
 	}
 	return nil
@@ -256,10 +259,14 @@ func (r RunRecord) validateRequestAndTokenBudgets() error {
 // validateWorkload validates a single workload's metadata and all of its samples.
 // It accumulates request and reserved-token counts into the provided counters.
 func (r RunRecord) validateWorkload(i int, requests *int, reservedTokens *int) error {
-	expected := syntheticWorkloads[i]
+	specs := r.Requested.workloadSpecs()
+	if i >= len(specs) {
+		return errors.New("benchmark run contains an invalid workload")
+	}
+	expected := specs[i]
 	workload := r.Workloads[i]
 	if workload.Name != expected.Name || workload.Category != expected.Category ||
-		workload.Version != expected.Version || workload.ReasoningEffort != expected.ReasoningEffort ||
+		workload.Version != expected.Version || workload.ReasoningEffort != expected.Reasoning ||
 		len(workload.Samples) > r.Requested.Repetitions {
 		return errors.New("benchmark run contains an invalid workload")
 	}
@@ -320,6 +327,10 @@ func (r RunRecord) validateRequests(requests []RequestMeasurement, reservedToken
 
 func (c RequestedConfiguration) Validate() error {
 	timeBudget, timeErr := time.ParseDuration(c.TimeBudget)
+	mode, modeErr := normalizeWorkloadMode(c.WorkloadMode)
+	if modeErr != nil || !validWorkloadModeSettings(mode, c.Retrieval) {
+		return errors.New("invalid benchmark run configuration")
+	}
 	if !validIdentifier(c.Backend) || !validIdentifier(c.Model) ||
 		math.IsNaN(c.Temperature) || math.IsInf(c.Temperature, 0) ||
 		c.Temperature < 0 || c.Temperature > 2 ||
@@ -334,6 +345,15 @@ func (c RequestedConfiguration) Validate() error {
 		return errors.New("invalid benchmark run configuration")
 	}
 	return nil
+}
+
+// validWorkloadModeSettings checks the mode-specific settings block: retrieval
+// mode requires validated retrieval options; standard mode requires none.
+func validWorkloadModeSettings(mode WorkloadMode, settings *RetrievalOptions) bool {
+	if mode == WorkloadRetrieval {
+		return settings != nil && settings.validate() == nil
+	}
+	return settings == nil
 }
 
 func validIdentifier(value string) bool {

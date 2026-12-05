@@ -27,11 +27,16 @@ const (
 	adminSessionPath      = "/admin/api/v1/session"
 	adminSessionCookie    = "__Host-lcp_admin"
 	adminStateCookie      = "__Host-lcp_oidc_state"
-	adminCSRFHeader       = "X-Llama-Catalog-CSRF"
-	maxAdminPending       = 128
-	maxAdminSessions      = 256
-	adminTransactionTTL   = 5 * time.Minute
-	adminOIDCTimeout      = 10 * time.Second
+	// Plaintext-mode cookie names. The __Host- prefix requires the Secure
+	// attribute, so the allow_http_origin opt-in issues unprefixed cookies
+	// without Secure instead.
+	adminSessionCookieHTTP = "lcp_admin"
+	adminStateCookieHTTP   = "lcp_oidc_state"
+	adminCSRFHeader        = "X-Llama-Catalog-CSRF"
+	maxAdminPending        = 128
+	maxAdminSessions       = 256
+	adminTransactionTTL    = 5 * time.Minute
+	adminOIDCTimeout       = 10 * time.Second
 )
 
 type adminAuth struct {
@@ -166,7 +171,7 @@ func (a *adminAuth) login(w http.ResponseWriter, req *http.Request) {
 	a.pending[state] = oidcLoginTransaction{nonce: nonce, verifier: verifier, expiresAt: now.Add(adminTransactionTTL)}
 	a.mu.Unlock()
 	http.SetCookie(w, &http.Cookie{
-		Name: adminStateCookie, Value: state, Path: "/", Secure: true, HttpOnly: true,
+		Name: a.stateCookieName(), Value: state, Path: "/", Secure: a.cookieSecure(), HttpOnly: true,
 		SameSite: http.SameSiteLaxMode, MaxAge: int(adminTransactionTTL.Seconds()),
 	})
 	url := oauth.AuthCodeURL(state,
@@ -176,6 +181,27 @@ func (a *adminAuth) login(w http.ResponseWriter, req *http.Request) {
 	http.Redirect(w, req, url, http.StatusFound)
 }
 
+func (a *adminAuth) stateCookieName() string {
+	if a.config.AllowHTTPOrigin {
+		return adminStateCookieHTTP
+	}
+	return adminStateCookie
+}
+
+func (a *adminAuth) sessionCookieName() string {
+	if a.config.AllowHTTPOrigin {
+		return adminSessionCookieHTTP
+	}
+	return adminSessionCookie
+}
+
+// cookieSecure reports whether cookies carry the Secure attribute. The
+// allow_http_origin opt-in serves the admin UI over plaintext HTTP, where
+// Secure cookies would not be stored or sent.
+func (a *adminAuth) cookieSecure() bool {
+	return !a.config.AllowHTTPOrigin
+}
+
 func (a *adminAuth) callback(w http.ResponseWriter, req *http.Request) {
 	if req.Method != http.MethodGet || req.URL.RawPath != "" {
 		http.Error(w, "invalid authentication callback", http.StatusBadRequest)
@@ -183,21 +209,21 @@ func (a *adminAuth) callback(w http.ResponseWriter, req *http.Request) {
 	}
 	query := req.URL.Query()
 	stateValues, codeValues := query["state"], query["code"]
-	stateCookie, err := req.Cookie(adminStateCookie)
+	stateCookie, err := req.Cookie(a.stateCookieName())
 	if err != nil || len(stateValues) != 1 || len(codeValues) != 1 || codeValues[0] == "" ||
 		stateValues[0] == "" || subtle.ConstantTimeCompare([]byte(stateValues[0]), []byte(stateCookie.Value)) != 1 {
-		a.clearCookie(w, adminStateCookie, "/")
+		a.clearCookie(w, a.stateCookieName(), "/")
 		http.Error(w, "invalid authentication callback", http.StatusBadRequest)
 		return
 	}
 	if query.Get("error") != "" {
 		a.removeTransaction(stateValues[0])
-		a.clearCookie(w, adminStateCookie, "/")
+		a.clearCookie(w, a.stateCookieName(), "/")
 		http.Error(w, "authentication was not completed", http.StatusUnauthorized)
 		return
 	}
 	transaction, ok := a.takeTransaction(stateValues[0], time.Now())
-	a.clearCookie(w, adminStateCookie, "/")
+	a.clearCookie(w, a.stateCookieName(), "/")
 	if !ok {
 		http.Error(w, "authentication transaction expired", http.StatusBadRequest)
 		return
@@ -275,7 +301,7 @@ func (a *adminAuth) callback(w http.ResponseWriter, req *http.Request) {
 	a.sessions[sessionID] = adminSession{subject: idToken.Subject, roles: roles, csrf: csrf, lastSeen: now, expiresAt: now.Add(a.sessionTTL)}
 	a.mu.Unlock()
 	http.SetCookie(w, &http.Cookie{
-		Name: adminSessionCookie, Value: sessionID, Path: "/", Secure: true, HttpOnly: true,
+		Name: a.sessionCookieName(), Value: sessionID, Path: "/", Secure: a.cookieSecure(), HttpOnly: true,
 		SameSite: http.SameSiteLaxMode, MaxAge: int(a.sessionTTL.Seconds()),
 	})
 	http.Redirect(w, req, "/admin/", http.StatusSeeOther)
@@ -301,7 +327,7 @@ func (a *adminAuth) session(w http.ResponseWriter, req *http.Request) {
 }
 
 func (a *adminAuth) logout(w http.ResponseWriter, req *http.Request) {
-	if req.Method != http.MethodPost || !sameBenchmarkOrigin(req) {
+	if req.Method != http.MethodPost || !sameIngestionOrigin(req, a.config.AllowHTTPOrigin) {
 		http.Error(w, "invalid logout request", http.StatusForbidden)
 		return
 	}
@@ -310,13 +336,13 @@ func (a *adminAuth) logout(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
-	cookie, err := req.Cookie(adminSessionCookie)
+	cookie, err := req.Cookie(a.sessionCookieName())
 	if err == nil {
 		a.mu.Lock()
 		delete(a.sessions, cookie.Value)
 		a.mu.Unlock()
 	}
-	a.clearCookie(w, adminSessionCookie, "/")
+	a.clearCookie(w, a.sessionCookieName(), "/")
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -343,11 +369,11 @@ func (a *adminAuth) AuthenticatedPrincipal(req *http.Request) (string, []string,
 
 func (a *adminAuth) RequireCSRF(req *http.Request) bool {
 	session, ok := a.sessionForRequest(req)
-	return ok && sameBenchmarkOrigin(req) && a.validCSRF(req, session)
+	return ok && sameIngestionOrigin(req, a.config.AllowHTTPOrigin) && a.validCSRF(req, session)
 }
 
 func (a *adminAuth) sessionForRequest(req *http.Request) (adminSession, bool) {
-	cookie, err := req.Cookie(adminSessionCookie)
+	cookie, err := req.Cookie(a.sessionCookieName())
 	if err != nil || cookie.Value == "" {
 		return adminSession{}, false
 	}
@@ -441,7 +467,7 @@ func (a *adminAuth) removeTransaction(state string) {
 
 func (a *adminAuth) clearCookie(w http.ResponseWriter, name, cookiePath string) {
 	http.SetCookie(w, &http.Cookie{
-		Name: name, Value: "", Path: cookiePath, Secure: true, HttpOnly: true,
+		Name: name, Value: "", Path: cookiePath, Secure: a.cookieSecure(), HttpOnly: true,
 		SameSite: http.SameSiteLaxMode, MaxAge: -1, Expires: time.Unix(1, 0).UTC(),
 	})
 }

@@ -141,8 +141,8 @@ func validCreationDigest(value string) bool {
 	return err == nil && len(digest) == sha256.Size && value == strings.ToLower(value)
 }
 
-func (r *Reloader) serveCreation(w http.ResponseWriter, req *http.Request, state *reloaderState, create bool) {
-	data, handled := serveCreationGuards(w, req)
+func (r *Reloader) serveCreation(w http.ResponseWriter, req *http.Request, state *reloaderState, create bool, allowHTTP bool) {
+	data, handled := serveCreationGuards(w, req, allowHTTP)
 	if handled {
 		return
 	}
@@ -175,9 +175,11 @@ func (r *Reloader) serveCreation(w http.ResponseWriter, req *http.Request, state
 // serveCreationGuards validates the request origin, method, content type, body,
 // size, and JSON shape. When handled is true the caller must not write a
 // response; the guard has already done so. It preserves every early status and
-// body of the previous inline implementation.
-func serveCreationGuards(w http.ResponseWriter, req *http.Request) (data []byte, handled bool) {
-	if req.URL.RawQuery != "" || req.URL.ForceQuery || !sameIngestionOrigin(req) {
+// body of the previous inline implementation. The allowHTTP parameter accepts
+// plaintext same-origin http requests for the administrator UI opt-in;
+// machine-management callers pass false.
+func serveCreationGuards(w http.ResponseWriter, req *http.Request, allowHTTP bool) (data []byte, handled bool) {
+	if req.URL.RawQuery != "" || req.URL.ForceQuery || !sameIngestionOrigin(req, allowHTTP) {
 		http.Error(w, "invalid request origin or query", http.StatusForbidden)
 		return nil, true
 	}

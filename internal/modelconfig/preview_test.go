@@ -210,6 +210,120 @@ func TestPreviewDocumentPreservesMultilineFoldedCommandAndNestedMacros(t *testin
 	}
 }
 
+func TestPreviewDocumentBatchSettingsRoundTrip(t *testing.T) {
+	input := []byte("models: {model: {cmd: 'llama-server -b 1024 -ub 512 --port 8080'}}\n")
+	value := int32(2048)
+	preview := previewDocument(t, "model", input, CommandSettings{Batch: &value})
+	want := strings.Replace(string(input), "-b 1024 -ub 512", "-b 2048 -ub 512", 1)
+	if string(preview.candidate) != want {
+		t.Fatalf("unexpected candidate: %q", preview.candidate)
+	}
+	if len(preview.Changes) != 1 || preview.Changes[0] != (SettingChange{Setting: "batch", Before: "1024", After: "2048"}) {
+		t.Fatalf("unexpected changes: %#v", preview.Changes)
+	}
+	snapshot, err := ReadSettingsDocument("local", "model", []byte(want))
+	if err != nil || snapshot.Settings.Batch == nil || *snapshot.Settings.Batch != 2048 ||
+		snapshot.Settings.Ubatch == nil || *snapshot.Settings.Ubatch != 512 {
+		t.Fatalf("batch settings not read back: %+v, %v", snapshot.Settings, err)
+	}
+}
+
+func TestReadSettingsDocumentRejectsOutOfRangeBatchValues(t *testing.T) {
+	for _, command := range []string{
+		"llama-server -b 0",
+		"llama-server -b 4097",
+		"llama-server -ub 5000",
+	} {
+		t.Run(command, func(t *testing.T) {
+			if _, err := ReadSettingsDocument("local", "example", []byte("models: {example: {cmd: '"+command+"'}}")); err == nil {
+				t.Fatal("accepted out-of-range batch value")
+			}
+		})
+	}
+	accepted, err := ReadSettingsDocument("local", "example", []byte("models: {example: {cmd: 'llama-server -b 1 -ub 4096'}}"))
+	if err != nil || accepted.Settings.Batch == nil || *accepted.Settings.Batch != 1 ||
+		accepted.Settings.Ubatch == nil || *accepted.Settings.Ubatch != 4096 {
+		t.Fatalf("rejected boundary batch values: %+v, %v", accepted.Settings, err)
+	}
+}
+
+func TestPreviewDocumentBatchMacroSourceIsNotEditable(t *testing.T) {
+	input := "macros:\n" +
+		"  base: llama-server --host 0.0.0.0 --port ${PORT}\n" +
+		"  shared_batch: 1024\n" +
+		"models:\n" +
+		"  model:\n" +
+		"    cmd: >-\n" +
+		"      ${base} -b ${shared_batch}\n"
+	value := int32(2048)
+	if _, err := PreviewDocument("local", "model", []byte(input), CommandSettings{Batch: &value}); err == nil ||
+		!strings.Contains(err.Error(), "shared macro") {
+		t.Fatalf("macro-derived batch value was mutable per model: %v", err)
+	}
+	snapshot, err := ReadSettingsDocument("local", "model", []byte(input))
+	if err != nil || snapshot.Settings.Batch == nil || *snapshot.Settings.Batch != 1024 {
+		t.Fatalf("macro batch setting not read: %+v, %v", snapshot.Settings, err)
+	}
+}
+
+func TestPreviewDocumentParallelRoundTrip(t *testing.T) {
+	input := []byte("models: {model: {cmd: 'llama-server --parallel 4 --port 8080'}}\n")
+	auto := int32(-1)
+	preview := previewDocument(t, "model", input, CommandSettings{Parallel: &auto})
+	want := strings.Replace(string(input), "--parallel 4", "--parallel -1", 1)
+	if string(preview.candidate) != want {
+		t.Fatalf("unexpected candidate: %q", preview.candidate)
+	}
+	if len(preview.Changes) != 1 || preview.Changes[0] != (SettingChange{Setting: "parallel", Before: "4", After: "-1"}) {
+		t.Fatalf("unexpected changes: %#v", preview.Changes)
+	}
+	snapshot, err := ReadSettingsDocument("local", "model", []byte(want))
+	if err != nil || snapshot.Settings.Parallel == nil || *snapshot.Settings.Parallel != -1 {
+		t.Fatalf("parallel not read back: %+v, %v", snapshot.Settings, err)
+	}
+	slots := int32(3)
+	preview = previewDocument(t, "model", []byte(want), CommandSettings{Parallel: &slots})
+	if !strings.Contains(string(preview.candidate), "--parallel 3") {
+		t.Fatalf("parallel slot edit not applied: %q", preview.candidate)
+	}
+}
+
+func TestReadSettingsDocumentRejectsInvalidExistingParallel(t *testing.T) {
+	for _, command := range []string{
+		"llama-server --parallel 0",
+		"llama-server --parallel -2",
+	} {
+		t.Run(command, func(t *testing.T) {
+			if _, err := ReadSettingsDocument("local", "example", []byte("models: {example: {cmd: '"+command+"'}}")); err == nil {
+				t.Fatal("accepted invalid existing parallel value")
+			}
+		})
+	}
+	accepted, err := ReadSettingsDocument("local", "example", []byte("models: {example: {cmd: 'llama-server --parallel -1'}}"))
+	if err != nil || accepted.Settings.Parallel == nil || *accepted.Settings.Parallel != -1 {
+		t.Fatalf("rejected valid parallel -1: %+v, %v", accepted.Settings, err)
+	}
+}
+
+func TestPreviewDocumentParallelMacroSourceIsNotEditable(t *testing.T) {
+	input := "macros:\n" +
+		"  base: llama-server --host 0.0.0.0 --port ${PORT}\n" +
+		"  shared_slots: 4\n" +
+		"models:\n" +
+		"  model:\n" +
+		"    cmd: >-\n" +
+		"      ${base} --parallel ${shared_slots}\n"
+	value := int32(2)
+	if _, err := PreviewDocument("local", "model", []byte(input), CommandSettings{Parallel: &value}); err == nil ||
+		!strings.Contains(err.Error(), "shared macro") {
+		t.Fatalf("macro-derived parallel value was mutable per model: %v", err)
+	}
+	snapshot, err := ReadSettingsDocument("local", "model", []byte(input))
+	if err != nil || snapshot.Settings.Parallel == nil || *snapshot.Settings.Parallel != 4 {
+		t.Fatalf("macro parallel setting not read: %+v, %v", snapshot.Settings, err)
+	}
+}
+
 func TestPreviewDocumentPreservesUnrelatedAnchorsAndUnicode(t *testing.T) {
 	input := "shared: &shared {description: 'keep'}\nmodels: {mödél: {metadata: *shared, cmd: 'llama-server -c 16'}}\n"
 	ctx := int32(32)

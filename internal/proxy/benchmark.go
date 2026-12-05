@@ -239,16 +239,21 @@ func (r *Reloader) startBenchmarkJob(w http.ResponseWriter, req *http.Request) {
 
 // benchmarkJobRequest is the decoded JSON body for starting a benchmark job.
 type benchmarkJobRequest struct {
-	Backend           string               `json:"backend"`
-	Model             string               `json:"model"`
-	Temperature       *float64             `json:"temperature"`
-	TopP              *float64             `json:"top_p"`
-	MaxOutput         *int                 `json:"max_output_tokens"`
-	Repetitions       *int                 `json:"repetitions"`
-	CacheState        benchmark.CacheState `json:"cache_state"`
-	TimeBudgetSeconds *int                 `json:"time_budget_seconds"`
-	TokenBudget       *int                 `json:"token_budget"`
-	AllowInterference bool                 `json:"allow_interference"`
+	Backend            string                 `json:"backend"`
+	Model              string                 `json:"model"`
+	WorkloadMode       benchmark.WorkloadMode `json:"workload_mode"`
+	PromptTargetTokens *int                   `json:"prompt_target_tokens"`
+	NeedlePosition     *float64               `json:"needle_position"`
+	CorpusStyle        string                 `json:"corpus_style"`
+	Seed               *int64                 `json:"seed"`
+	Temperature        *float64               `json:"temperature"`
+	TopP               *float64               `json:"top_p"`
+	MaxOutput          *int                   `json:"max_output_tokens"`
+	Repetitions        *int                   `json:"repetitions"`
+	CacheState         benchmark.CacheState   `json:"cache_state"`
+	TimeBudgetSeconds  *int                   `json:"time_budget_seconds"`
+	TokenBudget        *int                   `json:"token_budget"`
+	AllowInterference  bool                   `json:"allow_interference"`
 }
 
 // decodeBenchmarkJobRequest decodes the job request body and constructs the
@@ -257,6 +262,10 @@ type benchmarkJobRequest struct {
 func decodeBenchmarkJobRequest(req *http.Request, client *benchmark.APIClient) (benchmark.RunOptions, error) {
 	var input benchmarkJobRequest
 	if err := decodeBenchmarkJSON(req, &input); err != nil {
+		return benchmark.RunOptions{}, err
+	}
+	mode, err := normalizeBenchmarkWorkloadMode(input.WorkloadMode)
+	if err != nil {
 		return benchmark.RunOptions{}, err
 	}
 	options := benchmark.RunOptions{
@@ -270,6 +279,26 @@ func decodeBenchmarkJobRequest(req *http.Request, client *benchmark.APIClient) (
 		TimeBudget:        benchmark.MaxRunDuration,
 		TokenBudget:       benchmark.MaxTotalTokenBudget,
 		AllowInterference: input.AllowInterference,
+		WorkloadMode:      mode,
+	}
+	retrievalFieldsPresent := input.PromptTargetTokens != nil || input.NeedlePosition != nil ||
+		input.CorpusStyle != "" || input.Seed != nil
+	if mode == benchmark.WorkloadStandard {
+		if retrievalFieldsPresent {
+			return benchmark.RunOptions{}, errors.New("retrieval settings require retrieval workload mode")
+		}
+	} else {
+		if input.PromptTargetTokens == nil || input.NeedlePosition == nil ||
+			input.CorpusStyle == "" || input.Seed == nil {
+			return benchmark.RunOptions{}, errors.New("retrieval settings are required")
+		}
+		options.Retrieval = &benchmark.RetrievalOptions{
+			Seed:            *input.Seed,
+			Corpus:          input.CorpusStyle,
+			TargetTokens:    *input.PromptTargetTokens,
+			Position:        *input.NeedlePosition,
+			MaxRequestBytes: benchmark.MaxRetrievalRequestBytes,
+		}
 	}
 	if input.Temperature != nil {
 		options.Temperature = *input.Temperature
@@ -302,6 +331,17 @@ func decodeBenchmarkJobRequest(req *http.Request, client *benchmark.APIClient) (
 		return benchmark.RunOptions{}, errors.New("repetitions exceeds maximum allowed value")
 	}
 	return options, nil
+}
+
+func normalizeBenchmarkWorkloadMode(mode benchmark.WorkloadMode) (benchmark.WorkloadMode, error) {
+	switch mode {
+	case "", benchmark.WorkloadStandard:
+		return benchmark.WorkloadStandard, nil
+	case benchmark.WorkloadRetrieval:
+		return benchmark.WorkloadRetrieval, nil
+	default:
+		return "", errors.New("invalid workload mode")
+	}
 }
 
 func (r *Reloader) benchmarkJob(w http.ResponseWriter, req *http.Request) {

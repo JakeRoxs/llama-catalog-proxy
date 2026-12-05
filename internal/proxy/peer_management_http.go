@@ -73,7 +73,7 @@ func (r *Reloader) serveReceivingDelegatedSettings(w http.ResponseWriter, req *h
 		http.NotFound(w, req)
 		return
 	}
-	if !sameIngestionOrigin(req) {
+	if !sameIngestionOrigin(req, false) {
 		http.Error(w, errInvalidRequestOrigin, http.StatusForbidden)
 		return
 	}
@@ -199,7 +199,7 @@ func (r *Reloader) serveReceivingDelegatedOperation(w http.ResponseWriter, req *
 	if !prepareDelegatedOperationLookup(w, req) {
 		return
 	}
-	if !sameIngestionOrigin(req) {
+	if !sameIngestionOrigin(req, false) {
 		http.Error(w, errInvalidRequestOrigin, http.StatusForbidden)
 		return
 	}
@@ -556,7 +556,7 @@ func (r *Reloader) serveOwnerDelegatedOperation(w http.ResponseWriter, req *http
 		http.Error(w, errTLSRequired, http.StatusForbidden)
 		return
 	}
-	if !sameIngestionOrigin(req) {
+	if !sameIngestionOrigin(req, false) {
 		http.Error(w, errInvalidRequestOrigin, http.StatusForbidden)
 		return
 	}
@@ -619,7 +619,7 @@ func (r *Reloader) serveOwnerDelegatedProposals(w http.ResponseWriter, req *http
 		http.NotFound(w, req)
 		return
 	}
-	if !sameIngestionOrigin(req) {
+	if !sameIngestionOrigin(req, false) {
 		http.Error(w, errInvalidRequestOrigin, http.StatusForbidden)
 		return
 	}

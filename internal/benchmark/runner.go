@@ -22,6 +22,12 @@ type RunOptions struct {
 	TimeBudget        time.Duration
 	TokenBudget       int
 	AllowInterference bool
+	// WorkloadMode selects the bounded workload set. An empty value
+	// normalizes to WorkloadStandard, preserving the pre-retrieval default.
+	WorkloadMode WorkloadMode
+	// Retrieval carries the bounded retrieval controls. It is required in
+	// retrieval mode and rejected in standard mode.
+	Retrieval *RetrievalOptions
 }
 
 func Run(ctx context.Context, options RunOptions) (RunRecord, error) {
@@ -45,7 +51,7 @@ func Run(ctx context.Context, options RunOptions) (RunRecord, error) {
 	record := newRunRecord(runID, config, modelBefore)
 	workloads, partial := runWorkloads(runCtx, options.Client, config, &record)
 	record.Workloads = workloads
-	record.Status = determineRunStatus(runCtx, partial, len(workloads))
+	record.Status = determineRunStatus(runCtx, partial, len(workloads), config)
 	if runCtx.Err() == nil {
 		observePostflightModel(runCtx, options.Client, options.Backend, options.Model, &record)
 	}
@@ -91,6 +97,23 @@ func requestedConfiguration(options RunOptions) (RequestedConfiguration, error) 
 	}
 	if config.CacheState == "" {
 		config.CacheState = CacheUnknown
+	}
+	mode, err := normalizeWorkloadMode(options.WorkloadMode)
+	if err != nil {
+		return RequestedConfiguration{}, err
+	}
+	config.WorkloadMode = mode
+	if mode == WorkloadRetrieval {
+		if options.Retrieval == nil {
+			return RequestedConfiguration{}, errRetrievalSettingsRequired
+		}
+		settings := *options.Retrieval
+		if err := settings.validate(); err != nil {
+			return RequestedConfiguration{}, err
+		}
+		config.Retrieval = &settings
+	} else if options.Retrieval != nil {
+		return RequestedConfiguration{}, errors.New("retrieval settings are only valid in retrieval mode")
 	}
 	if err := validateRequestedConfiguration(config); err != nil {
 		return RequestedConfiguration{}, err
@@ -204,8 +227,22 @@ func toolRoundTripOutput(toolCalls []toolCall, expectedToolMessage string) (stri
 }
 
 // newRunRecord constructs the base RunRecord with metadata, the pre-flight model
-// observation, and the standard limitations list.
+// observation, and the standard limitations list. Retrieval mode adds the
+// unknown-token-count limitation because no tokenizer route is available.
 func newRunRecord(runID string, config RequestedConfiguration, modelBefore *ModelObservation) RunRecord {
+	limitations := []string{
+		"active inference state is not exposed and cannot be verified",
+		"model lifecycle is observed before and after the run only; lifecycle at each inference request is unknown",
+		"applied sampling and draft configuration is not exposed by the diagnostics API",
+		"cache state is declared by the operator and is not independently verified",
+		"per-round draft acceptance is unsupported; available activity evidence is aggregate",
+		"GPU samples are shared-device approximations and are not model-owned measurements",
+		"response bodies and reasoning text are never persisted",
+	}
+	if config.workloadMode() == WorkloadRetrieval {
+		limitations = append(limitations,
+			"retrieval prompt token counts are approximate character-derived estimates; no tokenizer route is available")
+	}
 	return RunRecord{
 		SchemaVersion:   SchemaVersion,
 		RunID:           runID,
@@ -214,27 +251,19 @@ func newRunRecord(runID string, config RequestedConfiguration, modelBefore *Mode
 		Status:          RunCompleted,
 		Requested:       config,
 		ModelBefore:     modelBefore,
-		Workloads:       make([]WorkloadResult, 0, len(syntheticWorkloads)),
-		Limitations: []string{
-			"active inference state is not exposed and cannot be verified",
-			"model lifecycle is observed before and after the run only; lifecycle at each inference request is unknown",
-			"applied sampling and draft configuration is not exposed by the diagnostics API",
-			"cache state is declared by the operator and is not independently verified",
-			"per-round draft acceptance is unsupported; available activity evidence is aggregate",
-			"GPU samples are shared-device approximations and are not model-owned measurements",
-			"response bodies and reasoning text are never persisted",
-		},
+		Workloads:       make([]WorkloadResult, 0, 1),
+		Limitations:     limitations,
 	}
 }
 
 // determineRunStatus maps run context and workload outcomes to the final run
 // status. Cancellation takes precedence; otherwise a partial workload count or
 // budget exhaustion yields a partial run.
-func determineRunStatus(runCtx context.Context, partial bool, workloadCount int) RunStatus {
+func determineRunStatus(runCtx context.Context, partial bool, workloadCount int, config RequestedConfiguration) RunStatus {
 	if runCtx.Err() != nil {
 		return RunCanceled
 	}
-	if partial || workloadCount != len(syntheticWorkloads) {
+	if partial || workloadCount != len(config.workloadSpecs()) {
 		return RunPartial
 	}
 	return RunCompleted
@@ -251,12 +280,16 @@ func observePostflightModel(runCtx context.Context, client *APIClient, backend, 
 	}
 }
 
-// runWorkloads executes every synthetic workload in order, repeating each per
-// the configured repetitions. It preserves workload/iteration order and stops at
-// the first budget exhaustion (the current workload is still appended) or on
+// runWorkloads executes the mode's workload set. Standard mode runs the
+// synthetic suite; retrieval mode runs the single deterministic long-context
+// retrieval workload. It preserves workload/iteration order and stops at the
+// first budget exhaustion (the current workload is still appended) or on
 // context cancellation. It returns the workload results and whether any sample
 // failed or the budget exhausted.
 func runWorkloads(runCtx context.Context, client *APIClient, config RequestedConfiguration, record *RunRecord) ([]WorkloadResult, bool) {
+	if config.workloadMode() == WorkloadRetrieval {
+		return runRetrievalWorkloads(runCtx, client, config, record)
+	}
 	partial := false
 	workloads := make([]WorkloadResult, 0, len(syntheticWorkloads))
 	for _, workload := range syntheticWorkloads {
@@ -276,6 +309,66 @@ func runWorkloads(runCtx context.Context, client *APIClient, config RequestedCon
 		}
 	}
 	return workloads, partial
+}
+
+// runRetrievalWorkloads executes the single retrieval workload once per
+// configured repetition. Each repetition derives a distinct deterministic
+// archive and needle from the iteration index; no generated prompt, archive,
+// needle, or answer is persisted.
+func runRetrievalWorkloads(runCtx context.Context, client *APIClient, config RequestedConfiguration, record *RunRecord) ([]WorkloadResult, bool) {
+	workloadResult := WorkloadResult{
+		Name:     retrievalWorkloadName,
+		Category: retrievalWorkloadCategory,
+		Version:  RetrievalWorkloadVersion,
+		Samples:  make([]SampleResult, 0, config.Repetitions),
+	}
+	partial := false
+	for iteration := 1; iteration <= config.Repetitions; iteration++ {
+		if runCtx.Err() != nil {
+			break
+		}
+		sample := runRetrievalSample(runCtx, client, config, iteration, record)
+		workloadResult.Samples = append(workloadResult.Samples, sample)
+		if sample.Status != SampleCompleted {
+			partial = true
+		}
+		if sample.ErrorClass == "request_budget_exhausted" {
+			partial = true
+			break
+		}
+	}
+	return []WorkloadResult{workloadResult}, partial
+}
+
+// runRetrievalSample executes one retrieval repetition: it generates the
+// deterministic prompt in memory, sends a single request, and compares the
+// response against the in-memory needle. The generated prompt and needle are
+// never written to the record.
+func runRetrievalSample(runCtx context.Context, client *APIClient, config RequestedConfiguration, iteration int, record *RunRecord) SampleResult {
+	started := time.Now()
+	sample := SampleResult{
+		Iteration:   iteration,
+		Status:      SampleCompleted,
+		Correctness: CorrectnessNotEvaluated,
+		Requests:    make([]RequestMeasurement, 0, 1),
+	}
+	prompt, needle := buildRetrievalPrompt(*config.Retrieval, iteration)
+	runner := &sampleRequestRunner{
+		client: client,
+		config: config,
+		record: record,
+		sample: &sample,
+	}
+	messages := []chatMessage{{Role: "user", Content: prompt}}
+	result, failed, exhausted := sendRequest(runCtx, runner, messages, false)
+	if failed || exhausted {
+		setSampleFailure(&sample, runCtx)
+		finalizeSample(&sample, started, runCtx, client, config)
+		return sample
+	}
+	recordTextCorrectness(&sample, result.Content, needle, "")
+	finalizeSample(&sample, started, runCtx, client, config)
+	return sample
 }
 
 // runSingleWorkload executes all repetitions for one workload. It stops at the

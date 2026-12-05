@@ -807,6 +807,8 @@ func benchmarkFakeReply(last chatMessage) string {
 		return "SYSTEM_DEFAULTS_OK"
 	case strings.Contains(last.Content, "PRIVATE_RESPONSE_SENTINEL"):
 		return "PRIVATE_RESPONSE_SENTINEL"
+	case strings.Contains(last.Content, "ARCHIVE VERIFICATION ENTRY"):
+		return retrievalNeedlePattern.FindString(last.Content)
 	default:
 		return "2"
 	}

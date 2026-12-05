@@ -202,13 +202,22 @@ func applyRecoveryToMatches(root *os.Root, dir *os.File, matches []DelegatedProp
 
 func validRecoverySettings(settings CommandSettings) bool {
 	if settings.ContextSize == nil && settings.Fit == nil && settings.FitContext == nil &&
-		settings.FitTarget == nil && settings.CacheRAM == nil {
+		settings.FitTarget == nil && settings.CacheRAM == nil && settings.Batch == nil &&
+		settings.Ubatch == nil && settings.Parallel == nil && settings.FlashAttn == nil &&
+		settings.CacheTypeK == nil && settings.CacheTypeV == nil && settings.GPUOffload == nil {
 		return false
 	}
 	return (settings.ContextSize == nil || *settings.ContextSize >= 0) &&
 		(settings.FitContext == nil || *settings.FitContext >= 0) &&
 		(settings.FitTarget == nil || *settings.FitTarget >= 0) &&
-		(settings.CacheRAM == nil || *settings.CacheRAM >= -1)
+		(settings.CacheRAM == nil || *settings.CacheRAM >= -1) &&
+		(settings.Batch == nil || *settings.Batch >= batchSettingMin && *settings.Batch <= batchSettingMax) &&
+		(settings.Ubatch == nil || *settings.Ubatch >= batchSettingMin && *settings.Ubatch <= batchSettingMax) &&
+		(settings.Parallel == nil || *settings.Parallel == -1 || *settings.Parallel >= 1) &&
+		(settings.FlashAttn == nil || validFlashAttnValue(*settings.FlashAttn)) &&
+		(settings.CacheTypeK == nil || validCacheTypeValue(*settings.CacheTypeK)) &&
+		(settings.CacheTypeV == nil || validCacheTypeValue(*settings.CacheTypeV)) &&
+		(settings.GPUOffload == nil || validGPUOffloadValue(*settings.GPUOffload))
 }
 
 // DeleteDelegatedProposal removes a review, not any future replay or audit record.

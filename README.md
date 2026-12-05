@@ -97,7 +97,7 @@ Client ──► llama-catalog-proxy ───┤
 
 The reverse proxy streams responses, including SSE, and supports WebSocket upgrades. The default
 JSON request inspection limit is 64 MiB; requests over that limit return `413` when inspection is
-required. Opt-in federation applies [additional routing and request rules](OPERATOR-GUIDE.md#experimental-peer-federation).
+required. Opt-in federation applies [additional routing and request rules](operator-guide/federation.md#peer-routing-and-request-limits).
 
 ## Configuration
 
@@ -120,7 +120,7 @@ must be unique. The default file is `/config/config.yaml`; use `--config` to sel
 The proxy polls config contents every two seconds, keeps the last valid config after a rejected
 edit, and clears local catalog caches on reload. Mount the **directory**, not a single file, so
 replacements are visible inside a container. Listener address changes require a restart; some
-optional features have their own restart rules. See the [configuration reference](OPERATOR-GUIDE.md#configuration-reference)
+optional features have their own restart rules. See the [configuration reference](operator-guide/configuration.md#configuration-reference)
 for environment overrides and path routing details.
 
 **Protect the client listener.** Core catalog, health, and routing endpoints do not authenticate
@@ -135,13 +135,13 @@ These features are not needed for standalone routing.
 
 | Feature | What it adds |
 | --- | --- |
-| [Ollama enrichment](OPERATOR-GUIDE.md#ollama-catalog-enrichment) | Adds model details from Ollama's `/api/show` to catalog entries when available. |
-| [Diagnostics and observability](OPERATOR-GUIDE.md#diagnostics-and-observability) | Bounded proxy timing and request history, and a protected read-only API. The [`--diagnostics` CLI mode](OPERATOR-GUIDE.md#on-demand-diagnostics) collects supported backend metadata; the [stdio MCP adapter](OPERATOR-GUIDE.md#agent-facing-mcp-diagnostics) exposes fixed diagnostic queries. |
-| [Peer federation](OPERATOR-GUIDE.md#experimental-peer-federation) | Direct HTTPS catalog exchange and separately authorized inference or path forwarding. No recursive re-export; stale peer entries cannot be routed. See the [node-agent contract](NODE-AGENT-CONTRACT.md) for report and identity semantics. |
-| [Management and administrator UI](OPERATOR-GUIDE.md#experimental-local-configuration-read-and-preview) | Typed model-setting previews, durable proposals, and separately authorized writes and rollback. Optional [OIDC admin UI](OPERATOR-GUIDE.md#experimental-administrator-web-ui) for local users. File replacement can disrupt a backend watching its config; it does not prove settings became effective. |
-| [GGUF ingestion](OPERATOR-GUIDE.md#experimental-local-gguf-downloads) | Linux-only Hugging Face downloads and local artifact adoption with durable records. Does not automatically register or load a model. |
-| [Synthetic benchmarks](OPERATOR-GUIDE.md#controlled-synthetic-benchmark-runs) | Bounded CLI and optional web runs against a ready model. Runs send real inference and require explicit acknowledgement of possible interference. |
-| [ComfyUI integration](OPERATOR-GUIDE.md#comfyui-integration) | Path forwarding, selected direct-service routes, and optional request admission for proxy-mediated GPU sharing. Not a host-wide GPU lock. |
+| [Ollama enrichment](operator-guide/ollama.md#ollama-catalog-enrichment) | Adds model details from Ollama's `/api/show` to catalog entries when available. |
+| [Diagnostics and observability](operator-guide/diagnostics.md) | Bounded proxy timing and request history, and a protected read-only API. The [`--diagnostics` CLI mode](operator-guide/diagnostics.md#on-demand-diagnostics) collects supported backend metadata; the [stdio MCP adapter](operator-guide/diagnostics.md#agent-facing-mcp-diagnostics) exposes fixed diagnostic queries. |
+| [Peer federation](operator-guide/federation.md) | Direct HTTPS catalog exchange and separately authorized inference or path forwarding. No recursive re-export; stale peer entries cannot be routed. See the [node-agent contract](NODE-AGENT-CONTRACT.md) for report and identity semantics. |
+| [Management and administrator UI](operator-guide/management.md) | Typed model-setting previews, durable proposals, and separately authorized writes and rollback. Optional [OIDC admin UI](operator-guide/management.md#experimental-administrator-web-ui) for local users. File replacement can disrupt a backend watching its config; it does not prove settings became effective. |
+| [GGUF ingestion](operator-guide/gguf-ingestion.md) | Linux-only Hugging Face downloads and local artifact adoption with durable records. Does not automatically register or load a model. |
+| [Synthetic benchmarks](operator-guide/benchmarks.md) | Bounded CLI and optional web runs against a ready model. Runs send real inference and require explicit acknowledgement of possible interference. |
+| [ComfyUI integration](operator-guide/comfyui.md) | Path forwarding, selected direct-service routes, and optional request admission for proxy-mediated GPU sharing. Not a host-wide GPU lock. |
 
 Federated model IDs use `@peer/<node>/<backend>/<model>`; the backend and local model ID segments
 encode the exact UTF-8 IDs using unpadded base64url. Copy the public ID from the catalog rather than
@@ -180,7 +180,7 @@ node --test internal/proxy/benchmark_ui/*.test.cjs
 
 For a local container build, use
 `docker compose -f compose.yaml -f compose.dev.yaml up --build`. The
-[opt-in llama-swap config-watch test](OPERATOR-GUIDE.md#experimental-reviewed-apply-and-rollback)
+[opt-in llama-swap config-watch test](operator-guide/management.md#experimental-reviewed-apply-and-rollback)
 has separate Linux, namespace, and reference binary prerequisites.
 
 ### Contributing and releases
@@ -194,9 +194,16 @@ has separate Linux, namespace, and reference binary prerequisites.
 - Run the relevant checks before opening a pull request. [CI](.github/workflows/ci.yml) runs
   formatting, vet, coverage, race checks, secret scanning, and a container build. Update the
   example config and [changelog](CHANGELOG.md) when public behavior changes.
-- The [publish workflow](.github/workflows/release.yml) builds Linux `amd64` and `arm64` images on
-  `v*` tags or manual dispatch, with SBOM and provenance. It publishes to GHCR; it doesn't create
-  a GitHub Release.
+
+### Container image publishing
+
+Push a semantic-version tag such as `v0.1.0` to run the [publish workflow](.github/workflows/release.yml).
+It publishes Linux `amd64` and `arm64` images to `ghcr.io/jakeroxs/llama-catalog-proxy` with version,
+major.minor, commit-SHA, and (for non-prereleases) `latest` tags, plus an SBOM, provenance, and a
+registry attestation. It does not create a GitHub Release or attach source archives.
+
+For a manual publish, choose the source branch or ref in Actions and enter an image version such as
+`0.3.0` or `v0.3.0`. The workflow builds that ref without requiring or creating a Git tag.
 
 ## License
 

@@ -73,6 +73,9 @@ func PreviewDocument(targetID, modelID string, data []byte, settings CommandSett
 	if err != nil {
 		return Preview{}, err
 	}
+	if err := checkModelEnvOverrides(model, changes); err != nil {
+		return Preview{}, err
+	}
 	type rawReplacement struct {
 		start, end int
 		value      string
@@ -110,6 +113,74 @@ func PreviewDocument(targetID, modelID string, data []byte, settings CommandSett
 func sourceRevision(data []byte) string {
 	revision := sha256.Sum256(data)
 	return hex.EncodeToString(revision[:])
+}
+
+// settingEnvNames maps each typed setting to the per-model LLAMA_ARG_*
+// environment variable llama-server reads as an override for it. Names are
+// verified against the set_env declarations in llama.cpp common/arg.cpp.
+var settingEnvNames = map[string]string{
+	"context":      "LLAMA_ARG_CTX_SIZE",
+	"fit":          "LLAMA_ARG_FIT",
+	"fit_context":  "LLAMA_ARG_FIT_CTX",
+	"fit_target":   "LLAMA_ARG_FIT_TARGET",
+	"cache_ram":    "LLAMA_ARG_CACHE_RAM",
+	"batch":        "LLAMA_ARG_BATCH",
+	"ubatch":       "LLAMA_ARG_UBATCH",
+	"parallel":     "LLAMA_ARG_N_PARALLEL",
+	"flash_attn":   "LLAMA_ARG_FLASH_ATTN",
+	"cache_type_k": "LLAMA_ARG_CACHE_TYPE_K",
+	"cache_type_v": "LLAMA_ARG_CACHE_TYPE_V",
+	"gpu_layers":   "LLAMA_ARG_N_GPU_LAYERS",
+}
+
+// checkModelEnvOverrides rejects any requested setting whose exact per-model
+// environment override exists in the model's env list, regardless of value, so
+// a command edit cannot silently lose to an environment override.
+func checkModelEnvOverrides(model *yaml.Node, changes []SettingChange) error {
+	envNode, err := lookupMappingValue(model, "env")
+	if err != nil {
+		return err
+	}
+	if envNode == nil {
+		return nil
+	}
+	keys, err := modelEnvKeys(envNode)
+	if err != nil {
+		return err
+	}
+	for _, change := range changes {
+		name, ok := settingEnvNames[change.Setting]
+		if !ok {
+			continue
+		}
+		if keys[name] {
+			return errors.New("requested setting is overridden by a per-model environment variable")
+		}
+	}
+	return nil
+}
+
+// modelEnvKeys returns the variable names set by a model env list. Any shape
+// that cannot be safely interpreted fails closed so an override can never hide
+// behind an unexpected representation.
+func modelEnvKeys(node *yaml.Node) (map[string]bool, error) {
+	if node.Kind == yaml.ScalarNode && node.Tag == "!!null" {
+		return nil, nil
+	}
+	if node.Kind != yaml.SequenceNode || node.Tag != "!!seq" || node.Anchor != "" {
+		return nil, errors.New("unsupported model environment representation")
+	}
+	keys := make(map[string]bool, len(node.Content))
+	for _, item := range node.Content {
+		if item.Kind != yaml.ScalarNode || item.Tag != "!!str" || item.Anchor != "" {
+			return nil, errors.New("unsupported model environment entry")
+		}
+		name, _, _ := strings.Cut(item.Value, "=")
+		if name != "" {
+			keys[name] = true
+		}
+	}
+	return keys, nil
 }
 
 func findCommandNodes(targetID, modelID string, data []byte) (*yaml.Node, *yaml.Node, *yaml.Node, error) {

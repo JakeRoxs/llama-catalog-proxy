@@ -1159,6 +1159,90 @@ func TestRedactedURLHidesUserinfo(t *testing.T) {
 	}
 }
 
+func TestManagementUIAllowHTTPOriginParsing(t *testing.T) {
+	base := `
+default_backend: local
+backends: {local: {url: http://localhost:9292}}
+management_ui:
+  issuer_url: "https://identity.example"
+  client_id: "catalog-proxy"
+  client_secret: "%s"
+  redirect_url: "https://catalog.example/admin/auth/callback"
+  role_groups: {view: ["catalog-viewers"]}
+`
+	secret := strings.Repeat("s", 32)
+	cfg, err := Load(writeConfig(t, fmt.Sprintf(base, secret)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ManagementUI == nil || cfg.ManagementUI.AllowHTTPOrigin {
+		t.Fatal("allow_http_origin must default to false")
+	}
+	optedIn := strings.Replace(base, `role_groups: {view: ["catalog-viewers"]}`,
+		`allow_http_origin: true
+  role_groups: {view: ["catalog-viewers"]}`, 1)
+	cfg, err = Load(writeConfig(t, fmt.Sprintf(optedIn, secret)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ManagementUI == nil || !cfg.ManagementUI.AllowHTTPOrigin {
+		t.Fatal("allow_http_origin: true was not parsed")
+	}
+}
+
+func TestManagementUIRedirectURLSchemePolicy(t *testing.T) {
+	configWith := func(redirectURL, issuerURL, allowHTTPOrigin string) string {
+		ui := fmt.Sprintf(`
+  issuer_url: %q
+  client_id: "catalog-proxy"
+  client_secret: %q
+  redirect_url: %q
+  role_groups: {view: ["catalog-viewers"]}
+%s`, issuerURL, strings.Repeat("s", 32), redirectURL, allowHTTPOrigin)
+		return `
+default_backend: local
+backends: {local: {url: http://localhost:9292}}
+management_ui:` + ui
+	}
+	httpsRedirect := "https://catalog.example/admin/auth/callback"
+	httpRedirect := "http://catalog.example/admin/auth/callback"
+	// Default mode: the HTTP callback is rejected.
+	if _, err := Load(writeConfig(t, configWith(httpRedirect, "https://identity.example", ""))); err == nil {
+		t.Fatal("default-mode HTTP redirect_url was accepted")
+	}
+	// Opt-in mode: the HTTP callback is accepted.
+	cfg, err := Load(writeConfig(t, configWith(httpRedirect, "https://identity.example", "  allow_http_origin: true")))
+	if err != nil {
+		t.Fatalf("opt-in HTTP redirect_url rejected: %v", err)
+	}
+	if cfg.ManagementUI == nil || !cfg.ManagementUI.AllowHTTPOrigin {
+		t.Fatal("allow_http_origin not set")
+	}
+	// The HTTPS callback remains valid in both modes.
+	if _, err := Load(writeConfig(t, configWith(httpsRedirect, "https://identity.example", "  allow_http_origin: true"))); err != nil {
+		t.Fatalf("opt-in HTTPS redirect_url rejected: %v", err)
+	}
+	// The issuer stays HTTPS-only in both modes, including with the opt-in.
+	if _, err := Load(writeConfig(t, configWith(httpRedirect, "http://identity.example", "  allow_http_origin: true"))); err == nil {
+		t.Fatal("opt-in HTTP issuer_url was accepted")
+	}
+	if _, err := Load(writeConfig(t, configWith(httpsRedirect, "http://identity.example", ""))); err == nil {
+		t.Fatal("default-mode HTTP issuer_url was accepted")
+	}
+	// The opt-in still enforces exact syntax: wrong path and query/fragment rejected.
+	for _, redirectURL := range []string{
+		"http://catalog.example/other",
+		"http://catalog.example/admin/auth/callback?x=1",
+		"http://catalog.example/admin/auth/callback?",
+		"http://catalog.example/admin/auth/callback#frag",
+		"http://catalog.example/admin/auth/callback#",
+	} {
+		if _, err := Load(writeConfig(t, configWith(redirectURL, "https://identity.example", "  allow_http_origin: true"))); err == nil {
+			t.Fatalf("opt-in malformed redirect_url %q was accepted", redirectURL)
+		}
+	}
+}
+
 func writeConfig(t *testing.T, contents string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "config.yaml")

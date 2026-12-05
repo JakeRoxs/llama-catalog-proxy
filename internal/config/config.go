@@ -80,6 +80,13 @@ type ManagementUIConfig struct {
 	RoleGroups     map[string][]string `yaml:"role_groups"`
 	SessionTTL     string              `yaml:"session_ttl,omitempty"`
 	SessionIdleTTL string              `yaml:"session_idle_ttl,omitempty"`
+	// AllowHTTPOrigin opts the administrator UI into plaintext same-origin
+	// access. It defaults to false, keeping HTTPS-only origin and cookie
+	// behavior. When true, same-origin HTTP requests are accepted and the
+	// session cookies are issued without the Secure attribute (and without
+	// the __Host- name prefix, which requires Secure). The OIDC issuer remains
+	// HTTPS-only; the redirect URL may be HTTP only when this option is enabled.
+	AllowHTTPOrigin bool `yaml:"allow_http_origin,omitempty"`
 }
 
 // ManagementConfig enables a separate HTTPS endpoint for local config previews.
@@ -569,10 +576,16 @@ func validateManagementUI(c Config) error {
 	if err != nil || issuer.Scheme != "https" || issuer.Host == "" || issuer.User != nil || issuer.RawQuery != "" || issuer.Fragment != "" {
 		return errors.New("management_ui issuer_url must be an HTTPS issuer without credentials, query, or fragment")
 	}
+	// The redirect URL is HTTPS by default. With the allow_http_origin
+	// opt-in the admin UI may be served over plaintext HTTP, and the OIDC
+	// callback must stay on that same origin; the issuer remains HTTPS-only
+	// so the token exchange never travels over plaintext HTTP.
 	redirect, err := url.Parse(ui.RedirectURL)
-	if err != nil || redirect.Scheme != "https" || redirect.Host == "" || redirect.User != nil || redirect.RawQuery != "" ||
-		redirect.Fragment != "" || redirect.Path != "/admin/auth/callback" {
-		return errors.New("management_ui redirect_url must be HTTPS and end at /admin/auth/callback")
+	schemeOK := err == nil && (redirect.Scheme == "https" || (ui.AllowHTTPOrigin && redirect.Scheme == "http"))
+	if err != nil || !schemeOK || redirect.Host == "" || redirect.User != nil || redirect.RawQuery != "" ||
+		redirect.ForceQuery || redirect.Fragment != "" || strings.Contains(ui.RedirectURL, "#") ||
+		redirect.Path != "/admin/auth/callback" {
+		return errors.New("management_ui redirect_url must be HTTPS (or HTTP with allow_http_origin) and end at /admin/auth/callback")
 	}
 	if ui.ClientID == "" || len(ui.ClientID) > 256 || ui.ClientSecret == "" || len(ui.ClientSecret) > 4096 {
 		return errors.New("management_ui OIDC client ID and client secret are required")

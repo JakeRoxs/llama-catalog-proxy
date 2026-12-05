@@ -348,7 +348,7 @@ func (r *Reloader) serveCreationPreview(w http.ResponseWriter, req *http.Request
 		http.Error(w, "management service busy", http.StatusServiceUnavailable)
 		return false
 	}
-	r.serveCreation(w, req, state, false)
+	r.serveCreation(w, req, state, false, false)
 	return true
 }
 

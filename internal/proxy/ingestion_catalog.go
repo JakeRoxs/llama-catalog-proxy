@@ -97,8 +97,8 @@ func matchCatalogStatus(body []byte, prefix string, proposal *modelconfig.Creati
 	return status, true
 }
 
-func (r *Reloader) serveCreationCatalog(w http.ResponseWriter, req *http.Request, state *reloaderState, directory, id string) {
-	if req.URL.RawQuery != "" || req.URL.ForceQuery || !sameIngestionOrigin(req) {
+func (r *Reloader) serveCreationCatalog(w http.ResponseWriter, req *http.Request, state *reloaderState, directory, id string, allowHTTP bool) {
+	if req.URL.RawQuery != "" || req.URL.ForceQuery || !sameIngestionOrigin(req, allowHTTP) {
 		http.Error(w, "invalid request origin or query", http.StatusForbidden)
 		return
 	}

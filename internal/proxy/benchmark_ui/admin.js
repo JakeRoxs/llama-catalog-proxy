@@ -273,6 +273,755 @@ async function loadPairing(roles) {
 function loadRemoteSettings(roles) {
   const panel = byId("remote-settings-panel");
   panel.hidden = !roles.includes("configure_models");
+  loadAB(roles);
+  loadIngestion(roles);
+}
+
+function loadAB(roles) {
+  byId("ab-panel").hidden = !roles.includes("configure_models");
+}
+
+let abWorkflows = [];
+let abSelectedID = "";
+
+function abNotice(message, isError = false) {
+  const notice = byId("ab-notice");
+  notice.textContent = message;
+  notice.classList.toggle("notice-error", isError);
+  notice.hidden = !message;
+}
+
+function abSelectedState() {
+  return abWorkflows.find((workflow) => workflow.workflow_id === abSelectedID) || null;
+}
+
+async function loadABWorkflows() {
+  try {
+    const result = await pairingRequest("/admin/api/v1/management/ab/workflows");
+    abWorkflows = result.workflows || [];
+    if (abSelectedID && !abWorkflows.some((workflow) => workflow.workflow_id === abSelectedID)) abSelectedID = "";
+    renderABList();
+    abNotice(abWorkflows.length === 0 ? "No A/B workflows recorded." : `${abWorkflows.length} workflow(s) loaded. Inspect one before acting; nothing is retried automatically.`, false);
+  } catch {
+    abNotice("A/B workflow state is unavailable. Nothing was changed.", true);
+  }
+}
+
+function abPhaseLabel(state) {
+  return state.review === "ok" ? state.phase : "needs_review";
+}
+
+// abAppliedOutcomeInspection reports why an applied workflow needs manual
+// inspection: the recorded outcome must be "written" and a backup must exist
+// before any confirm/restore/cancel action is offered. A non-written outcome
+// (unknown or not_written) or a missing backup ID means zero actions.
+function abAppliedOutcomeInspection(state) {
+  const snapshot = state.snapshot || {};
+  const outcome = state.outcome || snapshot.outcome || "";
+  if (outcome !== "written") return `Applied outcome "${outcome || "unknown"}" is not a written configuration. Inspect the journal record before any action; nothing is retried automatically.`;
+  if (!snapshot.backup_id) return "Applied outcome is written but no backup is recorded. Inspect the journal record before any action; nothing is retried automatically.";
+  return null;
+}
+
+// abAllowedActions mirrors the backend phase guards so the UI only offers
+// legal actions; needs_review (any non-ok review) offers none. An applied
+// workflow additionally requires a written outcome with a recorded backup.
+function abAllowedActions(state) {
+  if (!state || state.review !== "ok") return [];
+  switch (state.phase) {
+    case "open": return ["propose", "cancel"];
+    case "proposed": return ["apply", "cancel"];
+    case "applied": return abAppliedOutcomeInspection(state) ? [] : ["confirm", "restore", "cancel"];
+    case "confirmed": return ["measure", "restore", "cancel"];
+    case "measured": return ["restore", "cancel"];
+    default: return [];
+  }
+}
+
+function renderABList() {
+  const rows = byId("ab-workflows");
+  rows.replaceChildren();
+  byId("ab-workflows-empty").hidden = abWorkflows.length !== 0;
+  for (const state of abWorkflows) {
+    const row = document.createElement("tr");
+    const id = document.createElement("td");
+    const phase = document.createElement("td");
+    const review = document.createElement("td");
+    const inspect = document.createElement("button");
+    id.textContent = state.workflow_id;
+    phase.textContent = abPhaseLabel(state);
+    review.textContent = state.review;
+    inspect.type = "button";
+    inspect.className = "button quiet";
+    inspect.textContent = "Inspect";
+    inspect.addEventListener("click", () => selectABWorkflow(state.workflow_id));
+    const action = document.createElement("td");
+    action.append(inspect);
+    row.append(id, phase, review, action);
+    rows.append(row);
+  }
+}
+
+function selectABWorkflow(workflowID) {
+  abSelectedID = workflowID;
+  const state = abSelectedState();
+  if (!state) {
+    byId("ab-detail").hidden = true;
+    return;
+  }
+  byId("ab-detail").hidden = false;
+  renderABDetail(state);
+}
+
+function abParagraph(parent, text) {
+  const p = document.createElement("p");
+  p.className = "small-note";
+  p.textContent = text;
+  parent.append(p);
+}
+
+function renderABDetail(state) {
+  const snapshot = state.snapshot || {};
+  byId("ab-detail-title").textContent = `${state.workflow_id} · phase ${abPhaseLabel(state)} · sequence ${state.sequence} · review ${state.review}`;
+  const content = byId("ab-detail-content");
+  content.replaceChildren();
+  if (snapshot.target_id || snapshot.model_id) {
+    abParagraph(content, `Bound identity (immutable): target ${snapshot.target_id || "unknown"}, model ${snapshot.model_id || "unknown"}. Proposals reuse this binding.`);
+  }
+  if (snapshot.comparison_id) abParagraph(content, `Comparison: ${snapshot.comparison_id}. Each variant is confirmed independently.`);
+  if (snapshot.proposal_id) abParagraph(content, `Proposal: ${snapshot.proposal_id}; revision ${snapshot.revision || "unknown"}.`);
+  if (snapshot.backup_id) abParagraph(content, `Backup: ${snapshot.backup_id}.`);
+  if (snapshot.outcome) abParagraph(content, `Recorded configuration outcome: ${snapshot.outcome}.`);
+  if (snapshot.restore_outcome) abParagraph(content, `Recorded restore outcome: ${snapshot.restore_outcome}.`);
+  if (snapshot.activation) abParagraph(content, `Activation: ${snapshot.activation}${snapshot.operator_confirmed_at ? ` at ${new Date(snapshot.operator_confirmed_at).toLocaleString()}` : ""}. Operator confirmation is not verification; effective runtime settings remain unknown.`);
+  if (snapshot.baseline_run_id) abParagraph(content, `Baseline run: ${snapshot.baseline_run_id}.`);
+  if (snapshot.candidate_run_id) abParagraph(content, `Candidate run: ${snapshot.candidate_run_id}.`);
+  const diff = snapshot.variant_diff || [];
+  if (diff.length > 0) {
+    abParagraph(content, "Variant diff (configured values, not runtime verification):");
+    const tableEl = document.createElement("table");
+    const head = document.createElement("tr");
+    for (const label of ["Setting", "Before", "After"]) {
+      const th = document.createElement("th");
+      th.textContent = label;
+      head.append(th);
+    }
+    tableEl.append(head);
+    for (const change of diff) {
+      const row = document.createElement("tr");
+      for (const value of [change.setting, change.before, change.after]) {
+        const cell = document.createElement("td");
+        cell.textContent = value;
+        row.append(cell);
+      }
+      tableEl.append(row);
+    }
+    const wrap = document.createElement("div");
+    wrap.className = "table-wrap";
+    wrap.append(tableEl);
+    content.append(wrap);
+  }
+  for (const limitation of snapshot.limitations || []) abParagraph(content, limitation);
+  if (state.review !== "ok") {
+    abParagraph(content, "This workflow requires review. Inspect the journal record before any action; no action is retried automatically.");
+  }
+  if (state.phase === "needs_review") {
+    abParagraph(content, "Stop and inspect: this workflow is in needs_review with outcome " + (state.outcome || state.snapshot?.outcome || "unknown") + ". No action is offered and nothing is retried automatically; review the journal record before proceeding.");
+  }
+  if (state.phase === "applied") {
+    const inspection = abAppliedOutcomeInspection(state);
+    if (inspection) abParagraph(content, inspection);
+  }
+  const allowed = abAllowedActions(state);
+  byId("ab-propose-form").hidden = !allowed.includes("propose");
+  byId("ab-apply-controls").hidden = !allowed.includes("apply");
+  byId("ab-confirm-controls").hidden = !allowed.includes("confirm");
+  byId("ab-measure-controls").hidden = !allowed.includes("measure");
+  byId("ab-restore-controls").hidden = !allowed.includes("restore");
+  byId("ab-cancel").hidden = !allowed.includes("cancel");
+  for (const id of ["ab-ack-review", "ab-ack-disruption", "ab-ack-exclusive", "ab-confirm-check", "ab-restore-review", "ab-restore-disruption", "ab-restore-exclusive"]) byId(id).checked = false;
+  byId("ab-apply").disabled = false;
+  byId("ab-restore").disabled = false;
+}
+
+// abFlashAttnValues / abCacheTypeValues mirror the backend enum validators
+// exactly (case-sensitive). Anything else fails closed.
+const abFlashAttnValues = ["on", "off", "auto"];
+const abCacheTypeValues = ["f32", "f16", "bf16", "q8_0", "q4_0", "q4_1", "iq4_nl", "q5_0", "q5_1"];
+
+function abIntSetting(inputID, property, min, max, label) {
+  const text = byId(inputID).value.trim();
+  if (!text) return null;
+  if (!/^-?\d+$/.test(text)) throw new Error(`${label} must be an integer.`);
+  const value = Number(text);
+  if (!Number.isSafeInteger(value) || value < min || value > max) throw new Error(`${label} must be between ${min} and ${max}.`);
+  return value;
+}
+
+// abSettingsFromForm builds the typed settings body. Only supported keys are
+// serialized, only set values are included, and GPU offload symbols (auto/all)
+// are passed through as exact strings — never coerced to numbers.
+function abSettingsFromForm() {
+  const settings = {};
+  for (const [inputID, property, min, max, label] of [
+    ["ab-setting-context", "context_size", 0, 2147483647, "Context size"],
+    ["ab-setting-fit-context", "fit_context", 0, 2147483647, "Fit context"],
+    ["ab-setting-fit-target", "fit_target", 0, 2147483647, "Fit target"],
+    ["ab-setting-cache-ram", "cache_ram", -1, 2147483647, "Cache RAM"],
+    ["ab-setting-batch", "batch", 1, 4096, "Batch size"],
+    ["ab-setting-ubatch", "ubatch", 1, 4096, "Ubatch size"],
+  ]) {
+    const value = abIntSetting(inputID, property, min, max, label);
+    if (value !== null) settings[property] = value;
+  }
+  const parallel = abIntSetting("ab-setting-parallel", "parallel", -1, 2147483647, "Parallel slots");
+  if (parallel !== null) {
+    if (parallel !== -1 && parallel < 1) throw new Error("Parallel slots must be -1 (auto) or at least 1.");
+    settings.parallel = parallel;
+  }
+  const fit = byId("ab-setting-fit").value;
+  if (fit === "on") settings.fit = true;
+  if (fit === "off") settings.fit = false;
+  const flashAttn = byId("ab-setting-flash-attn").value;
+  if (flashAttn && !abFlashAttnValues.includes(flashAttn)) throw new Error("Flash attention must be on, off, or auto.");
+  if (flashAttn) settings.flash_attn = flashAttn;
+  const cacheTypeK = byId("ab-setting-cache-type-k").value;
+  if (cacheTypeK && !abCacheTypeValues.includes(cacheTypeK)) throw new Error("Unsupported cache type K.");
+  if (cacheTypeK) settings.cache_type_k = cacheTypeK;
+  const cacheTypeV = byId("ab-setting-cache-type-v").value;
+  if (cacheTypeV && !abCacheTypeValues.includes(cacheTypeV)) throw new Error("Unsupported cache type V.");
+  if (cacheTypeV) settings.cache_type_v = cacheTypeV;
+  const gpuOffload = byId("ab-setting-gpu-offload").value.trim();
+  if (gpuOffload) {
+    if (gpuOffload === "auto" || gpuOffload === "all") {
+      settings.gpu_offload = gpuOffload;
+    } else {
+      const layers = abIntSetting2(gpuOffload, "GPU offload", -1, 2147483647);
+      settings.gpu_offload = layers;
+    }
+  }
+  if (Object.keys(settings).length === 0) throw new Error("Set at least one supported setting.");
+  return settings;
+}
+
+function abIntSetting2(text, label, min, max) {
+  if (!/^-?\d+$/.test(text)) throw new Error(`${label} must be auto, all, or an integer.`);
+  const value = Number(text);
+  if (!Number.isSafeInteger(value) || value < min || value > max) throw new Error(`${label} must be -1 or more (at most 2147483647).`);
+  return text;
+}
+
+async function abActionRequest(state, action, body) {
+  return pairingRequest(`/admin/api/v1/management/ab/workflows/${encodeURIComponent(state.workflow_id)}/${action}`, "POST", body);
+}
+
+async function createABWorkflow(event) {
+  event.preventDefault();
+  const body = {
+    target_id: byId("ab-target").value.trim(),
+    model_id: byId("ab-model").value.trim(),
+  };
+  const comparison = byId("ab-comparison").value.trim();
+  // The backend only accepts the exact pattern abc-[0-9a-f]{32}; fail closed
+  // client-side so a malformed ID never reaches the server.
+  if (comparison && !/^abc-[0-9a-f]{32}$/.test(comparison)) {
+    abNotice("Comparison ID must match abc- followed by 32 lowercase hex characters.", true);
+    return;
+  }
+  if (comparison) body.comparison_id = comparison;
+  try {
+    await pairingRequest("/admin/api/v1/management/ab/workflows", "POST", body);
+    byId("ab-target").value = "";
+    byId("ab-model").value = "";
+    byId("ab-comparison").value = "";
+    abNotice("Workflow created in the open phase. Load A/B state to inspect it.", false);
+  } catch {
+    abNotice("Workflow creation failed or its outcome is unknown. Load A/B state before retrying.", true);
+  }
+  await loadABWorkflows();
+}
+
+async function proposeABSettings(event) {
+  event.preventDefault();
+  const state = abSelectedState();
+  if (!state) return;
+  const snapshot = state.snapshot || {};
+  // The propose body reuses the workflow's persisted identity; editable DOM
+  // fields are never trusted for target/model.
+  if (!snapshot.target_id || !snapshot.model_id) {
+    abNotice("Workflow identity (target/model) is not persisted in the snapshot. Inspect the workflow before proposing.", true);
+    return;
+  }
+  let settings;
+  try {
+    settings = abSettingsFromForm();
+  } catch (error) {
+    abNotice(error.message, true);
+    return;
+  }
+  let outcome = null;
+  try {
+    await abActionRequest(state, "propose", {
+      target_id: snapshot.target_id,
+      model_id: snapshot.model_id,
+      settings,
+    });
+    outcome = ["Typed change proposed. Inspect the workflow again and review the diff before applying.", false];
+  } catch {
+    outcome = ["Proposal failed or its outcome is unknown. Inspect the workflow state before retrying.", true];
+  }
+  await loadABWorkflows();
+  selectABWorkflow(state.workflow_id);
+  abNotice(...outcome);
+}
+
+async function applyABWorkflow() {
+  const state = abSelectedState();
+  if (!state || !abAllowedActions(state).includes("apply")) return;
+  if (!byId("ab-ack-review").checked || !byId("ab-ack-disruption").checked || !byId("ab-ack-exclusive").checked) {
+    abNotice("All three apply acknowledgments are required.", true);
+    return;
+  }
+  byId("ab-apply").disabled = true;
+  let outcome = null;
+  try {
+    const result = await abActionRequest(state, "apply", {
+      acknowledge_review: true, acknowledge_disruption: true, acknowledge_exclusive_window: true,
+    });
+    if (result.outcome === "written") {
+      outcome = ["Applied. This is not proof of runtime effectiveness; confirm the activation separately.", false];
+    } else {
+      outcome = [`Apply outcome: ${result.outcome}. Inspect this workflow before any retry; no retry was sent.`, true];
+    }
+  } catch {
+    outcome = ["Apply outcome may be unknown. Inspect this workflow before any retry; no retry was sent.", true];
+  }
+  await loadABWorkflows();
+  selectABWorkflow(state.workflow_id);
+  abNotice(...outcome);
+}
+
+async function confirmABWorkflow() {
+  const state = abSelectedState();
+  if (!state || !abAllowedActions(state).includes("confirm")) return;
+  if (!byId("ab-confirm-check").checked) {
+    abNotice("Explicit activation confirmation is required.", true);
+    return;
+  }
+  let outcome = null;
+  try {
+    await abActionRequest(state, "confirm", { confirm_activation: true });
+    outcome = ["Activation recorded as operator confirmed. Effective runtime settings remain unknown.", false];
+  } catch {
+    outcome = ["Confirmation outcome may be unknown. Inspect this workflow before retrying.", true];
+  }
+  await loadABWorkflows();
+  selectABWorkflow(state.workflow_id);
+  abNotice(...outcome);
+}
+
+async function measureABWorkflow() {
+  const state = abSelectedState();
+  if (!state || !abAllowedActions(state).includes("measure")) return;
+  const baseline = byId("ab-baseline-run").value.trim();
+  const candidate = byId("ab-candidate-run").value.trim();
+  if (!baseline || !candidate) {
+    abNotice("Both run IDs are required.", true);
+    return;
+  }
+  let outcome = null;
+  try {
+    await abActionRequest(state, "measure", { baseline_run_id: baseline, candidate_run_id: candidate });
+    outcome = ["Measurement recorded against existing run reports. No benchmark jobs were launched.", false];
+  } catch {
+    outcome = ["Measurement could not be recorded. Inspect the workflow state before retrying.", true];
+  }
+  await loadABWorkflows();
+  selectABWorkflow(state.workflow_id);
+  abNotice(...outcome);
+}
+
+async function restoreABWorkflow() {
+  const state = abSelectedState();
+  if (!state || !abAllowedActions(state).includes("restore")) return;
+  if (!byId("ab-restore-review").checked || !byId("ab-restore-disruption").checked || !byId("ab-restore-exclusive").checked) {
+    abNotice("All three restore acknowledgments are required.", true);
+    return;
+  }
+  byId("ab-restore").disabled = true;
+  let outcome = null;
+  try {
+    const result = await abActionRequest(state, "restore", {
+      acknowledge_review: true, acknowledge_disruption: true, acknowledge_exclusive_window: true,
+    });
+    if (result.restore_outcome === "written") {
+      outcome = ["Restored. Inspect the workflow to confirm completion.", false];
+    } else {
+      outcome = [`Restore outcome: ${result.restore_outcome}. The workflow may need review; no retry was sent.`, true];
+    }
+  } catch {
+    outcome = ["Restore outcome may be unknown. Inspect this workflow before any retry; no retry was sent.", true];
+  }
+  await loadABWorkflows();
+  selectABWorkflow(state.workflow_id);
+  abNotice(...outcome);
+}
+
+async function cancelABWorkflow() {
+  const state = abSelectedState();
+  if (!state || !abAllowedActions(state).includes("cancel")) return;
+  let outcome = null;
+  try {
+    await abActionRequest(state, "cancel", {});
+    outcome = ["Workflow canceled.", false];
+  } catch {
+    outcome = ["Cancel outcome may be unknown. Inspect the workflow state before retrying.", true];
+  }
+  await loadABWorkflows();
+  selectABWorkflow(state.workflow_id);
+  abNotice(...outcome);
+}
+
+function loadIngestion(roles) {
+  byId("ingestion-panel").hidden = !roles.includes("configure_models");
+}
+
+function ingestionNotice(message, isError = false) {
+  const notice = byId("ingestion-notice");
+  notice.textContent = message;
+  notice.classList.toggle("notice-error", isError);
+  notice.hidden = !message;
+}
+
+function ingestionParagraph(parent, text) {
+  const p = document.createElement("p");
+  p.className = "small-note";
+  p.textContent = text;
+  parent.append(p);
+}
+
+let ingestionCurrentJob = null;
+let ingestionPreviewResult = null;
+let ingestionPreviewRequest = null;
+let ingestionProposal = null;
+
+async function loadIngestionRecords() {
+  try {
+    const result = await pairingRequest("/admin/api/v1/management/ingestion/records");
+    renderIngestionRecords(result.records || []);
+    ingestionNotice("Ingestion records loaded. Records are historical evidence, not current artifact state; nothing was retried.", false);
+  } catch {
+    ingestionNotice("Ingestion records are unavailable. Nothing was changed.", true);
+  }
+}
+
+function renderIngestionRecords(records) {
+  const rows = byId("ingestion-records");
+  rows.replaceChildren();
+  byId("ingestion-records-empty").hidden = records.length !== 0;
+  for (const record of records) {
+    const job = record.job || {};
+    const row = document.createElement("tr");
+    const id = document.createElement("td");
+    const state = document.createElement("td");
+    const review = document.createElement("td");
+    const acknowledged = document.createElement("td");
+    const action = document.createElement("td");
+    id.textContent = job.id || "unknown";
+    state.textContent = job.state || "unknown";
+    review.textContent = record.review_required ? "review required" : "clear";
+    acknowledged.textContent = record.acknowledged ? "acknowledged" : "not acknowledged";
+    const codes = (job.error_codes || []).join(", ");
+    if (codes) state.textContent = `${job.state || "unknown"} (${codes})`;
+    if (record.review_required && !record.acknowledged) {
+      const ack = document.createElement("button");
+      ack.type = "button";
+      ack.className = "button quiet";
+      ack.textContent = "Acknowledge";
+      ack.addEventListener("click", () => acknowledgeIngestionRecord(job.id));
+      action.append(ack);
+    }
+    row.append(id, state, review, acknowledged, action);
+    rows.append(row);
+  }
+}
+
+async function acknowledgeIngestionRecord(recordID) {
+  if (!recordID) return;
+  if (!byId("ingestion-ack-uncertain").checked) {
+    ingestionNotice("Explicit acknowledgment of the uncertain or interrupted outcome is required.", true);
+    return;
+  }
+  try {
+    await pairingRequest(`/admin/api/v1/management/ingestion/records/${encodeURIComponent(recordID)}/acknowledge`, "POST", { acknowledge_uncertain_outcome: true });
+    byId("ingestion-ack-uncertain").checked = false;
+    ingestionNotice("Record acknowledged. Inspect the record list again before starting a new job; nothing was retried.", false);
+    await loadIngestionRecords();
+  } catch {
+    ingestionNotice("Acknowledgment outcome may be unknown. Inspect the record before retrying; no retry was sent.", true);
+  }
+}
+
+// ingestionJobBody maps the explicit existing-file policy to the exact backend
+// body and fails closed when a required authorization is missing. Adoption
+// carries the filename only; URL, repository, and revision are stripped.
+function ingestionJobBody() {
+  const filename = byId("ingestion-filename").value.trim();
+  const policy = byId("ingestion-policy").value;
+  if (!filename) throw new Error("A GGUF filename is required.");
+  const source = { filename };
+  if (policy !== "adopt") {
+    const url = byId("ingestion-url").value.trim();
+    const repository = byId("ingestion-repository").value.trim();
+    const revision = byId("ingestion-revision").value.trim();
+    if (!url && !repository) throw new Error("Provide an artifact URL or a repository for the download.");
+    if (url) source.url = url;
+    if (repository) source.repository = repository;
+    if (revision) source.revision = revision;
+  }
+  const body = {
+    source, existing_file: policy,
+    allow_download: false, allow_adoption: false, acknowledge_unverified_source: false,
+    allow_replacement: false, acknowledge_exclusive_window: false,
+  };
+  if (policy === "reject") {
+    if (!byId("ingestion-allow-download").checked) throw new Error("Download authorization is required for the reject policy.");
+    body.allow_download = true;
+  } else if (policy === "replace") {
+    if (!byId("ingestion-allow-download").checked) throw new Error("Download authorization is required for replacement.");
+    if (!byId("ingestion-allow-replace").checked) throw new Error("Replacement authorization is required.");
+    if (!byId("ingestion-ack-window").checked) throw new Error("The exclusive-window acknowledgment is required; a replaced artifact is not retained.");
+    body.allow_download = true;
+    body.allow_replacement = true;
+    body.acknowledge_exclusive_window = true;
+  } else if (policy === "adopt") {
+    if (!byId("ingestion-ack-adopt").checked) throw new Error("The unverified-source acknowledgment is required to adopt a local file.");
+    body.allow_adoption = true;
+    body.acknowledge_unverified_source = true;
+  } else {
+    throw new Error("An explicit existing-file policy is required.");
+  }
+  return body;
+}
+
+async function startIngestionJob(event) {
+  event.preventDefault();
+  let body;
+  try {
+    body = ingestionJobBody();
+  } catch (error) {
+    ingestionNotice(error.message, true);
+    return;
+  }
+  try {
+    const job = await pairingRequest("/admin/api/v1/management/ingestion/jobs", "POST", body);
+    ingestionCurrentJob = job;
+    renderIngestionJob(job);
+    ingestionNotice(`Job ${job.id} started in state ${job.state}. Refresh status to inspect it; nothing is retried automatically.`, false);
+  } catch {
+    ingestionNotice("Job start failed or its outcome is unknown. Inspect job status and records before retrying; no retry was sent.", true);
+  }
+}
+
+function renderIngestionJob(job) {
+  byId("ingestion-job").hidden = false;
+  byId("ingestion-job-title").textContent = `Job ${job.id || "unknown"} · state ${job.state || "unknown"}`;
+  const content = byId("ingestion-job-content");
+  content.replaceChildren();
+  const source = job.source || {};
+  const started = job.started_at ? `Started ${new Date(job.started_at).toLocaleString()}.` : "Started time unknown.";
+  ingestionParagraph(content, `Source: ${source.repository || source.filename || "unknown"}${source.revision ? ` @ ${source.revision}` : ""}. ${started}`);
+  const result = job.result || {};
+  if (result.publication || result.bytes || result.sha256) {
+    ingestionParagraph(content, `Publication ${result.publication || "unknown"}; durability ${result.durability || "unknown"}; ${result.bytes || 0} bytes; sha256 ${result.sha256 || "unknown"}; integrity ${result.integrity || "unknown"}.`);
+  }
+  const metadata = result.metadata || {};
+  if (metadata.name || metadata.architecture || metadata.tensor_count !== undefined) {
+    ingestionParagraph(content, `GGUF metadata: name ${metadata.name || "unknown"}; architecture ${metadata.architecture || "unknown"}; tensors ${metadata.tensor_count ?? "unknown"}; metadata keys ${metadata.metadata_keys ?? "unknown"}.`);
+  }
+  if ((job.error_codes || []).length > 0) {
+    ingestionParagraph(content, `Error codes: ${job.error_codes.join(", ")}. Inspect before any retry; nothing is retried automatically.`);
+  }
+  byId("ingestion-cancel-job").hidden = job.state !== "running";
+}
+
+async function refreshIngestionJob() {
+  try {
+    const job = await pairingRequest("/admin/api/v1/management/ingestion/jobs/current");
+    ingestionCurrentJob = job;
+    renderIngestionJob(job);
+    ingestionNotice(`Job ${job.id} state: ${job.state}.`, false);
+  } catch {
+    ingestionNotice("Current job status is unavailable or no job is known. Inspect records; no retry was sent.", true);
+  }
+}
+
+async function cancelIngestionJob() {
+  if (!ingestionCurrentJob || ingestionCurrentJob.state !== "running") return;
+  try {
+    await pairingRequest(`/admin/api/v1/management/ingestion/jobs/${encodeURIComponent(ingestionCurrentJob.id)}/cancel`, "POST");
+    ingestionNotice("Cancel requested. Refresh job status to confirm; the job may already be finishing.", false);
+    await refreshIngestionJob();
+  } catch {
+    ingestionNotice("Cancel outcome may be unknown or the job already finished. Refresh job status before retrying.", true);
+  }
+}
+
+async function previewIngestion(event) {
+  event.preventDefault();
+  const targetID = byId("ingestion-target").value.trim();
+  const modelID = byId("ingestion-model").value.trim();
+  const templateID = byId("ingestion-template").value.trim();
+  const recordID = byId("ingestion-record").value.trim();
+  const executable = byId("ingestion-executable").value.trim();
+  if (!targetID || !modelID || !recordID) {
+    ingestionNotice("Target ID, model ID, and artifact record ID are required.", true);
+    return;
+  }
+  // The backend record ID pattern is ingest- followed by 32 lowercase hex
+  // characters; fail closed client-side so a malformed ID never reaches it.
+  if (!/^ingest-[0-9a-f]{32}$/.test(recordID)) {
+    ingestionNotice("Artifact record ID must match ingest- followed by 32 lowercase hex characters.", true);
+    return;
+  }
+  const body = { target_id: targetID, model_id: modelID, artifact_record_id: recordID };
+  if (templateID) body.template_id = templateID;
+  if (executable) body.executable = executable;
+  try {
+    const result = await pairingRequest("/admin/api/v1/management/creation/preview", "POST", body);
+    ingestionPreviewResult = result;
+    // Retain the exact preview request: proposal creation must re-send the same
+    // command parameters so the backend re-preview digests match.
+    ingestionPreviewRequest = body;
+    ingestionProposal = null;
+    byId("ingestion-proposal").hidden = true;
+    byId("ingestion-rollback-panel").hidden = true;
+    renderIngestionPreview(result);
+    ingestionNotice("Preview validated against the recorded artifact. Review it before creating a proposal.", false);
+  } catch {
+    ingestionPreviewResult = null;
+    ingestionPreviewRequest = null;
+    byId("ingestion-preview").hidden = true;
+    ingestionNotice("Preview failed or its outcome is unknown. No proposal was created.", true);
+  }
+}
+
+function renderIngestionPreview(result) {
+  const preview = result.preview || {};
+  const artifact = result.artifact || {};
+  byId("ingestion-preview-summary").textContent = `Target ${preview.target_id || "unknown"}; model ${preview.model_id || "unknown"}; validation ${preview.validation || "unknown"}; review revision ${result.review_revision || "unknown"}.`;
+  const content = byId("ingestion-preview-content");
+  content.replaceChildren();
+  ingestionParagraph(content, `Artifact ${artifact.record_id || "unknown"}: presence ${artifact.presence || "unknown"}; record match ${artifact.record_match || "unknown"}; integrity ${artifact.integrity || "unknown"}; backend access ${artifact.backend_access || "unknown"}; revision ${artifact.revision || "unknown"}.`);
+  const command = preview.command || {};
+  ingestionParagraph(content, `Command: ${command.command || "unknown"}${(command.device_environment || []).length > 0 ? `; environment ${command.device_environment.join(", ")}` : ""}.`);
+  byId("ingestion-preview").hidden = false;
+}
+
+async function createIngestionProposal() {
+  if (!ingestionPreviewResult || !ingestionPreviewRequest) return;
+  const preview = ingestionPreviewResult.preview || {};
+  const artifact = ingestionPreviewResult.artifact || {};
+  // The proposal must carry the exact command parameters sent to preview
+  // (template id, executable) so the backend re-preview digests match.
+  const body = { ...ingestionPreviewRequest };
+  body.revision = preview.revision;
+  body.artifact_revision = artifact.revision;
+  body.review_revision = ingestionPreviewResult.review_revision;
+  try {
+    ingestionProposal = await pairingRequest("/admin/api/v1/management/creation/proposal", "POST", body);
+    byId("ingestion-proposal").hidden = false;
+    byId("ingestion-proposal-summary").textContent = `Proposal ${ingestionProposal.id} for ${ingestionProposal.model_id}; validation ${ingestionProposal.validation}. Review before applying.`;
+    for (const id of ["ingestion-ack-review", "ingestion-ack-disruption", "ingestion-ack-exclusive"]) byId(id).checked = false;
+    ingestionNotice("Proposal created. Re-verify before applying; catalog exposure is only observable after apply and remains point-in-time. Nothing is applied automatically.", false);
+  } catch {
+    ingestionNotice("Proposal outcome may be unknown. Inspect proposals before retrying; no retry was sent.", true);
+  }
+}
+
+async function verifyIngestionProposal() {
+  if (!ingestionProposal) return;
+  try {
+    const result = await pairingRequest(`/admin/api/v1/management/creation/proposals/${encodeURIComponent(ingestionProposal.id)}/verify`, "POST");
+    ingestionNotice(`Re-verified. Validation ${result.validation || "unknown"}; artifact revision unchanged.`, false);
+  } catch {
+    ingestionNotice("Verification failed; the proposal may no longer match. No retry was sent.", true);
+  }
+}
+
+async function checkIngestionCatalog() {
+  if (!ingestionProposal) return;
+  const backendID = byId("ingestion-backend").value.trim();
+  if (!backendID) {
+    ingestionNotice("A backend ID is required for the catalog check.", true);
+    return;
+  }
+  try {
+    const result = await pairingRequest(`/admin/api/v1/management/creation/proposals/${encodeURIComponent(ingestionProposal.id)}/catalog`, "POST", { backend_id: backendID });
+    byId("ingestion-catalog-state").textContent = `Catalog ${result.catalog} at ${new Date(result.observed_at).toLocaleString()}; public model ID ${result.public_model_id}. Upstream freshness, backend relation, loadability, loaded state, and effective settings are unknown.`;
+    const link = byId("ingestion-benchmark-link");
+    if (result.catalog === "listed_when_checked" && result.public_model_id) {
+      link.href = `/benchmark/#model=${encodeURIComponent(result.public_model_id)}`;
+      link.hidden = false;
+    } else {
+      link.href = "";
+      link.hidden = true;
+    }
+    ingestionNotice("Post-apply catalog exposure checked at the moment of the request; this is point-in-time evidence, not readiness or activation.", false);
+  } catch {
+    byId("ingestion-catalog-state").textContent = "Catalog check unavailable or unresolved. No retry was sent.";
+    ingestionNotice("Catalog check failed. Inspect before retrying; no retry was sent.", true);
+  }
+}
+
+async function applyIngestionProposal() {
+  if (!ingestionProposal) return;
+  if (!byId("ingestion-ack-review").checked || !byId("ingestion-ack-disruption").checked || !byId("ingestion-ack-exclusive").checked) {
+    ingestionNotice("All three apply acknowledgments are required.", true);
+    return;
+  }
+  byId("ingestion-apply").disabled = true;
+  try {
+    const result = await pairingRequest(`/admin/api/v1/management/creation/proposals/${encodeURIComponent(ingestionProposal.id)}/apply`, "POST", {
+      acknowledge_review: true, acknowledge_disruption: true, acknowledge_exclusive_window: true,
+    });
+    if (result.status === "written") {
+      ingestionNotice(`Applied (durability ${result.durability || "unknown"}). This is not proof of runtime effectiveness.`, false);
+      if (result.backup_id) {
+        byId("ingestion-backup").value = result.backup_id;
+        byId("ingestion-rollback-panel").hidden = false;
+      }
+    } else {
+      ingestionNotice(`Apply outcome: ${result.status}. Inspect before any retry; no retry was sent.`, true);
+    }
+  } catch {
+    ingestionNotice("Apply outcome may be unknown. Inspect the proposal and backups before any retry; no retry was sent.", true);
+  }
+}
+
+async function rollbackIngestion() {
+  const backupID = byId("ingestion-backup").value.trim();
+  if (!backupID) {
+    ingestionNotice("A backup ID is required.", true);
+    return;
+  }
+  if (!byId("ingestion-rb-review").checked || !byId("ingestion-rb-disruption").checked || !byId("ingestion-rb-exclusive").checked) {
+    ingestionNotice("All three rollback acknowledgments are required.", true);
+    return;
+  }
+  byId("ingestion-rollback").disabled = true;
+  try {
+    const result = await pairingRequest(`/admin/api/v1/management/creation/backups/${encodeURIComponent(backupID)}/rollback`, "POST", {
+      acknowledge_review: true, acknowledge_disruption: true, acknowledge_exclusive_window: true,
+    });
+    if (result.status === "written") {
+      ingestionNotice("Rolled back. Inspect the configuration to confirm the restore.", false);
+    } else {
+      ingestionNotice(`Rollback outcome: ${result.status}. Inspect before any retry; no retry was sent.`, true);
+    }
+  } catch {
+    ingestionNotice("Rollback outcome may be unknown. Inspect before any retry; no retry was sent.", true);
+  }
 }
 
 function remoteSettingsNotice(message, isError = false) {
@@ -939,4 +1688,22 @@ byId("remote-create-proposal").addEventListener("click", () => receiveRemoteProp
 byId("remote-recover-proposal").addEventListener("click", () => receiveRemoteProposal(true));
 byId("remote-apply").addEventListener("click", applyRemoteProposal);
 byId("remote-check-operation").addEventListener("click", checkRemoteOperation);
+byId("ab-load").addEventListener("click", loadABWorkflows);
+byId("ab-create-form").addEventListener("submit", createABWorkflow);
+byId("ab-propose-form").addEventListener("submit", proposeABSettings);
+byId("ab-apply").addEventListener("click", applyABWorkflow);
+byId("ab-confirm").addEventListener("click", confirmABWorkflow);
+byId("ab-measure").addEventListener("click", measureABWorkflow);
+byId("ab-restore").addEventListener("click", restoreABWorkflow);
+byId("ab-cancel").addEventListener("click", cancelABWorkflow);
+byId("ingestion-load-records").addEventListener("click", loadIngestionRecords);
+byId("ingestion-start-form").addEventListener("submit", startIngestionJob);
+byId("ingestion-refresh-job").addEventListener("click", refreshIngestionJob);
+byId("ingestion-cancel-job").addEventListener("click", cancelIngestionJob);
+byId("ingestion-preview-form").addEventListener("submit", previewIngestion);
+byId("ingestion-create-proposal").addEventListener("click", createIngestionProposal);
+byId("ingestion-verify-proposal").addEventListener("click", verifyIngestionProposal);
+byId("ingestion-check-catalog").addEventListener("click", checkIngestionCatalog);
+byId("ingestion-apply").addEventListener("click", applyIngestionProposal);
+byId("ingestion-rollback").addEventListener("click", rollbackIngestion);
 await refreshDashboard();

@@ -132,7 +132,7 @@ func WriteComparison(directory string, report ComparisonReport) (string, error) 
 	if report.SchemaVersion != SchemaVersion ||
 		!runIDPattern.MatchString(report.BaselineRunID) ||
 		!runIDPattern.MatchString(report.CandidateRunID) ||
-		len(report.Workloads) != len(syntheticWorkloads) {
+		!validComparisonWorkloadCount(report) {
 		return "", errors.New("invalid benchmark comparison")
 	}
 	data, err := json.MarshalIndent(report, "", "  ")
@@ -147,6 +147,13 @@ func WriteComparison(directory string, report ComparisonReport) (string, error) 
 		return "", err
 	}
 	return filepath.Join(directory, name), nil
+}
+
+// validComparisonWorkloadCount checks the comparison workload count against
+// the workload count of the report's declared mode.
+func validComparisonWorkloadCount(report ComparisonReport) bool {
+	specs := RequestedConfiguration{WorkloadMode: report.WorkloadMode}.workloadSpecs()
+	return specs != nil && len(report.Workloads) == len(specs)
 }
 
 func writeNewReport(directory, name string, data []byte) error {

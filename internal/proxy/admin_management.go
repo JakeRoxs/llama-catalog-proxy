@@ -7,6 +7,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"strings"
 
 	"github.com/JakeRoxs/llama-catalog-proxy/internal/identity"
 	"github.com/JakeRoxs/llama-catalog-proxy/internal/modelconfig"
@@ -51,6 +52,22 @@ func (r *Reloader) serveAdminManagement(w http.ResponseWriter, req *http.Request
 		r.adminForwardApply(w, req, state)
 	case req.URL.Path == adminManagementPath+"/operations" && req.Method == http.MethodGet:
 		r.adminForwardOperation(w, req, state)
+	case req.URL.Path == adminManagementPath+"/ab/workflows" && req.Method == http.MethodGet:
+		r.serveABWorkflowList(w, req, state)
+	case req.URL.Path == adminManagementPath+"/ab/workflows" && req.Method == http.MethodPost:
+		r.createABWorkflow(w, req, state)
+	case strings.HasPrefix(req.URL.Path, adminManagementPath+"/ab/workflows/") && req.Method == http.MethodPost:
+		r.serveABWorkflowAction(w, req, state)
+	case strings.HasPrefix(req.URL.Path, adminManagementPath+"/ingestion/"):
+		r.adminServeIngestion(w, req, state)
+	case req.URL.Path == adminManagementPath+"/creation/preview":
+		r.adminServeCreationPreview(w, req, state)
+	case req.URL.Path == adminManagementPath+"/creation/proposal":
+		r.adminServeCreationProposal(w, req, state)
+	case strings.HasPrefix(req.URL.Path, adminManagementPath+"/creation/proposals/"):
+		r.adminServeCreationProposalAction(w, req, state)
+	case strings.HasPrefix(req.URL.Path, adminManagementPath+"/creation/backups/"):
+		r.adminServeCreationRollback(w, req, state)
 	default:
 		http.NotFound(w, req)
 	}

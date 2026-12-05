@@ -119,7 +119,14 @@ func validProposal(p Proposal) bool {
 	if !addRequestedNumber(requested, "context", p.Settings.ContextSize, 0) ||
 		!addRequestedNumber(requested, "fit_context", p.Settings.FitContext, 0) ||
 		!addRequestedNumber(requested, "fit_target", p.Settings.FitTarget, 0) ||
-		!addRequestedNumber(requested, "cache_ram", p.Settings.CacheRAM, -1) {
+		!addRequestedNumber(requested, "cache_ram", p.Settings.CacheRAM, -1) ||
+		!addRequestedBatch(requested, "batch", p.Settings.Batch) ||
+		!addRequestedBatch(requested, "ubatch", p.Settings.Ubatch) ||
+		!addRequestedParallel(requested, p.Settings.Parallel) ||
+		!addRequestedFlashAttn(requested, p.Settings.FlashAttn) ||
+		!addRequestedCacheType(requested, "cache_type_k", p.Settings.CacheTypeK) ||
+		!addRequestedCacheType(requested, "cache_type_v", p.Settings.CacheTypeV) ||
+		!addRequestedGPUOffload(requested, p.Settings.GPUOffload) {
 		return false
 	}
 	if p.Settings.Fit != nil {
@@ -150,6 +157,72 @@ func addRequestedNumber(requested map[string]string, name string, value *int32, 
 		return true
 	}
 	if *value < minimum {
+		return false
+	}
+	requested[name] = strconv.FormatInt(int64(*value), 10)
+	return true
+}
+
+// addRequestedParallel records a parallel slot count of -1 (auto) or a
+// positive count, returning false for 0 or values below -1.
+func addRequestedParallel(requested map[string]string, value *int32) bool {
+	if value == nil {
+		return true
+	}
+	if *value != -1 && *value < 1 {
+		return false
+	}
+	requested["parallel"] = strconv.FormatInt(int64(*value), 10)
+	return true
+}
+
+// addRequestedFlashAttn records a flash attention mode within the supported
+// on/off/auto enum, returning false for any other value.
+func addRequestedFlashAttn(requested map[string]string, value *string) bool {
+	if value == nil {
+		return true
+	}
+	if !validFlashAttnValue(*value) {
+		return false
+	}
+	requested["flash_attn"] = *value
+	return true
+}
+
+// addRequestedCacheType records a cache quantization type within the supported
+// enum, returning false for any other value.
+func addRequestedCacheType(requested map[string]string, name string, value *string) bool {
+	if value == nil {
+		return true
+	}
+	if !validCacheTypeValue(*value) {
+		return false
+	}
+	requested[name] = *value
+	return true
+}
+
+// addRequestedGPUOffload records a GPU offload spelling of auto, all, or an
+// integer layer count of at least -1, returning false for any other value.
+func addRequestedGPUOffload(requested map[string]string, value *string) bool {
+	if value == nil {
+		return true
+	}
+	if !validGPUOffloadValue(*value) {
+		return false
+	}
+	requested["gpu_layers"] = *value
+	return true
+}
+
+// addRequestedBatch records a batch or ubatch value within the catalog policy
+// range 1..4096, returning false when the value is out of range. A nil value
+// is accepted and not recorded.
+func addRequestedBatch(requested map[string]string, name string, value *int32) bool {
+	if value == nil {
+		return true
+	}
+	if *value < batchSettingMin || *value > batchSettingMax {
 		return false
 	}
 	requested[name] = strconv.FormatInt(int64(*value), 10)

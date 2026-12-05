@@ -80,6 +80,7 @@ function displayRun(record) {
   const workloads = record.workloads || [];
   content.replaceChildren();
   paragraph(content, `Status: ${record.status} · ${record.requested.backend} / ${record.requested.model}`);
+  paragraph(content, `Requested mode: ${record.requested.workload_mode == null ? "unknown" : String(record.requested.workload_mode)}`);
   paragraph(content, "Requested settings are not proof of effective runtime settings.");
   heading(content, "Workload results");
   renderWorkloadResults(content, workloads, record);
@@ -87,6 +88,9 @@ function displayRun(record) {
   heading(content, "Sample evidence");
   paragraph(content, "Elapsed time is measured by the benchmark client around each request sequence. Missing proxy observations are unknown.");
   renderSampleEvidence(content, workloads);
+  heading(content, "Proxy observations (response-reported)");
+  paragraph(content, "Cached tokens and engine timings are reported by the backend for the exact proxy request observation. Prefill/decode rates are derived from backend-reported token counts and durations. Declared cache state is not independently verified. Absent evidence is labeled unknown.");
+  renderProxyObservations(content, workloads);
   heading(content, "Limitations");
   renderLimitations(content, record.limitations || []);
 }
@@ -130,6 +134,52 @@ function renderLimitations(content, limitations) {
 
 function formatMetric(value) {
   return typeof value === "number" && Number.isFinite(value) ? value.toFixed(2) : "unknown";
+}
+
+function formatInt(value) {
+  return typeof value === "number" && Number.isFinite(value) && Number.isInteger(value) ? String(value) : "unknown";
+}
+
+function derivedRate(tokens, milliseconds) {
+  if (typeof tokens !== "number" || typeof milliseconds !== "number" || !Number.isFinite(tokens) || !Number.isFinite(milliseconds) || tokens < 0 || milliseconds <= 0) return "unknown";
+  return ((tokens * 1000) / milliseconds).toFixed(2);
+}
+
+function renderProxyObservations(content, workloads) {
+  const body = table(content, ["Workload", "Iteration", "Status", "Cached tokens", "Prompt N", "Predicted N", "Prompt ms", "Predicted ms", "Prefill tok/s", "Decode tok/s"]);
+  let rows = 0;
+  for (const workload of workloads) {
+    for (const sample of workload.samples || []) {
+      const requests = sample.requests || [];
+      if (requests.length === 0) {
+        const row = document.createElement("tr");
+        cell(row, workload.name);
+        cell(row, sample.iteration);
+        cell(row, sample.status);
+        for (let index = 0; index < 7; index++) cell(row, "unknown");
+        body.appendChild(row);
+        rows++;
+        continue;
+      }
+      for (const request of requests) {
+        const observation = request.proxy_observation || null;
+        const row = document.createElement("tr");
+        cell(row, workload.name);
+        cell(row, sample.iteration);
+        cell(row, sample.status);
+        cell(row, observation ? formatInt(observation.cached_tokens) : "unknown");
+        cell(row, observation ? formatInt(observation.prompt_n) : "unknown");
+        cell(row, observation ? formatInt(observation.predicted_n) : "unknown");
+        cell(row, observation ? formatMetric(observation.prompt_ms) : "unknown");
+        cell(row, observation ? formatMetric(observation.predicted_ms) : "unknown");
+        cell(row, observation ? derivedRate(observation.prompt_n, observation.prompt_ms) : "unknown");
+        cell(row, observation ? derivedRate(observation.predicted_n, observation.predicted_ms) : "unknown");
+        body.appendChild(row);
+        rows++;
+      }
+    }
+  }
+  if (rows === 0) paragraph(content, "No request evidence was recorded.");
 }
 
 function displayComparison(report) {
@@ -300,6 +350,48 @@ async function refreshJob() {
   }
 }
 
+// Parses an optional URL fragment of the form `#model=<encoded public model ID>`
+// (never sent to the server). Unknown keys are ignored; a duplicate `model` key,
+// malformed percent-encoding, an empty value, or a value longer than the input
+// maxlength is rejected. Returns "" when nothing usable is present.
+function parseModelFromFragment(hash) {
+  if (typeof hash !== "string" || !hash.startsWith("#")) return "";
+  const body = hash.slice(1);
+  if (!body) return "";
+  let value = null;
+  for (const part of body.split("&")) {
+    if (!part) continue;
+    const separator = part.indexOf("=");
+    const key = separator === -1 ? part : part.slice(0, separator);
+    if (key !== "model") continue;
+    if (value !== null) return "";
+    let decoded;
+    try {
+      decoded = decodeURIComponent(separator === -1 ? "" : part.slice(separator + 1));
+    } catch {
+      return "";
+    }
+    value = decoded;
+  }
+  if (!value || value.length > 256) return "";
+  return value;
+}
+
+function applyModelPreselection() {
+  const model = parseModelFromFragment(window.location?.hash);
+  if (!model) return;
+  byId("model").value = model;
+  message("Model pre-selected from a catalog link. Select the backend and give explicit consent; catalog presence is not readiness or effective activation.");
+}
+applyModelPreselection();
+
+function updateRetrievalControlsVisibility() {
+  const retrieval = byId("workload-mode").value === "retrieval";
+  byId("retrieval-controls").hidden = !retrieval;
+}
+byId("workload-mode").addEventListener("change", updateRetrievalControlsVisibility);
+updateRetrievalControlsVisibility();
+
 byId("unlock-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   if (!window.isSecureContext) return;
@@ -329,19 +421,38 @@ byId("run-form").addEventListener("submit", async (event) => {
   if (!byId("consent").checked) return;
   byId("start").disabled = true;
   try {
-    const job = await api("/jobs", { method: "POST", body: {
+    const mode = byId("workload-mode").value || "standard";
+    const body = {
       backend: byId("backend").value, model: byId("model").value,
       repetitions: Number(byId("repetitions").value), max_output_tokens: Number(byId("max-output").value),
       temperature: Number(byId("temperature").value), top_p: Number(byId("top-p").value),
       time_budget_seconds: Number(byId("time-budget").value), token_budget: Number(byId("token-budget").value),
-      cache_state: byId("cache-state").value, allow_interference: true,
-    } });
+      cache_state: byId("cache-state").value, workload_mode: mode, allow_interference: true,
+    };
+    if (mode === "retrieval") {
+      const target = Number(byId("prompt-target-tokens").value);
+      const position = Number(byId("needle-position").value);
+      const seed = Number(byId("seed").value);
+      const corpus = byId("corpus-style").value;
+      if (!Number.isInteger(target) || target < 256 || target > 32768) throw new Error("Prompt target tokens must be an integer between 256 and 32768.");
+      if (!Number.isFinite(position) || position < 0 || position > 1) throw new Error("Needle position must be between 0 and 1.");
+      if (!Number.isInteger(seed) || seed < 0 || seed > 999999999) throw new Error("Seed must be an integer between 0 and 999999999.");
+      if (!["repetitive", "technical", "code", "mixed"].includes(corpus)) throw new Error("Corpus style is not recognized.");
+      body.prompt_target_tokens = target;
+      body.needle_position = position;
+      body.corpus_style = corpus;
+      body.seed = seed;
+    }
+    const job = await api("/jobs", { method: "POST", body });
     currentJob = job.id;
     byId("consent").checked = false;
     message("Run accepted. Readiness is checked before any inference request.");
     await refreshJob();
   } catch (error) {
-    message(`${error.message} The outcome may be unknown; refresh job status before considering a retry.`);
+    byId("start").disabled = false;
+    message(error.status === undefined
+      ? error.message
+      : `${error.message} The outcome may be unknown; refresh job status before considering a retry.`);
   }
 });
 

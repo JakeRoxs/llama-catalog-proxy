@@ -193,7 +193,7 @@ func parseIngestionRoute(w http.ResponseWriter, req *http.Request) (ingestionRou
 
 func (r *Reloader) serveIngestion(w http.ResponseWriter, req *http.Request, state *reloaderState) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	if req.URL.RawQuery != "" || req.URL.ForceQuery || !sameIngestionOrigin(req) {
+	if req.URL.RawQuery != "" || req.URL.ForceQuery || !sameIngestionOrigin(req, false) {
 		http.Error(w, "invalid request origin or query", http.StatusForbidden)
 		return
 	}
@@ -387,7 +387,12 @@ func (r *Reloader) serveIngestionRecords(w http.ResponseWriter, req *http.Reques
 	writeJSON(r.logger, w, http.StatusOK, result.record)
 }
 
-func sameIngestionOrigin(req *http.Request) bool {
+// sameIngestionOrigin validates a single same-origin Origin header. The
+// allowHTTP parameter accepts plaintext http origins in addition to https;
+// machine-management callers pass false so those routes stay HTTPS-only,
+// while the administrator UI adapters pass the management_ui
+// allow_http_origin opt-in.
+func sameIngestionOrigin(req *http.Request, allowHTTP bool) bool {
 	origins := req.Header.Values("Origin")
 	if len(origins) == 0 {
 		return true
@@ -396,12 +401,43 @@ func sameIngestionOrigin(req *http.Request) bool {
 		return false
 	}
 	origin, err := url.Parse(origins[0])
-	return err == nil && origin.Scheme == "https" && origin.Host == req.Host &&
+	if err != nil {
+		return false
+	}
+	if origin.Scheme != "https" && !(allowHTTP && origin.Scheme == "http") {
+		return false
+	}
+	return origin.Host == req.Host &&
 		origin.User == nil && origin.Path == "" && origin.RawQuery == "" && !origin.ForceQuery &&
 		origin.Fragment == "" && !strings.Contains(origins[0], "#")
 }
 
-func (r *Reloader) startIngestionJob(w http.ResponseWriter, req *http.Request, state *reloaderState) {
+// ingestionJobStartInput is the decoded and policy-validated ingestion job
+// start request. It carries only the fields the job manager consumes; the raw
+// request body is never retained.
+type ingestionJobStartInput struct {
+	source                     ingestion.Source
+	allowDownload              bool
+	adoptExisting              bool
+	allowAdoption              bool
+	replaceExisting            bool
+	allowReplacement           bool
+	acknowledgeExclusiveWindow bool
+}
+
+// Sentinel errors for the ingestion job start preconditions. The management
+// listener and the admin adapter share the exact HTTP dispositions via
+// writeIngestionJobStartError.
+var (
+	errIngestionJobStateUnavailable     = errors.New(ingestionManagementConfigChangedOrServiceStoppedMsg)
+	errIngestionJobDirectoryUnavailable = errors.New("ingestion directory unavailable or unsafe")
+)
+
+// decodeIngestionJobStart decodes the management job start body and enforces
+// the exact existing-file policy rules and source validation. It returns the
+// decoded input and a non-empty message when the request is invalid; the
+// caller writes the 400 response with that message.
+func decodeIngestionJobStart(req *http.Request) (ingestionJobStartInput, string) {
 	var input struct {
 		Source struct {
 			URL        string `json:"url"`
@@ -417,8 +453,7 @@ func (r *Reloader) startIngestionJob(w http.ResponseWriter, req *http.Request, s
 		AcknowledgeExclusiveWindow  bool   `json:"acknowledge_exclusive_window"`
 	}
 	if err := decodeBenchmarkJSON(req, &input); err != nil {
-		http.Error(w, "invalid JSON request", http.StatusBadRequest)
-		return
+		return ingestionJobStartInput{}, "invalid JSON request"
 	}
 	var source ingestion.Source
 	var err error
@@ -426,26 +461,22 @@ func (r *Reloader) startIngestionJob(w http.ResponseWriter, req *http.Request, s
 	case "reject":
 		if !input.AllowDownload || input.AllowAdoption || input.AcknowledgeUnverifiedSource ||
 			input.AllowReplacement || input.AcknowledgeExclusiveWindow {
-			http.Error(w, "download authorization and reject-existing policy are required", http.StatusBadRequest)
-			return
+			return ingestionJobStartInput{}, "download authorization and reject-existing policy are required"
 		}
 	case "replace":
 		if !input.AllowDownload || !input.AllowReplacement || !input.AcknowledgeExclusiveWindow ||
 			input.AllowAdoption || input.AcknowledgeUnverifiedSource {
-			http.Error(w, "download, replacement, and exclusive-window authorization are required", http.StatusBadRequest)
-			return
+			return ingestionJobStartInput{}, "download, replacement, and exclusive-window authorization are required"
 		}
 	case "adopt":
 		if !input.AllowAdoption || !input.AcknowledgeUnverifiedSource || input.AllowDownload ||
 			input.AllowReplacement || input.AcknowledgeExclusiveWindow || input.Source.URL != "" ||
 			input.Source.Repository != "" || input.Source.Revision != "" {
-			http.Error(w, "adoption and unverified-source acknowledgment are required", http.StatusBadRequest)
-			return
+			return ingestionJobStartInput{}, "adoption and unverified-source acknowledgment are required"
 		}
 		source, err = ingestion.LocalSource(input.Source.Filename)
 	default:
-		http.Error(w, "an explicit existing-file policy is required", http.StatusBadRequest)
-		return
+		return ingestionJobStartInput{}, "an explicit existing-file policy is required"
 	}
 	if input.ExistingFile != "adopt" {
 		source, err = ingestion.ParseSource(ingestion.SourceInput{
@@ -454,51 +485,77 @@ func (r *Reloader) startIngestionJob(w http.ResponseWriter, req *http.Request, s
 		})
 	}
 	if err != nil {
-		http.Error(w, "invalid or unsupported ingestion source", http.StatusBadRequest)
-		return
+		return ingestionJobStartInput{}, "invalid or unsupported ingestion source"
 	}
+	return ingestionJobStartInput{
+		source: source, allowDownload: input.AllowDownload,
+		adoptExisting: input.ExistingFile == "adopt", allowAdoption: input.AllowAdoption,
+		replaceExisting: input.ExistingFile == "replace", allowReplacement: input.AllowReplacement,
+		acknowledgeExclusiveWindow: input.AcknowledgeExclusiveWindow,
+	}, ""
+}
+
+// beginIngestionJob validates the ingestion directories under the lifecycle
+// lock and starts the job. The caller maps the returned error to its HTTP
+// response with writeIngestionJobStartError.
+func (r *Reloader) beginIngestionJob(state *reloaderState, input ingestionJobStartInput) (ingestion.JobStatus, error) {
 	r.lifecycleMu.Lock()
+	defer r.lifecycleMu.Unlock()
 	if r.stopped || r.state.Load() != state {
-		r.lifecycleMu.Unlock()
-		http.Error(w, ingestionManagementConfigChangedOrServiceStoppedMsg, http.StatusServiceUnavailable)
-		return
+		return ingestion.JobStatus{}, errIngestionJobStateUnavailable
 	}
 	var benchmark *config.BenchmarkConfig
 	if r.benchmark != nil {
 		benchmark = &r.benchmark.config
 	}
 	if err := validateIngestionDirectories(state.management, benchmark); err != nil {
-		r.lifecycleMu.Unlock()
 		r.logger.Warn("ingestion directory validation failed", "error", err)
+		return ingestion.JobStatus{}, errIngestionJobDirectoryUnavailable
+	}
+	return r.ingestion.jobs.Start(ingestion.StageOptions{
+		Directory: r.ingestion.config.Directory, Source: input.source, MaxBytes: r.ingestion.config.MaxBytes,
+		MaxDirectoryBytes: r.ingestion.config.MaxDirectoryBytes, MinFreeBytes: r.ingestion.config.MinFreeBytes,
+		FileMode: r.ingestion.mode, AllowDownload: input.allowDownload,
+		AdoptExisting: input.adoptExisting, AllowAdoption: input.allowAdoption,
+		ReplaceExisting: input.replaceExisting, AllowReplacement: input.allowReplacement,
+		AcknowledgeExclusiveWindow: input.acknowledgeExclusiveWindow,
+	}, r.ingestion.duration)
+}
+
+// writeIngestionJobStartError maps an ingestion job start error to the exact
+// HTTP response used by both the management listener and the admin adapter.
+func writeIngestionJobStartError(w http.ResponseWriter, logger *slog.Logger, err error) {
+	switch {
+	case errors.Is(err, errIngestionJobStateUnavailable):
+		http.Error(w, ingestionManagementConfigChangedOrServiceStoppedMsg, http.StatusServiceUnavailable)
+	case errors.Is(err, errIngestionJobDirectoryUnavailable):
 		http.Error(w, "ingestion directory unavailable or unsafe", http.StatusServiceUnavailable)
+	case errors.Is(err, ingestion.ErrJobActive):
+		http.Error(w, "ingestion job already active", http.StatusConflict)
+	case errors.Is(err, ingestion.ErrRecordReview), errors.Is(err, ingestion.ErrRecordStoreFull):
+		http.Error(w, "ingestion records require review or retention cleanup", http.StatusConflict)
+	case errors.Is(err, ingestion.ErrJobStopped):
+		http.Error(w, "ingestion service stopped", http.StatusServiceUnavailable)
+	case errors.Is(err, ingestion.ErrRecordStore):
+		logger.Warn("ingestion record store unavailable", "error", err)
+		http.Error(w, ingestionRecordsUnavailableMsg, http.StatusServiceUnavailable)
+	case errors.Is(err, ingestion.ErrStageInvalid):
+		http.Error(w, "invalid ingestion request", http.StatusBadRequest)
+	default:
+		logger.Error("ingestion job could not start", "error", err)
+		http.Error(w, "ingestion job could not start", http.StatusInternalServerError)
+	}
+}
+
+func (r *Reloader) startIngestionJob(w http.ResponseWriter, req *http.Request, state *reloaderState) {
+	input, message := decodeIngestionJobStart(req)
+	if message != "" {
+		http.Error(w, message, http.StatusBadRequest)
 		return
 	}
-	job, err := r.ingestion.jobs.Start(ingestion.StageOptions{
-		Directory: r.ingestion.config.Directory, Source: source, MaxBytes: r.ingestion.config.MaxBytes,
-		MaxDirectoryBytes: r.ingestion.config.MaxDirectoryBytes, MinFreeBytes: r.ingestion.config.MinFreeBytes,
-		FileMode: r.ingestion.mode, AllowDownload: input.AllowDownload,
-		AdoptExisting: input.ExistingFile == "adopt", AllowAdoption: input.AllowAdoption,
-		ReplaceExisting: input.ExistingFile == "replace", AllowReplacement: input.AllowReplacement,
-		AcknowledgeExclusiveWindow: input.AcknowledgeExclusiveWindow,
-	}, r.ingestion.duration)
-	r.lifecycleMu.Unlock()
+	job, err := r.beginIngestionJob(state, input)
 	if err != nil {
-		switch {
-		case errors.Is(err, ingestion.ErrJobActive):
-			http.Error(w, "ingestion job already active", http.StatusConflict)
-		case errors.Is(err, ingestion.ErrRecordReview), errors.Is(err, ingestion.ErrRecordStoreFull):
-			http.Error(w, "ingestion records require review or retention cleanup", http.StatusConflict)
-		case errors.Is(err, ingestion.ErrJobStopped):
-			http.Error(w, "ingestion service stopped", http.StatusServiceUnavailable)
-		case errors.Is(err, ingestion.ErrRecordStore):
-			r.logger.Warn("ingestion record store unavailable", "error", err)
-			http.Error(w, ingestionRecordsUnavailableMsg, http.StatusServiceUnavailable)
-		case errors.Is(err, ingestion.ErrStageInvalid):
-			http.Error(w, "invalid ingestion request", http.StatusBadRequest)
-		default:
-			r.logger.Error("ingestion job could not start", "error", err)
-			http.Error(w, "ingestion job could not start", http.StatusInternalServerError)
-		}
+		writeIngestionJobStartError(w, r.logger, err)
 		return
 	}
 	writeJSON(r.logger, w, http.StatusAccepted, job)

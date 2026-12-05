@@ -10,13 +10,29 @@ import (
 
 const maxCommandBytes = 32 << 10
 
+// Catalog policy bounds for batch settings. Upstream llama.cpp enforces no
+// range for --batch-size or --ubatch-size; these bounds are catalog policy,
+// not upstream guarantees. Parallel accepts -1 (auto) or a positive slot
+// count; upstream rejects 0.
+const (
+	batchSettingMin int32 = 1
+	batchSettingMax int32 = 4096
+)
+
 // CommandSettings contains only supported llama-server options. Nil leaves an option unchanged.
 type CommandSettings struct {
-	ContextSize *int32 `json:"context_size,omitempty"`
-	Fit         *bool  `json:"fit,omitempty"`
-	FitContext  *int32 `json:"fit_context,omitempty"`
-	FitTarget   *int32 `json:"fit_target,omitempty"`
-	CacheRAM    *int32 `json:"cache_ram,omitempty"`
+	ContextSize *int32  `json:"context_size,omitempty"`
+	Fit         *bool   `json:"fit,omitempty"`
+	FitContext  *int32  `json:"fit_context,omitempty"`
+	FitTarget   *int32  `json:"fit_target,omitempty"`
+	CacheRAM    *int32  `json:"cache_ram,omitempty"`
+	Batch       *int32  `json:"batch,omitempty"`
+	Ubatch      *int32  `json:"ubatch,omitempty"`
+	Parallel    *int32  `json:"parallel,omitempty"`
+	FlashAttn   *string `json:"flash_attn,omitempty"`
+	CacheTypeK  *string `json:"cache_type_k,omitempty"`
+	CacheTypeV  *string `json:"cache_type_v,omitempty"`
+	GPUOffload  *string `json:"gpu_offload,omitempty"`
 }
 
 // SettingChange contains only the edited option and its typed, non-secret values.
@@ -56,15 +72,22 @@ type parseStepResult struct {
 	err    error
 }
 
+// Short aliases mirror upstream llama.cpp common/arg.cpp registrations exactly:
+// -np (--parallel, arg.cpp:2534 and :2545), -fa (--flash-attn, arg.cpp:1744),
+// -ctk (--cache-type-k, arg.cpp:2427), -ctv (--cache-type-v, arg.cpp:2440).
 var commandOptions = map[string]commandOption{
 	"-c": {"context", true}, "--ctx-size": {"context", true},
 	"-fit": {"fit", true}, "--fit": {"fit", true},
 	"-fitc": {"fit_context", true}, "--fit-ctx": {"fit_context", true},
 	"-fitt": {"fit_target", true}, "--fit-target": {"fit_target", true},
 	"-cram": {"cache_ram", true}, "--cache-ram": {"cache_ram", true},
+	"-b": {"batch", true}, "--batch-size": {"batch", true},
+	"-ub": {"ubatch", true}, "--ubatch-size": {"ubatch", true},
 	"--port": {"port", true}, "--host": {"host", true},
-	"--parallel": {"parallel", true}, "--flash-attn": {"flash_attn", true},
-	"--cache-type-k": {"cache_type_k", true}, "--cache-type-v": {"cache_type_v", true},
+	"-np": {"parallel", true}, "--parallel": {"parallel", true},
+	"-fa": {"flash_attn", true}, "--flash-attn": {"flash_attn", true},
+	"-ctk": {"cache_type_k", true}, "--cache-type-k": {"cache_type_k", true},
+	"-ctv": {"cache_type_v", true}, "--cache-type-v": {"cache_type_v", true},
 	"-lv": {"log_level", true}, "-m": {"model", true}, "--model": {"model", true},
 	"-ngl": {"gpu_layers", true}, "--gpu-layers": {"gpu_layers", true}, "--n-gpu-layers": {"gpu_layers", true},
 	"--reasoning-preserve": {"reasoning_preserve", false},
@@ -137,7 +160,100 @@ func requestedSettings(settings CommandSettings) (map[string]string, error) {
 	if err := requestedNumericSetting(requested, "cache_ram", settings.CacheRAM, -1, "cache RAM must be at least -1"); err != nil {
 		return nil, err
 	}
+	if err := requestedBatchSetting(requested, "batch", settings.Batch); err != nil {
+		return nil, err
+	}
+	if err := requestedBatchSetting(requested, "ubatch", settings.Ubatch); err != nil {
+		return nil, err
+	}
+	if err := requestedParallelSetting(requested, settings.Parallel); err != nil {
+		return nil, err
+	}
+	if err := requestedEnumSetting(requested, "flash_attn", settings.FlashAttn, validFlashAttnValue,
+		"flash attention must be on, off, or auto"); err != nil {
+		return nil, err
+	}
+	if err := requestedEnumSetting(requested, "cache_type_k", settings.CacheTypeK, validCacheTypeValue,
+		"unsupported cache type"); err != nil {
+		return nil, err
+	}
+	if err := requestedEnumSetting(requested, "cache_type_v", settings.CacheTypeV, validCacheTypeValue,
+		"unsupported cache type"); err != nil {
+		return nil, err
+	}
+	if err := requestedEnumSetting(requested, "gpu_layers", settings.GPUOffload, validGPUOffloadValue,
+		"unsupported GPU offload setting"); err != nil {
+		return nil, err
+	}
 	return requested, nil
+}
+
+// requestedEnumSetting records a string setting whose value must be one of
+// the exact, case-sensitive members accepted by valid.
+func requestedEnumSetting(requested map[string]string, key string, value *string, valid func(string) bool, errMsg string) error {
+	if value == nil {
+		return nil
+	}
+	if !valid(*value) {
+		return errors.New(errMsg)
+	}
+	requested[key] = *value
+	return nil
+}
+
+// validFlashAttnValue reports whether value is one of the supported
+// --flash-attn modes, matched exactly and case-sensitively.
+func validFlashAttnValue(value string) bool {
+	return value == "on" || value == "off" || value == "auto"
+}
+
+// validCacheTypeValue reports whether value is one of the supported
+// --cache-type-k/--cache-type-v quantization types, matched exactly and
+// case-sensitively.
+func validCacheTypeValue(value string) bool {
+	switch value {
+	case "f32", "f16", "bf16", "q8_0", "q4_0", "q4_1", "iq4_nl", "q5_0", "q5_1":
+		return true
+	}
+	return false
+}
+
+// validGPUOffloadValue reports whether value is a supported GPU offload
+// spelling: the symbolic auto or all, or an integer layer count of at least
+// -1. Symbols are never coerced to integers.
+func validGPUOffloadValue(value string) bool {
+	if value == "auto" || value == "all" {
+		return true
+	}
+	n, err := strconv.ParseInt(value, 10, 32)
+	return err == nil && n >= -1
+}
+
+// requestedParallelSetting records a parallel slot count of -1 (auto) or a
+// positive count. Upstream rejects 0; 0 and values below -1 fail closed here.
+func requestedParallelSetting(requested map[string]string, value *int32) error {
+	if value == nil {
+		return nil
+	}
+	if *value != -1 && *value < 1 {
+		return errors.New("parallel must be -1 or at least 1")
+	}
+	requested["parallel"] = strconv.FormatInt(int64(*value), 10)
+	return nil
+}
+
+// requestedBatchSetting records a batch or ubatch value that satisfies the
+// catalog policy range 1..4096. Upstream enforces no range; out-of-range
+// values fail closed here.
+func requestedBatchSetting(requested map[string]string, key string, value *int32) error {
+	if value == nil {
+		return nil
+	}
+	if *value < batchSettingMin || *value > batchSettingMax {
+		return errors.New(key + " size must be between 1 and 4096")
+	}
+	requested[key] = strconv.FormatInt(int64(*value), 10)
+	return nil
 }
 
 func requestedNumericSetting(requested map[string]string, key string, value *int32, minValue int32, errMsg string) error {
@@ -281,7 +397,26 @@ func readCommandSettings(command string) (CommandSettings, error) {
 	var result CommandSettings
 	for _, option := range options {
 		switch option.name {
-		case "context", "fit_context", "fit_target", "cache_ram", "fit":
+		case "flash_attn", "cache_type_k", "cache_type_v":
+			if err := validateExistingSetting(option.name, option.value.text); err != nil {
+				return CommandSettings{}, err
+			}
+			value := option.value.text
+			switch option.name {
+			case "flash_attn":
+				result.FlashAttn = &value
+			case "cache_type_k":
+				result.CacheTypeK = &value
+			case "cache_type_v":
+				result.CacheTypeV = &value
+			}
+		case "gpu_layers":
+			if err := validateExistingSetting(option.name, option.value.text); err != nil {
+				return CommandSettings{}, err
+			}
+			value := option.value.text
+			result.GPUOffload = &value
+		case "context", "fit_context", "fit_target", "cache_ram", "fit", "batch", "ubatch", "parallel":
 			if err := validateExistingSetting(option.name, option.value.text); err != nil {
 				return CommandSettings{}, err
 			}
@@ -304,6 +439,12 @@ func readCommandSettings(command string) (CommandSettings, error) {
 				result.FitTarget = &value
 			case "cache_ram":
 				result.CacheRAM = &value
+			case "batch":
+				result.Batch = &value
+			case "ubatch":
+				result.Ubatch = &value
+			case "parallel":
+				result.Parallel = &value
 			}
 		}
 	}
@@ -331,9 +472,41 @@ func validateExistingSetting(name, value string) error {
 		}
 		return errors.New("unsupported existing fit setting")
 	}
+	if name == "flash_attn" {
+		if validFlashAttnValue(value) {
+			return nil
+		}
+		return errors.New("unsupported existing flash attention setting")
+	}
+	if name == "cache_type_k" || name == "cache_type_v" {
+		if validCacheTypeValue(value) {
+			return nil
+		}
+		return errors.New("unsupported existing cache type setting")
+	}
+	if name == "gpu_layers" {
+		if validGPUOffloadValue(value) {
+			return nil
+		}
+		return errors.New("unsupported existing GPU offload setting")
+	}
 	n, err := strconv.ParseInt(value, 10, 32)
-	if err != nil || n < 0 && !(name == "cache_ram" && n == -1) {
+	if err != nil {
 		return errors.New("unsupported existing numeric setting")
+	}
+	if name == "parallel" {
+		if n != -1 && n < 1 {
+			return errors.New("unsupported existing parallel setting")
+		}
+		return nil
+	}
+	if n < 0 && !(name == "cache_ram" && n == -1) {
+		return errors.New("unsupported existing numeric setting")
+	}
+	if name == "batch" || name == "ubatch" {
+		if n < int64(batchSettingMin) || n > int64(batchSettingMax) {
+			return errors.New("unsupported existing batch setting")
+		}
 	}
 	return nil
 }

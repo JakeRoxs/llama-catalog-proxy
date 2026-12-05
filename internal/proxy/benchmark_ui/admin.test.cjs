@@ -305,3 +305,920 @@ test("configure_models user reviews typed remote settings and inspects an operat
   assert.deepEqual(proposalRequest.settings, { context_size: 4096 });
   assert.equal(proposalRequest.target_id, "target-a");
 });
+
+// A/B workflow test harness: session with configure_models, overview/activity,
+// and a mutable workflow list served for the A/B route. POST actions are keyed
+// by the workflow action segment and answered from `actionResponses`.
+function abFetch(calls, session, workflows, actionResponses) {
+  return async (url, options = {}) => {
+    calls.push({ url, options });
+    if (url === "/admin/api/v1/session") return { ok: true, status: 200, json: async () => session };
+    if (url === "/admin/api/v1/overview") return { ok: true, status: 200, json: async () => ({ node_id: "node-a", updated_at: "2026-11-16T00:00:00Z", models: [], peers: [], request_summary_state: "not_configured" }) };
+    if (url === "/admin/api/v1/activity") return { ok: true, status: 200, json: async () => ({ state: "not_configured", events: [] }) };
+    if (url === "/admin/api/v1/management/ab/workflows") {
+      if (options.method === "POST") {
+        const response = actionResponses.create;
+        return { ok: response.status < 400, status: response.status, json: async () => response.body };
+      }
+      return { ok: true, status: 200, json: async () => ({ workflows }) };
+    }
+    const action = url.match(/^\/admin\/api\/v1\/management\/ab\/workflows\/([^/]+)\/(propose|apply|confirm|measure|restore|cancel)$/);
+    if (action) {
+      const response = actionResponses[`${action[1]}/${action[2]}`];
+      if (!response) throw new Error(`unexpected A/B action: ${url}`);
+      return { ok: response.status < 400, status: response.status, json: async () => response.body };
+    }
+    throw new Error(`unexpected request: ${url}`);
+  };
+}
+
+function abInspectButton(workflowRow) {
+  return workflowRow.children[3].children[0];
+}
+
+test("A/B panel lists workflows, gates phase actions, and requires all apply acknowledgements", async () => {
+  const calls = [];
+  const workflows = [
+    { workflow_id: "abw-1", phase: "open", outcome: "", sequence: 1, review: "ok", snapshot: { workflow_id: "abw-1", sequence: 1, phase: "open" } },
+    { workflow_id: "abw-2", phase: "proposed", outcome: "", sequence: 2, review: "ok", snapshot: { workflow_id: "abw-2", sequence: 2, phase: "proposed", proposal_id: "p1", revision: "r".repeat(64), variant_diff: [{ setting: "context", before: "2048", after: "4096" }] } },
+  ];
+  const actionResponses = {
+    "abw-2/apply": { status: 200, body: { workflow_id: "abw-2", phase: "applied", outcome: "written", backup_id: "b1" } },
+  };
+  const fetchImpl = abFetch(calls, { subject: "operator", roles: ["view", "configure_models"], csrf_token: "csrf-ab" }, workflows, actionResponses);
+  const { elements } = await createDashboard(fetchImpl);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(elements.get("ab-panel").hidden, false);
+  await elements.get("ab-load").listeners.click();
+  assert.match(textOf(elements.get("ab-workflows")), /abw-1.*open/);
+  assert.match(textOf(elements.get("ab-workflows")), /abw-2.*proposed/);
+  // Inspect the proposed workflow: diff rendered as text, apply controls visible.
+  abInspectButton(elements.get("ab-workflows").children[1]).listeners.click();
+  assert.equal(elements.get("ab-apply-controls").hidden, false);
+  assert.equal(elements.get("ab-confirm-controls").hidden, true);
+  assert.match(textOf(elements.get("ab-detail-content")), /context.*2048.*4096/);
+  // Apply without acknowledgements sends nothing.
+  await elements.get("ab-apply").listeners.click();
+  assert.equal(calls.filter((call) => call.url.endsWith("/apply")).length, 0);
+  assert.match(elements.get("ab-notice").textContent, /All three apply acknowledgments are required/);
+  elements.get("ab-ack-review").checked = true;
+  elements.get("ab-ack-disruption").checked = true;
+  await elements.get("ab-apply").listeners.click();
+  assert.equal(calls.filter((call) => call.url.endsWith("/apply")).length, 0, "two of three acknowledgements is not enough");
+  elements.get("ab-ack-exclusive").checked = true;
+  await elements.get("ab-apply").listeners.click();
+  const applyCall = calls.find((call) => call.url.endsWith("/apply"));
+  assert.ok(applyCall);
+  assert.equal(applyCall.options.headers["X-Llama-Catalog-CSRF"], "csrf-ab");
+  assert.equal(applyCall.options.headers.Authorization, undefined);
+  assert.deepEqual(JSON.parse(applyCall.options.body), { acknowledge_review: true, acknowledge_disruption: true, acknowledge_exclusive_window: true });
+  assert.match(elements.get("ab-notice").textContent, /not proof of runtime effectiveness/);
+});
+
+test("A/B apply with a non-written outcome stops and never retries", async () => {
+  const calls = [];
+  const workflows = [
+    { workflow_id: "abw-9", phase: "proposed", outcome: "", sequence: 2, review: "ok", snapshot: { workflow_id: "abw-9", sequence: 2, phase: "proposed", proposal_id: "p9" } },
+  ];
+  const actionResponses = {
+    "abw-9/apply": { status: 503, body: { workflow_id: "abw-9", phase: "needs_review", outcome: "unknown" } },
+  };
+  const fetchImpl = abFetch(calls, { subject: "operator", roles: ["view", "configure_models"], csrf_token: "csrf-ab" }, workflows, actionResponses);
+  const { elements } = await createDashboard(fetchImpl);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => setImmediate(resolve));
+  await elements.get("ab-load").listeners.click();
+  abInspectButton(elements.get("ab-workflows").children[0]).listeners.click();
+  elements.get("ab-ack-review").checked = true;
+  elements.get("ab-ack-disruption").checked = true;
+  elements.get("ab-ack-exclusive").checked = true;
+  await elements.get("ab-apply").listeners.click();
+  assert.equal(calls.filter((call) => call.url.endsWith("/apply")).length, 1, "no automatic retry after an unknown outcome");
+  assert.match(elements.get("ab-notice").textContent, /outcome may be unknown.*no retry was sent/);
+});
+
+test("A/B confirmation is per-variant and independent within one comparison", async () => {
+  const calls = [];
+  const comparison = "abc-" + "a".repeat(32);
+  const workflows = [
+    { workflow_id: "abw-a", phase: "applied", outcome: "written", sequence: 3, review: "ok", snapshot: { workflow_id: "abw-a", sequence: 3, phase: "applied", outcome: "written", backup_id: "b-a", comparison_id: comparison } },
+    { workflow_id: "abw-b", phase: "applied", outcome: "written", sequence: 3, review: "ok", snapshot: { workflow_id: "abw-b", sequence: 3, phase: "applied", outcome: "written", backup_id: "b-b", comparison_id: comparison } },
+  ];
+  const actionResponses = {
+    "abw-a/confirm": { status: 200, body: { workflow_id: "abw-a", phase: "confirmed", activation: "operator_confirmed", operator_confirmed_at: "2026-12-05T00:00:00Z" } },
+  };
+  const fetchImpl = abFetch(calls, { subject: "operator", roles: ["view", "configure_models"], csrf_token: "csrf-ab" }, workflows, actionResponses);
+  const { elements } = await createDashboard(fetchImpl);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => setImmediate(resolve));
+  await elements.get("ab-load").listeners.click();
+  abInspectButton(elements.get("ab-workflows").children[0]).listeners.click();
+  assert.equal(elements.get("ab-confirm-controls").hidden, false);
+  // Confirming without the explicit checkbox sends nothing.
+  await elements.get("ab-confirm").listeners.click();
+  assert.equal(calls.filter((call) => call.url.endsWith("/confirm")).length, 0);
+  elements.get("ab-confirm-check").checked = true;
+  await elements.get("ab-confirm").listeners.click();
+  const confirmCall = calls.find((call) => call.url.endsWith("/confirm"));
+  assert.ok(confirmCall);
+  assert.ok(confirmCall.url.includes("abw-a"), "only variant A is confirmed");
+  assert.equal(confirmCall.options.headers["X-Llama-Catalog-CSRF"], "csrf-ab");
+  assert.match(elements.get("ab-notice").textContent, /operator confirmed.*remain unknown/);
+  // Variant B is a separate workflow: its confirmation state was not affected.
+  assert.equal(calls.filter((call) => call.url.includes("abw-b") && call.url.endsWith("/confirm")).length, 0);
+});
+
+test("A/B needs_review workflow offers no actions and renders the review state", async () => {
+  const calls = [];
+  const workflows = [
+    { workflow_id: "abw-r", phase: "needs_review", outcome: "unknown", sequence: 4, review: "corrupt", snapshot: { workflow_id: "abw-r", sequence: 4, phase: "needs_review", outcome: "unknown" } },
+  ];
+  const fetchImpl = abFetch(calls, { subject: "operator", roles: ["view", "configure_models"], csrf_token: "csrf-ab" }, workflows, {});
+  const { elements } = await createDashboard(fetchImpl);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => setImmediate(resolve));
+  await elements.get("ab-load").listeners.click();
+  assert.match(textOf(elements.get("ab-workflows")), /abw-r.*needs_review.*corrupt/);
+  abInspectButton(elements.get("ab-workflows").children[0]).listeners.click();
+  assert.match(textOf(elements.get("ab-detail-content")), /requires review.*no action is retried automatically/);
+  for (const id of ["ab-propose-form", "ab-apply-controls", "ab-confirm-controls", "ab-measure-controls", "ab-restore-controls", "ab-cancel"]) {
+    assert.equal(elements.get(id).hidden, true, `${id} stays hidden in needs_review`);
+  }
+  // Clicking hidden controls is a no-op: no requests are sent.
+  await elements.get("ab-apply").listeners.click();
+  await elements.get("ab-cancel").listeners.click();
+  assert.equal(calls.filter((call) => call.url.includes("/abw-r/")).length, 0);
+});
+
+test("A/B propose serializes every supported typed setting and fails closed on invalid values", async () => {
+  const calls = [];
+  const workflows = [
+    { workflow_id: "abw-s", phase: "open", outcome: "", sequence: 1, review: "ok", snapshot: { workflow_id: "abw-s", sequence: 1, phase: "open", target_id: "target-snap", model_id: "model-snap" } },
+  ];
+  const actionResponses = { "abw-s/propose": { status: 201, body: { proposal_id: "p-s" } } };
+  const fetchImpl = abFetch(calls, { subject: "operator", roles: ["view", "configure_models"], csrf_token: "csrf-ab" }, workflows, actionResponses);
+  const { elements } = await createDashboard(fetchImpl);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => setImmediate(resolve));
+  for (const id of ["ab-propose-target", "ab-propose-model", "ab-setting-context", "ab-setting-fit", "ab-setting-fit-context", "ab-setting-fit-target", "ab-setting-cache-ram", "ab-setting-batch", "ab-setting-ubatch", "ab-setting-parallel", "ab-setting-flash-attn", "ab-setting-cache-type-k", "ab-setting-cache-type-v", "ab-setting-gpu-offload"]) {
+    elements.set(id, new Element("input"));
+  }
+  await elements.get("ab-load").listeners.click();
+  abInspectButton(elements.get("ab-workflows").children[0]).listeners.click();
+  // The identity echo renders the persisted binding; DOM fields are tampered
+  // with hostile values that must never reach the request body.
+  assert.match(textOf(elements.get("ab-detail-content")), /Bound identity.*target target-snap, model model-snap/);
+  elements.get("ab-propose-target").value = "target-evil";
+  elements.get("ab-propose-model").value = "model-evil";
+  // Full valid payload covering all twelve supported settings.
+  elements.get("ab-setting-context").value = "4096";
+  elements.get("ab-setting-fit").value = "on";
+  elements.get("ab-setting-fit-context").value = "512";
+  elements.get("ab-setting-fit-target").value = "1024";
+  elements.get("ab-setting-cache-ram").value = "-1";
+  elements.get("ab-setting-batch").value = "2048";
+  elements.get("ab-setting-ubatch").value = "512";
+  elements.get("ab-setting-parallel").value = "4";
+  elements.get("ab-setting-flash-attn").value = "auto";
+  elements.get("ab-setting-cache-type-k").value = "q8_0";
+  elements.get("ab-setting-cache-type-v").value = "f16";
+  elements.get("ab-setting-gpu-offload").value = "all";
+  await elements.get("ab-propose-form").listeners.submit({ preventDefault() {} });
+  const proposeCall = calls.find((call) => call.url.endsWith("/propose"));
+  assert.ok(proposeCall, "valid payload sends a propose request");
+  assert.equal(proposeCall.options.headers["X-Llama-Catalog-CSRF"], "csrf-ab");
+  const body = JSON.parse(proposeCall.options.body);
+  assert.deepEqual(body.settings, {
+    context_size: 4096,
+    fit: true,
+    fit_context: 512,
+    fit_target: 1024,
+    cache_ram: -1,
+    batch: 2048,
+    ubatch: 512,
+    parallel: 4,
+    flash_attn: "auto",
+    cache_type_k: "q8_0",
+    cache_type_v: "f16",
+    gpu_offload: "all",
+  });
+  assert.equal(body.target_id, "target-snap", "propose reuses the persisted snapshot identity");
+  assert.equal(body.model_id, "model-snap", "propose reuses the persisted snapshot identity");
+  // Symbolic GPU values are never coerced: reset the form and retry with auto.
+  const before = calls.length;
+  for (const id of ["ab-setting-context", "ab-setting-fit-context", "ab-setting-fit-target", "ab-setting-cache-ram", "ab-setting-batch", "ab-setting-ubatch", "ab-setting-parallel", "ab-setting-flash-attn", "ab-setting-cache-type-k", "ab-setting-cache-type-v"]) elements.get(id).value = "";
+  elements.get("ab-setting-fit").value = "";
+  elements.get("ab-setting-gpu-offload").value = "auto";
+  await elements.get("ab-propose-form").listeners.submit({ preventDefault() {} });
+  const autoCall = calls.slice(before).find((call) => call.url.endsWith("/propose"));
+  assert.deepEqual(JSON.parse(autoCall.options.body).settings, { gpu_offload: "auto" });
+  // Invalid numeric and enum inputs send no request.
+  const invalidCases = [
+    ["ab-setting-batch", "0"],
+    ["ab-setting-batch", "5000"],
+    ["ab-setting-ubatch", "abc"],
+    ["ab-setting-parallel", "0"],
+    ["ab-setting-cache-ram", "-2"],
+    ["ab-setting-flash-attn", "ON"],
+    ["ab-setting-cache-type-k", "q9_9"],
+    ["ab-setting-gpu-offload", "-2"],
+  ];
+  for (const [id, value] of invalidCases) {
+    const before = calls.length;
+    for (const other of ["ab-setting-context", "ab-setting-fit-context", "ab-setting-fit-target", "ab-setting-batch", "ab-setting-ubatch", "ab-setting-parallel", "ab-setting-flash-attn", "ab-setting-cache-type-k", "ab-setting-cache-type-v", "ab-setting-gpu-offload"]) {
+      if (other !== id) elements.get(other).value = "";
+    }
+    elements.get("ab-setting-cache-ram").value = "";
+    elements.get("ab-setting-fit").value = "";
+    elements.get(id).value = value;
+    await elements.get("ab-propose-form").listeners.submit({ preventDefault() {} });
+    assert.equal(calls.length, before, `invalid ${id}=${value} sends no request`);
+    assert.match(elements.get("ab-notice").textContent, /.+/, "an error message is shown");
+  }
+  // Empty form also fails closed.
+  const beforeEmpty = calls.length;
+  await elements.get("ab-propose-form").listeners.submit({ preventDefault() {} });
+  assert.equal(calls.length, beforeEmpty, "an empty form sends no request");
+});
+
+test("A/B propose derives target/model from the snapshot and fails closed when identity is missing", async () => {
+  const calls = [];
+  const workflows = [
+    { workflow_id: "abw-id", phase: "open", outcome: "", sequence: 1, review: "ok", snapshot: { workflow_id: "abw-id", sequence: 1, phase: "open", target_id: "target-persisted", model_id: "model-persisted" } },
+    { workflow_id: "abw-noid", phase: "open", outcome: "", sequence: 2, review: "ok", snapshot: { workflow_id: "abw-noid", sequence: 2, phase: "open" } },
+  ];
+  const actionResponses = { "abw-id/propose": { status: 201, body: { proposal_id: "p-id" } } };
+  const fetchImpl = abFetch(calls, { subject: "operator", roles: ["view", "configure_models"], csrf_token: "csrf-ab" }, workflows, actionResponses);
+  const { elements } = await createDashboard(fetchImpl);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => setImmediate(resolve));
+  for (const id of ["ab-setting-context"]) elements.set(id, new Element("input"));
+  await elements.get("ab-load").listeners.click();
+  // Selecting the bound workflow renders the persisted identity as read-only text.
+  abInspectButton(elements.get("ab-workflows").children[0]).listeners.click();
+  assert.match(textOf(elements.get("ab-detail-content")), /Bound identity \(immutable\): target target-persisted, model model-persisted/);
+  elements.get("ab-setting-context").value = "8192";
+  await elements.get("ab-propose-form").listeners.submit({ preventDefault() {} });
+  const proposeCall = calls.find((call) => call.url.endsWith("/propose"));
+  assert.ok(proposeCall);
+  assert.ok(proposeCall.url.includes("abw-id"), "propose targets the selected workflow only");
+  assert.deepEqual(JSON.parse(proposeCall.options.body), { target_id: "target-persisted", model_id: "model-persisted", settings: { context_size: 8192 } });
+  // A workflow without persisted identity fails closed: no request, no retry.
+  const before = calls.length;
+  abInspectButton(elements.get("ab-workflows").children[1]).listeners.click();
+  await elements.get("ab-propose-form").listeners.submit({ preventDefault() {} });
+  assert.equal(calls.length, before, "a missing snapshot identity sends no propose request");
+  assert.match(elements.get("ab-notice").textContent, /not persisted in the snapshot/);
+  // Re-inspecting the bound workflow cannot re-point it at another target from the DOM.
+  abInspectButton(elements.get("ab-workflows").children[0]).listeners.click();
+  assert.match(textOf(elements.get("ab-detail-content")), /target target-persisted, model model-persisted/);
+});
+
+test("A/B create rejects malformed comparison IDs and forwards a valid optional one", async () => {
+  const calls = [];
+  const actionResponses = { create: { status: 201, body: { workflow_id: "abw-new", comparison_id: "abc-" + "b".repeat(32), phase: "open", sequence: 1 } } };
+  const fetchImpl = abFetch(calls, { subject: "operator", roles: ["view", "configure_models"], csrf_token: "csrf-ab" }, [], actionResponses);
+  const { elements } = await createDashboard(fetchImpl);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => setImmediate(resolve));
+  for (const id of ["ab-target", "ab-model", "ab-comparison"]) elements.set(id, new Element("input"));
+  elements.get("ab-target").value = "target-a";
+  elements.get("ab-model").value = "model-a";
+  const malformed = ["abc-", "abc-" + "b".repeat(31), "abc-" + "B".repeat(32), "abc-" + "g".repeat(32), "xyz-" + "a".repeat(32), "abc-" + "a".repeat(33)];
+  for (const value of malformed) {
+    const before = calls.length;
+    elements.get("ab-comparison").value = value;
+    await elements.get("ab-create-form").listeners.submit({ preventDefault() {} });
+    assert.equal(calls.length, before, `malformed comparison id ${value} sends no create request`);
+    assert.match(elements.get("ab-notice").textContent, /Comparison ID must match/);
+  }
+  elements.get("ab-comparison").value = "abc-" + "b".repeat(32);
+  await elements.get("ab-create-form").listeners.submit({ preventDefault() {} });
+  const createCall = calls.find((call) => call.url === "/admin/api/v1/management/ab/workflows" && call.options.method === "POST");
+  assert.ok(createCall, "a valid comparison id is forwarded");
+  assert.equal(createCall.options.headers["X-Llama-Catalog-CSRF"], "csrf-ab");
+  assert.deepEqual(JSON.parse(createCall.options.body), { target_id: "target-a", model_id: "model-a", comparison_id: "abc-" + "b".repeat(32) });
+  // With no comparison ID the key is omitted entirely.
+  const before = calls.length;
+  elements.get("ab-comparison").value = "";
+  await elements.get("ab-create-form").listeners.submit({ preventDefault() {} });
+  const second = calls[before].options;
+  assert.equal(JSON.parse(second.body).comparison_id, undefined);
+});
+
+test("A/B measure requires both run IDs and records the exact expected body once", async () => {
+  const calls = [];
+  const workflows = [
+    { workflow_id: "abw-m", phase: "confirmed", outcome: "", sequence: 4, review: "ok", snapshot: { workflow_id: "abw-m", sequence: 4, phase: "confirmed" } },
+  ];
+  const actionResponses = { "abw-m/measure": { status: 200, body: { workflow_id: "abw-m", phase: "measured", baseline_run_id: "run-a", candidate_run_id: "run-b" } } };
+  const fetchImpl = abFetch(calls, { subject: "operator", roles: ["view", "configure_models"], csrf_token: "csrf-ab" }, workflows, actionResponses);
+  const { elements } = await createDashboard(fetchImpl);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => setImmediate(resolve));
+  for (const id of ["ab-baseline-run", "ab-candidate-run"]) elements.set(id, new Element("input"));
+  await elements.get("ab-load").listeners.click();
+  abInspectButton(elements.get("ab-workflows").children[0]).listeners.click();
+  assert.equal(elements.get("ab-measure-controls").hidden, false);
+  // Baseline missing: no request.
+  elements.get("ab-candidate-run").value = "run-b";
+  await elements.get("ab-measure").listeners.click();
+  assert.equal(calls.filter((call) => call.url.endsWith("/measure")).length, 0, "a missing baseline run id sends no request");
+  assert.match(elements.get("ab-notice").textContent, /Both run IDs are required/);
+  // Candidate missing: no request.
+  elements.get("ab-baseline-run").value = "run-a";
+  elements.get("ab-candidate-run").value = "";
+  await elements.get("ab-measure").listeners.click();
+  assert.equal(calls.filter((call) => call.url.endsWith("/measure")).length, 0, "a missing candidate run id sends no request");
+  // Both set: exactly one request with the expected body and CSRF header.
+  elements.get("ab-candidate-run").value = "run-b";
+  await elements.get("ab-measure").listeners.click();
+  const measureCalls = calls.filter((call) => call.url.endsWith("/measure"));
+  assert.equal(measureCalls.length, 1);
+  assert.equal(measureCalls[0].options.headers["X-Llama-Catalog-CSRF"], "csrf-ab");
+  assert.deepEqual(JSON.parse(measureCalls[0].options.body), { baseline_run_id: "run-a", candidate_run_id: "run-b" });
+  assert.match(elements.get("ab-notice").textContent, /existing run reports.*No benchmark jobs were launched/);
+});
+
+test("A/B restore requires all three acknowledgements, sends once, and never retries an unknown outcome", async () => {
+  const calls = [];
+  const workflows = [
+    { workflow_id: "abw-rs", phase: "measured", outcome: "", sequence: 5, review: "ok", snapshot: { workflow_id: "abw-rs", sequence: 5, phase: "measured" } },
+  ];
+  const actionResponses = { "abw-rs/restore": { status: 503, body: { workflow_id: "abw-rs", phase: "needs_review", restore_outcome: "unknown" } } };
+  const fetchImpl = abFetch(calls, { subject: "operator", roles: ["view", "configure_models"], csrf_token: "csrf-ab" }, workflows, actionResponses);
+  const { elements } = await createDashboard(fetchImpl);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => setImmediate(resolve));
+  await elements.get("ab-load").listeners.click();
+  abInspectButton(elements.get("ab-workflows").children[0]).listeners.click();
+  assert.equal(elements.get("ab-restore-controls").hidden, false);
+  // No acks at all: no request.
+  await elements.get("ab-restore").listeners.click();
+  assert.equal(calls.filter((call) => call.url.endsWith("/restore")).length, 0, "no acks sends no restore request");
+  assert.match(elements.get("ab-notice").textContent, /All three restore acknowledgments are required/);
+  // Two of three: still no request.
+  elements.get("ab-restore-review").checked = true;
+  elements.get("ab-restore-disruption").checked = true;
+  await elements.get("ab-restore").listeners.click();
+  assert.equal(calls.filter((call) => call.url.endsWith("/restore")).length, 0, "two of three acks is not enough");
+  // All three: exactly one request, CSRF header present, exact ack body.
+  elements.get("ab-restore-exclusive").checked = true;
+  await elements.get("ab-restore").listeners.click();
+  const restoreCalls = calls.filter((call) => call.url.endsWith("/restore"));
+  assert.equal(restoreCalls.length, 1);
+  assert.equal(restoreCalls[0].options.headers["X-Llama-Catalog-CSRF"], "csrf-ab");
+  assert.deepEqual(JSON.parse(restoreCalls[0].options.body), { acknowledge_review: true, acknowledge_disruption: true, acknowledge_exclusive_window: true });
+  // 503 with a non-written outcome: stop, message, and no retry.
+  assert.equal(calls.filter((call) => call.url.endsWith("/restore")).length, 1, "no automatic retry after an unknown restore outcome");
+  assert.match(elements.get("ab-notice").textContent, /no retry was sent/);
+});
+
+test("A/B cancel posts only in an allowed phase and never in needs_review or hidden states", async () => {
+  const calls = [];
+  const workflows = [
+    { workflow_id: "abw-c1", phase: "applied", outcome: "written", sequence: 3, review: "ok", snapshot: { workflow_id: "abw-c1", sequence: 3, phase: "applied", outcome: "written", backup_id: "b-c1" } },
+    { workflow_id: "abw-c2", phase: "completed", outcome: "restored", sequence: 6, review: "ok", snapshot: { workflow_id: "abw-c2", sequence: 6, phase: "completed" } },
+    { workflow_id: "abw-c3", phase: "needs_review", outcome: "unknown", sequence: 7, review: "corrupt", snapshot: { workflow_id: "abw-c3", sequence: 7, phase: "needs_review" } },
+  ];
+  const actionResponses = { "abw-c1/cancel": { status: 200, body: { workflow_id: "abw-c1", phase: "canceled" } } };
+  const fetchImpl = abFetch(calls, { subject: "operator", roles: ["view", "configure_models"], csrf_token: "csrf-ab" }, workflows, actionResponses);
+  const { elements } = await createDashboard(fetchImpl);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => setImmediate(resolve));
+  await elements.get("ab-load").listeners.click();
+  // Allowed phase (applied): cancel is offered, posts once with CSRF.
+  abInspectButton(elements.get("ab-workflows").children[0]).listeners.click();
+  assert.equal(elements.get("ab-cancel").hidden, false);
+  await elements.get("ab-cancel").listeners.click();
+  const cancelCalls = calls.filter((call) => call.url.endsWith("/cancel"));
+  assert.equal(cancelCalls.length, 1, "cancel posts exactly once in an allowed phase");
+  assert.ok(cancelCalls[0].url.includes("abw-c1"));
+  assert.equal(cancelCalls[0].options.headers["X-Llama-Catalog-CSRF"], "csrf-ab");
+  // Completed phase: cancel is hidden and clicking it sends nothing.
+  abInspectButton(elements.get("ab-workflows").children[1]).listeners.click();
+  assert.equal(elements.get("ab-cancel").hidden, true, "cancel is hidden outside allowed phases");
+  await elements.get("ab-cancel").listeners.click();
+  assert.equal(calls.filter((call) => call.url.endsWith("/cancel")).length, 1, "a hidden cancel sends no request");
+  // needs_review: cancel is hidden and sends nothing.
+  abInspectButton(elements.get("ab-workflows").children[2]).listeners.click();
+  assert.equal(elements.get("ab-cancel").hidden, true, "needs_review offers no cancel");
+  await elements.get("ab-cancel").listeners.click();
+  assert.equal(calls.filter((call) => call.url.endsWith("/cancel")).length, 1, "needs_review cancel sends no request");
+});
+
+test("A/B applied states with non-written outcome or missing backup offer zero actions", async () => {
+  const comparison = "abc-" + "c".repeat(32);
+  const calls = [];
+  const workflows = [
+    { workflow_id: "abw-u", phase: "applied", outcome: "unknown", sequence: 3, review: "ok", snapshot: { workflow_id: "abw-u", sequence: 3, phase: "applied", outcome: "unknown", comparison_id: comparison } },
+    { workflow_id: "abw-n", phase: "applied", outcome: "not_written", sequence: 3, review: "ok", snapshot: { workflow_id: "abw-n", sequence: 3, phase: "applied", outcome: "not_written", comparison_id: comparison } },
+    { workflow_id: "abw-w", phase: "applied", outcome: "written", sequence: 3, review: "ok", snapshot: { workflow_id: "abw-w", sequence: 3, phase: "applied", outcome: "written", comparison_id: comparison } },
+  ];
+  const actionResponses = {};
+  const fetchImpl = abFetch(calls, { subject: "operator", roles: ["view", "configure_models"], csrf_token: "csrf-ab" }, workflows, actionResponses);
+  const { elements } = await createDashboard(fetchImpl);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => setImmediate(resolve));
+  await elements.get("ab-load").listeners.click();
+  for (const [index, id] of [[0, "abw-u"], [1, "abw-n"], [2, "abw-w"]]) {
+    abInspectButton(elements.get("ab-workflows").children[index]).listeners.click();
+    for (const controlId of ["ab-confirm-controls", "ab-measure-controls", "ab-restore-controls", "ab-cancel"]) {
+      assert.equal(elements.get(controlId).hidden, true, `${id} exposes no ${controlId} action`);
+    }
+    // Clicking hidden controls is a no-op: nothing is sent even if invoked.
+    await elements.get("ab-confirm").listeners.click();
+    await elements.get("ab-restore").listeners.click();
+    await elements.get("ab-cancel").listeners.click();
+    assert.equal(calls.filter((call) => call.url.includes(`/${id}/`)).length, 0, `${id} sends no mutation`);
+  }
+  assert.match(textOf(elements.get("ab-detail-content")), /not a written configuration|no backup is recorded/);
+  // A written outcome with a recorded backup restores the full gate.
+  workflows[2].snapshot.backup_id = "b-w";
+  await elements.get("ab-load").listeners.click();
+  abInspectButton(elements.get("ab-workflows").children[2]).listeners.click();
+  assert.equal(elements.get("ab-confirm-controls").hidden, false, "written+backup exposes confirm");
+  assert.equal(elements.get("ab-restore-controls").hidden, false, "written+backup exposes restore");
+  assert.equal(elements.get("ab-cancel").hidden, false, "written+backup exposes cancel");
+  assert.equal(calls.filter((call) => call.url.endsWith("/confirm") || call.url.endsWith("/restore") || call.url.endsWith("/cancel")).length, 0, "no mutation without an explicit action");
+});
+
+test("A/B needs_review phase with intact journal review still warns and offers no actions", async () => {
+  const calls = [];
+  const workflows = [
+    { workflow_id: "abw-nr", phase: "needs_review", outcome: "unknown", sequence: 5, review: "ok", snapshot: { workflow_id: "abw-nr", sequence: 5, phase: "needs_review", outcome: "unknown" } },
+  ];
+  const fetchImpl = abFetch(calls, { subject: "operator", roles: ["view", "configure_models"], csrf_token: "csrf-ab" }, workflows, {});
+  const { elements } = await createDashboard(fetchImpl);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => setImmediate(resolve));
+  await elements.get("ab-load").listeners.click();
+  assert.match(textOf(elements.get("ab-workflows")), /abw-nr.*needs_review.*ok/);
+  abInspectButton(elements.get("ab-workflows").children[0]).listeners.click();
+  assert.match(textOf(elements.get("ab-detail-content")), /Stop and inspect.*needs_review.*outcome unknown.*nothing is retried automatically/);
+  for (const id of ["ab-propose-form", "ab-apply-controls", "ab-confirm-controls", "ab-measure-controls", "ab-restore-controls", "ab-cancel"]) {
+    assert.equal(elements.get(id).hidden, true, `${id} stays hidden for needs_review phase`);
+  }
+  // Invoking hidden controls is a no-op: no requests are sent, no retry occurs.
+  await elements.get("ab-apply").listeners.click();
+  await elements.get("ab-confirm").listeners.click();
+  await elements.get("ab-restore").listeners.click();
+  await elements.get("ab-cancel").listeners.click();
+  assert.equal(calls.filter((call) => call.url.includes("/abw-nr/")).length, 0);
+});
+
+test("A/B rendering uses textContent only and never injects HTML", async () => {
+  const calls = [];
+  const workflows = [
+    { workflow_id: "abw-x", phase: "proposed", outcome: "", sequence: 2, review: "ok", snapshot: { workflow_id: "abw-x", sequence: 2, phase: "proposed", proposal_id: "p<x", revision: "r", variant_diff: [{ setting: "context", before: "<img src=x onerror=alert(1)>", after: "4096" }] } },
+  ];
+  const fetchImpl = abFetch(calls, { subject: "operator", roles: ["view", "configure_models"], csrf_token: "csrf-ab" }, workflows, {});
+  const { elements } = await createDashboard(fetchImpl);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => setImmediate(resolve));
+  await elements.get("ab-load").listeners.click();
+  abInspectButton(elements.get("ab-workflows").children[0]).listeners.click();
+  const content = elements.get("ab-detail-content");
+  const walk = (node) => {
+    assert.equal(node.innerHTML, undefined, "no innerHTML is ever set");
+    for (const child of node.children) walk(child);
+  };
+  walk(content);
+  assert.match(textOf(content), /<img src=x onerror=alert\(1\)>/, "the hostile value is rendered as inert text");
+});
+
+// Ingestion test harness: session with configure_models plus overview/activity,
+// and a route table for the ingestion management endpoints. Unknown URLs throw
+// so an unexpected request surfaces as a test failure.
+function ingestionFetch(calls, session, routes) {
+  return async (url, options = {}) => {
+    calls.push({ url, options });
+    if (url === "/admin/api/v1/session") return { ok: true, status: 200, json: async () => session };
+    if (url === "/admin/api/v1/overview") return { ok: true, status: 200, json: async () => ({ node_id: "node-a", updated_at: "2026-11-16T00:00:00Z", models: [], peers: [], request_summary_state: "not_configured" }) };
+    if (url === "/admin/api/v1/activity") return { ok: true, status: 200, json: async () => ({ state: "not_configured", events: [] }) };
+    const route = routes[url];
+    if (!route) throw new Error(`unexpected request: ${url}`);
+    const response = typeof route === "function" ? route(options) : route;
+    return { ok: response.status < 400, status: response.status, json: async () => response.body };
+  };
+}
+
+const ingestionSession = { subject: "operator", roles: ["view", "configure_models"], csrf_token: "csrf-ingest" };
+
+function setIngestionInputs(elements, ids, values) {
+  for (const id of ids) elements.set(id, new Element("input"));
+  for (const [id, value] of Object.entries(values)) elements.get(id).value = value;
+}
+
+test("ingestion panel is gated on configure_models and never loads automatically", async () => {
+  const calls = [];
+  const routes = { "/admin/api/v1/management/ingestion/records": { status: 200, body: { records: [] } } };
+  const fetchImpl = ingestionFetch(calls, { subject: "viewer", roles: ["view"], csrf_token: "csrf" }, routes);
+  const { elements } = await createDashboard(fetchImpl);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(elements.get("ingestion-panel").hidden, true);
+  assert.equal(calls.filter((call) => call.url.includes("/ingestion/")).length, 0, "a view-only user sends no ingestion requests");
+  const modelsFetch = ingestionFetch(calls, ingestionSession, routes);
+  const second = await createDashboard(modelsFetch);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(second.elements.get("ingestion-panel").hidden, false);
+  assert.equal(calls.filter((call) => call.url.includes("/ingestion/")).length, 0, "loading the dashboard sends no ingestion requests");
+});
+
+test("ingestion job start maps each existing-file policy and fails closed", async () => {
+  const calls = [];
+  const job = { id: "ingest-" + "a".repeat(32), state: "running", source: { filename: "model.gguf" }, started_at: "2026-12-05T00:00:00Z", result: {} };
+  const routes = {
+    "/admin/api/v1/management/ingestion/jobs": (options) => {
+      const body = JSON.parse(options.body);
+      routes.lastBody = body;
+      return { status: 202, body: job };
+    },
+  };
+  const fetchImpl = ingestionFetch(calls, ingestionSession, routes);
+  const { elements } = await createDashboard(fetchImpl);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => setImmediate(resolve));
+  setIngestionInputs(elements, ["ingestion-url", "ingestion-repository", "ingestion-filename", "ingestion-revision"], {
+    "ingestion-url": "https://hf.example/org/model.gguf", "ingestion-filename": "model.gguf",
+  });
+  // No policy selected: fail closed, no request.
+  let before = calls.length;
+  await elements.get("ingestion-start-form").listeners.submit({ preventDefault() {} });
+  assert.equal(calls.length, before);
+  assert.match(elements.get("ingestion-notice").textContent, /explicit existing-file policy/i);
+  // Reject without download authorization: fail closed.
+  elements.set("ingestion-policy", new Element("select"));
+  elements.get("ingestion-policy").value = "reject";
+  elements.set("ingestion-allow-download", new Element("input"));
+  await elements.get("ingestion-start-form").listeners.submit({ preventDefault() {} });
+  assert.equal(calls.length, before);
+  assert.match(elements.get("ingestion-notice").textContent, /Download authorization/i);
+  elements.get("ingestion-allow-download").checked = true;
+  await elements.get("ingestion-start-form").listeners.submit({ preventDefault() {} });
+  let startCall = calls.find((call) => call.url.endsWith("/ingestion/jobs") && call.options.method === "POST");
+  assert.ok(startCall);
+  assert.equal(startCall.options.headers["X-Llama-Catalog-CSRF"], "csrf-ingest");
+  assert.deepEqual(JSON.parse(startCall.options.body), {
+    source: { url: "https://hf.example/org/model.gguf", filename: "model.gguf" },
+    existing_file: "reject", allow_download: true,
+    allow_adoption: false, acknowledge_unverified_source: false,
+    allow_replacement: false, acknowledge_exclusive_window: false,
+  });
+  assert.match(textOf(elements.get("ingestion-job-title")), new RegExp(`Job ${job.id}.*running`));
+  assert.equal(elements.get("ingestion-cancel-job").hidden, false, "a running job offers cancel");
+  // Replace without the replacement/replacement-window acks: fail closed, no request.
+  before = calls.length;
+  elements.get("ingestion-policy").value = "replace";
+  await elements.get("ingestion-start-form").listeners.submit({ preventDefault() {} });
+  assert.equal(calls.length, before);
+  assert.match(elements.get("ingestion-notice").textContent, /Replacement authorization/i);
+  elements.get("ingestion-allow-replace").checked = true;
+  await elements.get("ingestion-start-form").listeners.submit({ preventDefault() {} });
+  assert.equal(calls.length, before);
+  assert.match(elements.get("ingestion-notice").textContent, /exclusive-window/i);
+  elements.get("ingestion-ack-window").checked = true;
+  await elements.get("ingestion-start-form").listeners.submit({ preventDefault() {} });
+  const replaceCalls = calls.filter((call) => call.url.endsWith("/ingestion/jobs") && call.options.method === "POST");
+  assert.equal(replaceCalls.length, 2);
+  assert.deepEqual(JSON.parse(replaceCalls[1].options.body), {
+    source: { url: "https://hf.example/org/model.gguf", filename: "model.gguf" },
+    existing_file: "replace", allow_download: true,
+    allow_adoption: false, acknowledge_unverified_source: false,
+    allow_replacement: true, acknowledge_exclusive_window: true,
+  });
+  // Adopt: filename only; URL/repository/revision are stripped even when filled.
+  before = calls.length;
+  elements.get("ingestion-policy").value = "adopt";
+  elements.set("ingestion-ack-adopt", new Element("input"));
+  elements.get("ingestion-ack-adopt").checked = true;
+  await elements.get("ingestion-start-form").listeners.submit({ preventDefault() {} });
+  const adoptCalls = calls.filter((call) => call.url.endsWith("/ingestion/jobs") && call.options.method === "POST");
+  assert.equal(adoptCalls.length, 3);
+  const adoptBody = JSON.parse(adoptCalls[2].options.body);
+  assert.deepEqual(adoptBody.source, { filename: "model.gguf" });
+  assert.equal(adoptBody.existing_file, "adopt");
+  assert.equal(adoptBody.allow_download, false);
+  assert.equal(adoptBody.allow_adoption, true);
+  assert.equal(adoptBody.acknowledge_unverified_source, true);
+});
+
+test("ingestion records render review state and acknowledge requires explicit consent", async () => {
+  const calls = [];
+  const recordID = "ingest-" + "b".repeat(32);
+  const records = [
+    { version: 1, job: { id: recordID, state: "failed", error_codes: ["stage_directory"] }, review_required: true, acknowledged: false },
+    { version: 1, job: { id: "ingest-" + "c".repeat(32), state: "succeeded" }, review_required: false, acknowledged: false },
+  ];
+  const routes = {
+    "/admin/api/v1/management/ingestion/records": { status: 200, body: { records } },
+    [`/admin/api/v1/management/ingestion/records/${recordID}/acknowledge`]: (options) => {
+      routes.ackBody = JSON.parse(options.body);
+      return { status: 200, body: { version: 1, job: records[0].job, review_required: true, acknowledged: true } };
+    },
+  };
+  const fetchImpl = ingestionFetch(calls, ingestionSession, routes);
+  const { elements } = await createDashboard(fetchImpl);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => setImmediate(resolve));
+  await elements.get("ingestion-load-records").listeners.click();
+  assert.match(textOf(elements.get("ingestion-records")), new RegExp(`${recordID}.*failed.*review required.*not acknowledged`));
+  // Acknowledge without the checkbox: no request.
+  const row = elements.get("ingestion-records").children[0];
+  const ackButton = row.children[4].children[0];
+  await ackButton.listeners.click();
+  assert.equal(calls.filter((call) => call.url.includes("/acknowledge")).length, 0);
+  assert.match(elements.get("ingestion-notice").textContent, /explicit acknowledgment/i);
+  elements.get("ingestion-ack-uncertain").checked = true;
+  await ackButton.listeners.click();
+  const ackCalls = calls.filter((call) => call.url.includes("/acknowledge"));
+  assert.equal(ackCalls.length, 1);
+  assert.equal(ackCalls[0].options.headers["X-Llama-Catalog-CSRF"], "csrf-ingest");
+  assert.deepEqual(routes.ackBody, { acknowledge_uncertain_outcome: true });
+  // The clear record offers no acknowledge button.
+  assert.equal(elements.get("ingestion-records").children[1].children[4].children.length, 0);
+});
+
+test("ingestion preview and proposal carry exact review revisions and fail closed", async () => {
+  const calls = [];
+  const recordID = "ingest-" + "d".repeat(32);
+  const preview = {
+    preview: { target_id: "target-a", model_id: "repo/model-a", revision: "e".repeat(64), validation: "yaml_syntax_and_supported_command_only", command: { command: "llama-server -m x" } },
+    artifact: { record_id: recordID, presence: "regular_file_when_checked", record_match: "match", integrity: "verified", backend_access: "readable", revision: "f".repeat(64) },
+    review_revision: "0".repeat(64),
+  };
+  const proposal = { id: "1".repeat(32), kind: "create_model", model_id: "repo/model-a", validation: "yaml_syntax_and_supported_command_only" };
+  const routes = {
+    "/admin/api/v1/management/creation/preview": (options) => {
+      routes.previewBody = JSON.parse(options.body);
+      return { status: 200, body: preview };
+    },
+    "/admin/api/v1/management/creation/proposal": (options) => {
+      routes.proposalBody = JSON.parse(options.body);
+      return { status: 201, body: proposal };
+    },
+    [`/admin/api/v1/management/creation/proposals/${proposal.id}/verify`]: { status: 200, body: { id: proposal.id, status: "matched_when_checked", revision: preview.preview.revision, validation: "yaml_syntax_and_supported_command_only" } },
+  };
+  const fetchImpl = ingestionFetch(calls, ingestionSession, routes);
+  const { elements } = await createDashboard(fetchImpl);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => setImmediate(resolve));
+  setIngestionInputs(elements, ["ingestion-target", "ingestion-model", "ingestion-template", "ingestion-record", "ingestion-executable"], {
+    "ingestion-target": "target-a", "ingestion-model": "repo/model-a", "ingestion-record": recordID,
+    "ingestion-executable": "llama-server-1",
+  });
+  // Malformed record ID: fail closed, no request.
+  elements.get("ingestion-record").value = "ingest-ZZZZ";
+  await elements.get("ingestion-preview-form").listeners.submit({ preventDefault() {} });
+  assert.equal(calls.filter((call) => call.url.endsWith("/creation/preview")).length, 0);
+  assert.match(elements.get("ingestion-notice").textContent, /ingest- followed by 32 lowercase hex/);
+  elements.get("ingestion-record").value = recordID;
+  await elements.get("ingestion-preview-form").listeners.submit({ preventDefault() {} });
+  const previewCall = calls.find((call) => call.url.endsWith("/creation/preview"));
+  assert.ok(previewCall);
+  assert.equal(previewCall.options.headers["X-Llama-Catalog-CSRF"], "csrf-ingest");
+  assert.deepEqual(routes.previewBody, { target_id: "target-a", model_id: "repo/model-a", artifact_record_id: recordID, executable: "llama-server-1" });
+  assert.match(textOf(elements.get("ingestion-preview-content")), /presence regular_file_when_checked.*integrity verified/);
+  await elements.get("ingestion-create-proposal").listeners.click();
+  const proposalCall = calls.find((call) => call.url.endsWith("/creation/proposal"));
+  assert.ok(proposalCall);
+  // The proposal re-sends the exact preview command inputs (executable) plus
+  // the revision evidence, so the backend re-preview digests match.
+  assert.deepEqual(routes.proposalBody, {
+    target_id: "target-a", model_id: "repo/model-a", artifact_record_id: recordID, executable: "llama-server-1",
+    revision: preview.preview.revision, artifact_revision: preview.artifact.revision, review_revision: preview.review_revision,
+  });
+  assert.equal(elements.get("ingestion-proposal").hidden, false);
+  assert.match(elements.get("ingestion-notice").textContent, /Re-verify before applying.*point-in-time/);
+  await elements.get("ingestion-verify-proposal").listeners.click();
+  assert.match(elements.get("ingestion-notice").textContent, /Re-verified. Validation yaml_syntax_and_supported_command_only/);
+});
+
+test("ingestion catalog check exposes the public model ID as a fragment-only benchmark link", async () => {
+  const calls = [];
+  const recordID = "ingest-" + "1".repeat(32);
+  const preview = {
+    preview: { target_id: "target-a", model_id: "repo/model a&b=c#d", revision: "2".repeat(64), validation: "yaml_syntax_and_supported_command_only" },
+    artifact: { record_id: recordID, revision: "3".repeat(64) },
+    review_revision: "4".repeat(64),
+  };
+  const proposal = { id: "5".repeat(32), kind: "create_model", model_id: preview.preview.model_id };
+  const publicModelID = "prefix/repo/model a&b=c#d";
+  const routes = {
+    "/admin/api/v1/management/creation/preview": { status: 200, body: preview },
+    "/admin/api/v1/management/creation/proposal": { status: 201, body: proposal },
+    [`/admin/api/v1/management/creation/proposals/${proposal.id}/catalog`]: (options) => {
+      routes.catalogBody = JSON.parse(options.body);
+      return { status: 200, body: {
+        proposal_id: proposal.id, backend_id: routes.catalogBody.backend_id, public_model_id: publicModelID,
+        catalog: "listed_when_checked", observed_at: "2026-12-05T00:00:00Z", upstream_freshness: "unknown",
+        selected_backend_relation: "unknown", loadability: "unknown", loaded_state: "unknown", effective_settings: "unknown",
+      } };
+    },
+  };
+  const fetchImpl = ingestionFetch(calls, ingestionSession, routes);
+  const { elements } = await createDashboard(fetchImpl);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => setImmediate(resolve));
+  setIngestionInputs(elements, ["ingestion-target", "ingestion-model", "ingestion-record", "ingestion-backend"], {
+    "ingestion-target": "target-a", "ingestion-model": preview.preview.model_id, "ingestion-record": recordID,
+  });
+  await elements.get("ingestion-preview-form").listeners.submit({ preventDefault() {} });
+  await elements.get("ingestion-create-proposal").listeners.click();
+  // No backend ID: fail closed.
+  await elements.get("ingestion-check-catalog").listeners.click();
+  assert.equal(calls.filter((call) => call.url.endsWith("/catalog")).length, 0);
+  assert.match(elements.get("ingestion-notice").textContent, /backend ID is required/i);
+  elements.get("ingestion-backend").value = "backend-a";
+  await elements.get("ingestion-check-catalog").listeners.click();
+  const catalogCall = calls.find((call) => call.url.endsWith("/catalog"));
+  assert.ok(catalogCall);
+  assert.deepEqual(routes.catalogBody, { backend_id: "backend-a" });
+  const link = elements.get("ingestion-benchmark-link");
+  assert.equal(link.hidden, false);
+  assert.equal(link.href, `/benchmark/#model=${encodeURIComponent(publicModelID)}`);
+  assert.ok(link.href.includes("%26"), "the fragment ID is percent-encoded");
+  assert.match(textOf(elements.get("ingestion-catalog-state")), /listed_when_checked.*loadability.*unknown/i);
+  // The link itself sends no request: clicking it is a plain navigation.
+  const before = calls.length;
+  assert.equal(calls.filter((call) => call.url.includes("/benchmark")).length, 0, "no benchmark request is ever sent");
+  assert.equal(calls.length, before);
+});
+
+test("ingestion apply requires all three acknowledgments and never retries an unknown outcome", async () => {
+  const calls = [];
+  const recordID = "ingest-" + "6".repeat(32);
+  const preview = {
+    preview: { target_id: "target-a", model_id: "repo/model-a", revision: "7".repeat(64) },
+    artifact: { record_id: recordID, revision: "8".repeat(64) },
+    review_revision: "9".repeat(64),
+  };
+  const proposal = { id: "a".repeat(32), kind: "create_model", model_id: "repo/model-a" };
+  const routes = {
+    "/admin/api/v1/management/creation/preview": { status: 200, body: preview },
+    "/admin/api/v1/management/creation/proposal": { status: 201, body: proposal },
+    [`/admin/api/v1/management/creation/proposals/${proposal.id}/apply`]: { status: 503, body: { status: "unknown", durability: "unknown" } },
+  };
+  const fetchImpl = ingestionFetch(calls, ingestionSession, routes);
+  const { elements } = await createDashboard(fetchImpl);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => setImmediate(resolve));
+  setIngestionInputs(elements, ["ingestion-target", "ingestion-model", "ingestion-record"], {
+    "ingestion-target": "target-a", "ingestion-model": "repo/model-a", "ingestion-record": recordID,
+  });
+  await elements.get("ingestion-preview-form").listeners.submit({ preventDefault() {} });
+  await elements.get("ingestion-create-proposal").listeners.click();
+  // No acks: no request.
+  await elements.get("ingestion-apply").listeners.click();
+  assert.equal(calls.filter((call) => call.url.endsWith("/apply")).length, 0);
+  assert.match(elements.get("ingestion-notice").textContent, /All three apply acknowledgments/);
+  // Two of three: still no request.
+  elements.get("ingestion-ack-review").checked = true;
+  elements.get("ingestion-ack-disruption").checked = true;
+  await elements.get("ingestion-apply").listeners.click();
+  assert.equal(calls.filter((call) => call.url.endsWith("/apply")).length, 0);
+  elements.get("ingestion-ack-exclusive").checked = true;
+  await elements.get("ingestion-apply").listeners.click();
+  const applyCalls = calls.filter((call) => call.url.endsWith("/apply"));
+  assert.equal(applyCalls.length, 1, "no automatic retry after an unknown outcome");
+  assert.equal(applyCalls[0].options.headers["X-Llama-Catalog-CSRF"], "csrf-ingest");
+  assert.deepEqual(JSON.parse(applyCalls[0].options.body), { acknowledge_review: true, acknowledge_disruption: true, acknowledge_exclusive_window: true });
+  assert.match(elements.get("ingestion-notice").textContent, /no retry was sent/);
+});
+
+test("ingestion rollback requires a backup ID and all three acknowledgments", async () => {
+  const calls = [];
+  const routes = {
+    [`/admin/api/v1/management/creation/backups/${"b".repeat(32)}/rollback`]: (options) => {
+      routes.rollbackBody = JSON.parse(options.body);
+      return { status: 200, body: { status: "written", durability: "confirmed", backup_id: "b".repeat(32) } };
+    },
+  };
+  const fetchImpl = ingestionFetch(calls, ingestionSession, routes);
+  const { elements } = await createDashboard(fetchImpl);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => setImmediate(resolve));
+  // Missing backup ID: fail closed.
+  await elements.get("ingestion-rollback").listeners.click();
+  assert.equal(calls.filter((call) => call.url.includes("/rollback")).length, 0);
+  assert.match(elements.get("ingestion-notice").textContent, /backup ID is required/i);
+  setIngestionInputs(elements, ["ingestion-backup"], { "ingestion-backup": "b".repeat(32) });
+  // Two of three acks: no request.
+  for (const id of ["ingestion-rb-review", "ingestion-rb-disruption", "ingestion-rb-exclusive"]) elements.set(id, new Element("input"));
+  elements.get("ingestion-rb-review").checked = true;
+  elements.get("ingestion-rb-disruption").checked = true;
+  await elements.get("ingestion-rollback").listeners.click();
+  assert.equal(calls.filter((call) => call.url.includes("/rollback")).length, 0);
+  elements.get("ingestion-rb-exclusive").checked = true;
+  await elements.get("ingestion-rollback").listeners.click();
+  const rollbackCalls = calls.filter((call) => call.url.includes("/rollback"));
+  assert.equal(rollbackCalls.length, 1);
+  assert.equal(rollbackCalls[0].options.headers["X-Llama-Catalog-CSRF"], "csrf-ingest");
+  assert.deepEqual(routes.rollbackBody, { acknowledge_review: true, acknowledge_disruption: true, acknowledge_exclusive_window: true });
+  assert.match(elements.get("ingestion-notice").textContent, /Rolled back/);
+});
+
+test("ingestion rendering is textContent-only and never discloses the session token", async () => {
+  const calls = [];
+  const recordID = "ingest-" + "c".repeat(32);
+  const routes = {
+    "/admin/api/v1/management/ingestion/records": { status: 200, body: { records: [
+      { version: 1, job: { id: recordID, state: "failed", error_codes: ["<img src=x onerror=alert(1)>"] }, review_required: false, acknowledged: false },
+    ] } },
+  };
+  const fetchImpl = ingestionFetch(calls, ingestionSession, routes);
+  const { elements } = await createDashboard(fetchImpl);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => setImmediate(resolve));
+  await elements.get("ingestion-load-records").listeners.click();
+  const walk = (node) => {
+    assert.equal(node.innerHTML, undefined, "no innerHTML is ever set");
+    for (const child of node.children) walk(child);
+  };
+  walk(elements.get("ingestion-records"));
+  assert.match(textOf(elements.get("ingestion-records")), /<img src=x onerror=alert\(1\)>/, "error codes render as inert text");
+  for (const call of calls) {
+    const headers = call.options.headers || {};
+    assert.equal(headers.Authorization, undefined, "no bearer token is ever attached");
+    assert.ok(!JSON.stringify(call.options.body || "").includes(ingestionSession.csrf_token), "the CSRF token never appears in a request body");
+  }
+  assert.ok(!textOf(elements.get("ingestion-notice")).includes(ingestionSession.csrf_token), "the CSRF token is never rendered");
+});
+
+test("ingestion job rendering omits the start time when started_at is absent", async () => {
+  const calls = [];
+  const job = { id: "ingest-" + "e".repeat(32), state: "succeeded", source: { filename: "model.gguf" }, result: {} };
+  const routes = { "/admin/api/v1/management/ingestion/jobs": (options) => { routes.startBody = JSON.parse(options.body); return { status: 202, body: job }; } };
+  const fetchImpl = ingestionFetch(calls, ingestionSession, routes);
+  const { elements } = await createDashboard(fetchImpl);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => setImmediate(resolve));
+  setIngestionInputs(elements, ["ingestion-url", "ingestion-filename", "ingestion-policy"], {
+    "ingestion-url": "https://hf.example/org/model.gguf", "ingestion-filename": "model.gguf",
+  });
+  elements.get("ingestion-policy").value = "reject";
+  elements.set("ingestion-allow-download", new Element("input"));
+  elements.get("ingestion-allow-download").checked = true;
+  await elements.get("ingestion-start-form").listeners.submit({ preventDefault() {} });
+  const text = textOf(elements.get("ingestion-job-content"));
+  assert.ok(!text.includes("Invalid Date"), "a missing started_at never renders Invalid Date");
+  assert.match(text, /Started time unknown/);
+});
+
+test("ingestion admin.html has no duplicate element IDs and binds rollback to the button", async () => {
+  const html = fs.readFileSync(path.join(__dirname, "admin.html"), "utf8");
+  const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map((match) => match[1]);
+  const seen = new Set();
+  const duplicates = [];
+  for (const id of ids) {
+    if (seen.has(id)) duplicates.push(id);
+    seen.add(id);
+  }
+  assert.deepEqual(duplicates, [], "no duplicate id attributes in admin.html");
+  assert.ok(seen.has("ingestion-rollback-panel"), "the rollback wrapper has its own ID");
+  assert.ok(seen.has("ingestion-rollback"), "the rollback button keeps the action ID");
+  // The JS binds the click listener and disabled state to the button ID only;
+  // visibility toggles target the wrapper ID.
+  const js = fs.readFileSync(path.join(__dirname, "admin.js"), "utf8");
+  assert.match(js, /byId\("ingestion-rollback"\)\.addEventListener\("click", rollbackIngestion\)/);
+  assert.match(js, /byId\("ingestion-rollback"\)\.disabled = true/);
+  assert.match(js, /byId\("ingestion-rollback-panel"\)\.hidden = false/);
+});
+
+test("ingestion catalog check is framed as a post-apply point-in-time observation", async () => {
+  const calls = [];
+  const recordID = "ingest-" + "7".repeat(32);
+  const preview = {
+    preview: { target_id: "target-a", model_id: "repo/model-a", revision: "2".repeat(64) },
+    artifact: { record_id: recordID, revision: "3".repeat(64) },
+    review_revision: "4".repeat(64),
+  };
+  const proposal = { id: "8".repeat(32), kind: "create_model", model_id: "repo/model-a" };
+  const routes = {
+    "/admin/api/v1/management/creation/preview": { status: 200, body: preview },
+    "/admin/api/v1/management/creation/proposal": { status: 201, body: proposal },
+    [`/admin/api/v1/management/creation/proposals/${proposal.id}/catalog`]: { status: 200, body: {
+      proposal_id: proposal.id, backend_id: "backend-a", public_model_id: "prefix/repo/model-a",
+      catalog: "listed_when_checked", observed_at: "2026-12-05T00:00:00Z", upstream_freshness: "unknown",
+      selected_backend_relation: "unknown", loadability: "unknown", loaded_state: "unknown", effective_settings: "unknown",
+    } },
+  };
+  const fetchImpl = ingestionFetch(calls, ingestionSession, routes);
+  const { elements } = await createDashboard(fetchImpl);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => setImmediate(resolve));
+  setIngestionInputs(elements, ["ingestion-target", "ingestion-model", "ingestion-record", "ingestion-backend"], {
+    "ingestion-target": "target-a", "ingestion-model": "repo/model-a", "ingestion-record": recordID, "ingestion-backend": "backend-a",
+  });
+  await elements.get("ingestion-preview-form").listeners.submit({ preventDefault() {} });
+  await elements.get("ingestion-create-proposal").listeners.click();
+  // The post-create notice directs re-verification before apply and states
+  // catalog exposure is only observable after apply.
+  assert.match(elements.get("ingestion-notice").textContent, /Re-verify before applying; catalog exposure is only observable after apply/);
+  await elements.get("ingestion-check-catalog").listeners.click();
+  assert.match(elements.get("ingestion-notice").textContent, /Post-apply catalog exposure checked.*point-in-time/);
+  assert.match(textOf(elements.get("ingestion-catalog-state")), /listed_when_checked/);
+});
