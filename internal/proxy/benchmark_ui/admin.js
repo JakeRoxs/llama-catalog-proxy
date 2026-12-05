@@ -27,11 +27,15 @@ async function adminApi(path, options = {}) {
   return response.json();
 }
 
-function pairingNotice(message, isError = false) {
-  const notice = byId("pairing-notice");
+function setNoticeState(elementID, message, isError) {
+  const notice = byId(elementID);
   notice.textContent = message;
   notice.classList.toggle("notice-error", isError);
   notice.hidden = !message;
+}
+
+function pairingNotice(message, isError = false) {
+  setNoticeState("pairing-notice", message, isError);
 }
 
 async function pairingRequest(path, method, body) {
@@ -285,10 +289,7 @@ let abWorkflows = [];
 let abSelectedID = "";
 
 function abNotice(message, isError = false) {
-  const notice = byId("ab-notice");
-  notice.textContent = message;
-  notice.classList.toggle("notice-error", isError);
-  notice.hidden = !message;
+  setNoticeState("ab-notice", message, isError);
 }
 
 function abSelectedState() {
@@ -327,7 +328,7 @@ function abAppliedOutcomeInspection(state) {
 // legal actions; needs_review (any non-ok review) offers none. An applied
 // workflow additionally requires a written outcome with a recorded backup.
 function abAllowedActions(state) {
-  if (!state || state.review !== "ok") return [];
+  if (state?.review !== "ok") return [];
   switch (state.phase) {
     case "open": return ["propose", "cancel"];
     case "proposed": return ["apply", "cancel"];
@@ -373,7 +374,7 @@ function selectABWorkflow(workflowID) {
   renderABDetail(state);
 }
 
-function abParagraph(parent, text) {
+function smallNoteParagraph(parent, text) {
   const p = document.createElement("p");
   p.className = "small-note";
   p.textContent = text;
@@ -381,57 +382,73 @@ function abParagraph(parent, text) {
 }
 
 function renderABDetail(state) {
-  const snapshot = state.snapshot || {};
   byId("ab-detail-title").textContent = `${state.workflow_id} · phase ${abPhaseLabel(state)} · sequence ${state.sequence} · review ${state.review}`;
   const content = byId("ab-detail-content");
   content.replaceChildren();
+  abRecordParagraphs(content, state.snapshot || {});
+  abReviewParagraphs(content, state);
+  renderABActionVisibility(state);
+}
+
+function abRecordParagraphs(content, snapshot) {
   if (snapshot.target_id || snapshot.model_id) {
-    abParagraph(content, `Bound identity (immutable): target ${snapshot.target_id || "unknown"}, model ${snapshot.model_id || "unknown"}. Proposals reuse this binding.`);
+    smallNoteParagraph(content, `Bound identity (immutable): target ${snapshot.target_id || "unknown"}, model ${snapshot.model_id || "unknown"}. Proposals reuse this binding.`);
   }
-  if (snapshot.comparison_id) abParagraph(content, `Comparison: ${snapshot.comparison_id}. Each variant is confirmed independently.`);
-  if (snapshot.proposal_id) abParagraph(content, `Proposal: ${snapshot.proposal_id}; revision ${snapshot.revision || "unknown"}.`);
-  if (snapshot.backup_id) abParagraph(content, `Backup: ${snapshot.backup_id}.`);
-  if (snapshot.outcome) abParagraph(content, `Recorded configuration outcome: ${snapshot.outcome}.`);
-  if (snapshot.restore_outcome) abParagraph(content, `Recorded restore outcome: ${snapshot.restore_outcome}.`);
-  if (snapshot.activation) abParagraph(content, `Activation: ${snapshot.activation}${snapshot.operator_confirmed_at ? ` at ${new Date(snapshot.operator_confirmed_at).toLocaleString()}` : ""}. Operator confirmation is not verification; effective runtime settings remain unknown.`);
-  if (snapshot.baseline_run_id) abParagraph(content, `Baseline run: ${snapshot.baseline_run_id}.`);
-  if (snapshot.candidate_run_id) abParagraph(content, `Candidate run: ${snapshot.candidate_run_id}.`);
-  const diff = snapshot.variant_diff || [];
-  if (diff.length > 0) {
-    abParagraph(content, "Variant diff (configured values, not runtime verification):");
-    const tableEl = document.createElement("table");
-    const head = document.createElement("tr");
-    for (const label of ["Setting", "Before", "After"]) {
-      const th = document.createElement("th");
-      th.textContent = label;
-      head.append(th);
-    }
-    tableEl.append(head);
-    for (const change of diff) {
-      const row = document.createElement("tr");
-      for (const value of [change.setting, change.before, change.after]) {
-        const cell = document.createElement("td");
-        cell.textContent = value;
-        row.append(cell);
-      }
-      tableEl.append(row);
-    }
-    const wrap = document.createElement("div");
-    wrap.className = "table-wrap";
-    wrap.append(tableEl);
-    content.append(wrap);
+  if (snapshot.comparison_id) smallNoteParagraph(content, `Comparison: ${snapshot.comparison_id}. Each variant is confirmed independently.`);
+  if (snapshot.proposal_id) smallNoteParagraph(content, `Proposal: ${snapshot.proposal_id}; revision ${snapshot.revision || "unknown"}.`);
+  if (snapshot.backup_id) smallNoteParagraph(content, `Backup: ${snapshot.backup_id}.`);
+  if (snapshot.outcome) smallNoteParagraph(content, `Recorded configuration outcome: ${snapshot.outcome}.`);
+  if (snapshot.restore_outcome) smallNoteParagraph(content, `Recorded restore outcome: ${snapshot.restore_outcome}.`);
+  if (snapshot.activation) {
+    const confirmedAt = snapshot.operator_confirmed_at ? ` at ${new Date(snapshot.operator_confirmed_at).toLocaleString()}` : "";
+    smallNoteParagraph(content, `Activation: ${snapshot.activation}${confirmedAt}. Operator confirmation is not verification; effective runtime settings remain unknown.`);
   }
-  for (const limitation of snapshot.limitations || []) abParagraph(content, limitation);
+  if (snapshot.baseline_run_id) smallNoteParagraph(content, `Baseline run: ${snapshot.baseline_run_id}.`);
+  if (snapshot.candidate_run_id) smallNoteParagraph(content, `Candidate run: ${snapshot.candidate_run_id}.`);
+  abVariantDiffTable(content, snapshot.variant_diff || []);
+  for (const limitation of snapshot.limitations || []) smallNoteParagraph(content, limitation);
+}
+
+function abVariantDiffTable(content, diff) {
+  if (diff.length === 0) return;
+  smallNoteParagraph(content, "Variant diff (configured values, not runtime verification):");
+  const tableEl = document.createElement("table");
+  const head = document.createElement("tr");
+  for (const label of ["Setting", "Before", "After"]) {
+    const th = document.createElement("th");
+    th.textContent = label;
+    head.append(th);
+  }
+  tableEl.append(head);
+  for (const change of diff) {
+    const row = document.createElement("tr");
+    for (const value of [change.setting, change.before, change.after]) {
+      const cell = document.createElement("td");
+      cell.textContent = value;
+      row.append(cell);
+    }
+    tableEl.append(row);
+  }
+  const wrap = document.createElement("div");
+  wrap.className = "table-wrap";
+  wrap.append(tableEl);
+  content.append(wrap);
+}
+
+function abReviewParagraphs(content, state) {
   if (state.review !== "ok") {
-    abParagraph(content, "This workflow requires review. Inspect the journal record before any action; no action is retried automatically.");
+    smallNoteParagraph(content, "This workflow requires review. Inspect the journal record before any action; no action is retried automatically.");
   }
   if (state.phase === "needs_review") {
-    abParagraph(content, "Stop and inspect: this workflow is in needs_review with outcome " + (state.outcome || state.snapshot?.outcome || "unknown") + ". No action is offered and nothing is retried automatically; review the journal record before proceeding.");
+    smallNoteParagraph(content, "Stop and inspect: this workflow is in needs_review with outcome " + (state.outcome || state.snapshot?.outcome || "unknown") + ". No action is offered and nothing is retried automatically; review the journal record before proceeding.");
   }
   if (state.phase === "applied") {
     const inspection = abAppliedOutcomeInspection(state);
-    if (inspection) abParagraph(content, inspection);
+    if (inspection) smallNoteParagraph(content, inspection);
   }
+}
+
+function renderABActionVisibility(state) {
   const allowed = abAllowedActions(state);
   byId("ab-propose-form").hidden = !allowed.includes("propose");
   byId("ab-apply-controls").hidden = !allowed.includes("apply");
@@ -446,8 +463,15 @@ function renderABDetail(state) {
 
 // abFlashAttnValues / abCacheTypeValues mirror the backend enum validators
 // exactly (case-sensitive). Anything else fails closed.
-const abFlashAttnValues = ["on", "off", "auto"];
-const abCacheTypeValues = ["f32", "f16", "bf16", "q8_0", "q4_0", "q4_1", "iq4_nl", "q5_0", "q5_1"];
+const abFlashAttnValues = new Set(["on", "off", "auto"]);
+const abCacheTypeValues = new Set(["f32", "f16", "bf16", "q8_0", "q4_0", "q4_1", "iq4_nl", "q5_0", "q5_1"]);
+
+function abEnumSetting(inputID, allowedValues, message) {
+  const value = byId(inputID).value;
+  if (!value) return null;
+  if (!allowedValues.has(value)) throw new Error(message);
+  return value;
+}
 
 function abIntSetting(inputID, property, min, max, label) {
   const text = byId(inputID).value.trim();
@@ -474,34 +498,40 @@ function abSettingsFromForm() {
     const value = abIntSetting(inputID, property, min, max, label);
     if (value !== null) settings[property] = value;
   }
+  abParallelSetting(settings);
+  abFitSetting(settings);
+  const flashAttn = abEnumSetting("ab-setting-flash-attn", abFlashAttnValues, "Flash attention must be on, off, or auto.");
+  if (flashAttn !== null) settings.flash_attn = flashAttn;
+  const cacheTypeK = abEnumSetting("ab-setting-cache-type-k", abCacheTypeValues, "Unsupported cache type K.");
+  if (cacheTypeK !== null) settings.cache_type_k = cacheTypeK;
+  const cacheTypeV = abEnumSetting("ab-setting-cache-type-v", abCacheTypeValues, "Unsupported cache type V.");
+  if (cacheTypeV !== null) settings.cache_type_v = cacheTypeV;
+  abGpuOffloadSetting(settings);
+  if (Object.keys(settings).length === 0) throw new Error("Set at least one supported setting.");
+  return settings;
+}
+
+function abParallelSetting(settings) {
   const parallel = abIntSetting("ab-setting-parallel", "parallel", -1, 2147483647, "Parallel slots");
-  if (parallel !== null) {
-    if (parallel !== -1 && parallel < 1) throw new Error("Parallel slots must be -1 (auto) or at least 1.");
-    settings.parallel = parallel;
-  }
+  if (parallel === null) return;
+  if (parallel !== -1 && parallel < 1) throw new Error("Parallel slots must be -1 (auto) or at least 1.");
+  settings.parallel = parallel;
+}
+
+function abFitSetting(settings) {
   const fit = byId("ab-setting-fit").value;
   if (fit === "on") settings.fit = true;
   if (fit === "off") settings.fit = false;
-  const flashAttn = byId("ab-setting-flash-attn").value;
-  if (flashAttn && !abFlashAttnValues.includes(flashAttn)) throw new Error("Flash attention must be on, off, or auto.");
-  if (flashAttn) settings.flash_attn = flashAttn;
-  const cacheTypeK = byId("ab-setting-cache-type-k").value;
-  if (cacheTypeK && !abCacheTypeValues.includes(cacheTypeK)) throw new Error("Unsupported cache type K.");
-  if (cacheTypeK) settings.cache_type_k = cacheTypeK;
-  const cacheTypeV = byId("ab-setting-cache-type-v").value;
-  if (cacheTypeV && !abCacheTypeValues.includes(cacheTypeV)) throw new Error("Unsupported cache type V.");
-  if (cacheTypeV) settings.cache_type_v = cacheTypeV;
+}
+
+function abGpuOffloadSetting(settings) {
   const gpuOffload = byId("ab-setting-gpu-offload").value.trim();
-  if (gpuOffload) {
-    if (gpuOffload === "auto" || gpuOffload === "all") {
-      settings.gpu_offload = gpuOffload;
-    } else {
-      const layers = abIntSetting2(gpuOffload, "GPU offload", -1, 2147483647);
-      settings.gpu_offload = layers;
-    }
+  if (!gpuOffload) return;
+  if (gpuOffload === "auto" || gpuOffload === "all") {
+    settings.gpu_offload = gpuOffload;
+    return;
   }
-  if (Object.keys(settings).length === 0) throw new Error("Set at least one supported setting.");
-  return settings;
+  settings.gpu_offload = abIntSetting2(gpuOffload, "GPU offload", -1, 2147483647);
 }
 
 function abIntSetting2(text, label, min, max) {
@@ -513,6 +543,14 @@ function abIntSetting2(text, label, min, max) {
 
 async function abActionRequest(state, action, body) {
   return pairingRequest(`/admin/api/v1/management/ab/workflows/${encodeURIComponent(state.workflow_id)}/${action}`, "POST", body);
+}
+
+// finishABAction reloads workflow state, re-selects the acting workflow, and
+// reports the outcome; every A/B action ends with this exact sequence.
+async function finishABAction(state, outcome) {
+  await loadABWorkflows();
+  selectABWorkflow(state.workflow_id);
+  abNotice(...outcome);
 }
 
 async function createABWorkflow(event) {
@@ -570,9 +608,7 @@ async function proposeABSettings(event) {
   } catch {
     outcome = ["Proposal failed or its outcome is unknown. Inspect the workflow state before retrying.", true];
   }
-  await loadABWorkflows();
-  selectABWorkflow(state.workflow_id);
-  abNotice(...outcome);
+  await finishABAction(state, outcome);
 }
 
 async function applyABWorkflow() {
@@ -596,9 +632,7 @@ async function applyABWorkflow() {
   } catch {
     outcome = ["Apply outcome may be unknown. Inspect this workflow before any retry; no retry was sent.", true];
   }
-  await loadABWorkflows();
-  selectABWorkflow(state.workflow_id);
-  abNotice(...outcome);
+  await finishABAction(state, outcome);
 }
 
 async function confirmABWorkflow() {
@@ -615,9 +649,7 @@ async function confirmABWorkflow() {
   } catch {
     outcome = ["Confirmation outcome may be unknown. Inspect this workflow before retrying.", true];
   }
-  await loadABWorkflows();
-  selectABWorkflow(state.workflow_id);
-  abNotice(...outcome);
+  await finishABAction(state, outcome);
 }
 
 async function measureABWorkflow() {
@@ -636,9 +668,7 @@ async function measureABWorkflow() {
   } catch {
     outcome = ["Measurement could not be recorded. Inspect the workflow state before retrying.", true];
   }
-  await loadABWorkflows();
-  selectABWorkflow(state.workflow_id);
-  abNotice(...outcome);
+  await finishABAction(state, outcome);
 }
 
 async function restoreABWorkflow() {
@@ -662,9 +692,7 @@ async function restoreABWorkflow() {
   } catch {
     outcome = ["Restore outcome may be unknown. Inspect this workflow before any retry; no retry was sent.", true];
   }
-  await loadABWorkflows();
-  selectABWorkflow(state.workflow_id);
-  abNotice(...outcome);
+  await finishABAction(state, outcome);
 }
 
 async function cancelABWorkflow() {
@@ -677,9 +705,7 @@ async function cancelABWorkflow() {
   } catch {
     outcome = ["Cancel outcome may be unknown. Inspect the workflow state before retrying.", true];
   }
-  await loadABWorkflows();
-  selectABWorkflow(state.workflow_id);
-  abNotice(...outcome);
+  await finishABAction(state, outcome);
 }
 
 function loadIngestion(roles) {
@@ -687,17 +713,7 @@ function loadIngestion(roles) {
 }
 
 function ingestionNotice(message, isError = false) {
-  const notice = byId("ingestion-notice");
-  notice.textContent = message;
-  notice.classList.toggle("notice-error", isError);
-  notice.hidden = !message;
-}
-
-function ingestionParagraph(parent, text) {
-  const p = document.createElement("p");
-  p.className = "small-note";
-  p.textContent = text;
-  parent.append(p);
+  setNoticeState("ingestion-notice", message, isError);
 }
 
 let ingestionCurrentJob = null;
@@ -769,39 +785,54 @@ function ingestionJobBody() {
   const filename = byId("ingestion-filename").value.trim();
   const policy = byId("ingestion-policy").value;
   if (!filename) throw new Error("A GGUF filename is required.");
-  const source = { filename };
-  if (policy !== "adopt") {
-    const url = byId("ingestion-url").value.trim();
-    const repository = byId("ingestion-repository").value.trim();
-    const revision = byId("ingestion-revision").value.trim();
-    if (!url && !repository) throw new Error("Provide an artifact URL or a repository for the download.");
-    if (url) source.url = url;
-    if (repository) source.repository = repository;
-    if (revision) source.revision = revision;
-  }
   const body = {
-    source, existing_file: policy,
+    source: ingestionJobSource(filename, policy), existing_file: policy,
     allow_download: false, allow_adoption: false, acknowledge_unverified_source: false,
     allow_replacement: false, acknowledge_exclusive_window: false,
   };
   if (policy === "reject") {
-    if (!byId("ingestion-allow-download").checked) throw new Error("Download authorization is required for the reject policy.");
-    body.allow_download = true;
+    ingestionRejectPolicy(body);
   } else if (policy === "replace") {
-    if (!byId("ingestion-allow-download").checked) throw new Error("Download authorization is required for replacement.");
-    if (!byId("ingestion-allow-replace").checked) throw new Error("Replacement authorization is required.");
-    if (!byId("ingestion-ack-window").checked) throw new Error("The exclusive-window acknowledgment is required; a replaced artifact is not retained.");
-    body.allow_download = true;
-    body.allow_replacement = true;
-    body.acknowledge_exclusive_window = true;
+    ingestionReplacePolicy(body);
   } else if (policy === "adopt") {
-    if (!byId("ingestion-ack-adopt").checked) throw new Error("The unverified-source acknowledgment is required to adopt a local file.");
-    body.allow_adoption = true;
-    body.acknowledge_unverified_source = true;
+    ingestionAdoptPolicy(body);
   } else {
     throw new Error("An explicit existing-file policy is required.");
   }
   return body;
+}
+
+function ingestionJobSource(filename, policy) {
+  const source = { filename };
+  if (policy === "adopt") return source;
+  const url = byId("ingestion-url").value.trim();
+  const repository = byId("ingestion-repository").value.trim();
+  const revision = byId("ingestion-revision").value.trim();
+  if (!url && !repository) throw new Error("Provide an artifact URL or a repository for the download.");
+  if (url) source.url = url;
+  if (repository) source.repository = repository;
+  if (revision) source.revision = revision;
+  return source;
+}
+
+function ingestionRejectPolicy(body) {
+  if (!byId("ingestion-allow-download").checked) throw new Error("Download authorization is required for the reject policy.");
+  body.allow_download = true;
+}
+
+function ingestionReplacePolicy(body) {
+  if (!byId("ingestion-allow-download").checked) throw new Error("Download authorization is required for replacement.");
+  if (!byId("ingestion-allow-replace").checked) throw new Error("Replacement authorization is required.");
+  if (!byId("ingestion-ack-window").checked) throw new Error("The exclusive-window acknowledgment is required; a replaced artifact is not retained.");
+  body.allow_download = true;
+  body.allow_replacement = true;
+  body.acknowledge_exclusive_window = true;
+}
+
+function ingestionAdoptPolicy(body) {
+  if (!byId("ingestion-ack-adopt").checked) throw new Error("The unverified-source acknowledgment is required to adopt a local file.");
+  body.allow_adoption = true;
+  body.acknowledge_unverified_source = true;
 }
 
 async function startIngestionJob(event) {
@@ -830,17 +861,18 @@ function renderIngestionJob(job) {
   content.replaceChildren();
   const source = job.source || {};
   const started = job.started_at ? `Started ${new Date(job.started_at).toLocaleString()}.` : "Started time unknown.";
-  ingestionParagraph(content, `Source: ${source.repository || source.filename || "unknown"}${source.revision ? ` @ ${source.revision}` : ""}. ${started}`);
+  const revisionNote = source.revision ? ` @ ${source.revision}` : "";
+  smallNoteParagraph(content, `Source: ${source.repository || source.filename || "unknown"}${revisionNote}. ${started}`);
   const result = job.result || {};
   if (result.publication || result.bytes || result.sha256) {
-    ingestionParagraph(content, `Publication ${result.publication || "unknown"}; durability ${result.durability || "unknown"}; ${result.bytes || 0} bytes; sha256 ${result.sha256 || "unknown"}; integrity ${result.integrity || "unknown"}.`);
+    smallNoteParagraph(content, `Publication ${result.publication || "unknown"}; durability ${result.durability || "unknown"}; ${result.bytes || 0} bytes; sha256 ${result.sha256 || "unknown"}; integrity ${result.integrity || "unknown"}.`);
   }
   const metadata = result.metadata || {};
   if (metadata.name || metadata.architecture || metadata.tensor_count !== undefined) {
-    ingestionParagraph(content, `GGUF metadata: name ${metadata.name || "unknown"}; architecture ${metadata.architecture || "unknown"}; tensors ${metadata.tensor_count ?? "unknown"}; metadata keys ${metadata.metadata_keys ?? "unknown"}.`);
+    smallNoteParagraph(content, `GGUF metadata: name ${metadata.name || "unknown"}; architecture ${metadata.architecture || "unknown"}; tensors ${metadata.tensor_count ?? "unknown"}; metadata keys ${metadata.metadata_keys ?? "unknown"}.`);
   }
   if ((job.error_codes || []).length > 0) {
-    ingestionParagraph(content, `Error codes: ${job.error_codes.join(", ")}. Inspect before any retry; nothing is retried automatically.`);
+    smallNoteParagraph(content, `Error codes: ${job.error_codes.join(", ")}. Inspect before any retry; nothing is retried automatically.`);
   }
   byId("ingestion-cancel-job").hidden = job.state !== "running";
 }
@@ -857,7 +889,7 @@ async function refreshIngestionJob() {
 }
 
 async function cancelIngestionJob() {
-  if (!ingestionCurrentJob || ingestionCurrentJob.state !== "running") return;
+  if (ingestionCurrentJob?.state !== "running") return;
   try {
     await pairingRequest(`/admin/api/v1/management/ingestion/jobs/${encodeURIComponent(ingestionCurrentJob.id)}/cancel`, "POST");
     ingestionNotice("Cancel requested. Refresh job status to confirm; the job may already be finishing.", false);
@@ -912,9 +944,10 @@ function renderIngestionPreview(result) {
   byId("ingestion-preview-summary").textContent = `Target ${preview.target_id || "unknown"}; model ${preview.model_id || "unknown"}; validation ${preview.validation || "unknown"}; review revision ${result.review_revision || "unknown"}.`;
   const content = byId("ingestion-preview-content");
   content.replaceChildren();
-  ingestionParagraph(content, `Artifact ${artifact.record_id || "unknown"}: presence ${artifact.presence || "unknown"}; record match ${artifact.record_match || "unknown"}; integrity ${artifact.integrity || "unknown"}; backend access ${artifact.backend_access || "unknown"}; revision ${artifact.revision || "unknown"}.`);
+  smallNoteParagraph(content, `Artifact ${artifact.record_id || "unknown"}: presence ${artifact.presence || "unknown"}; record match ${artifact.record_match || "unknown"}; integrity ${artifact.integrity || "unknown"}; backend access ${artifact.backend_access || "unknown"}; revision ${artifact.revision || "unknown"}.`);
   const command = preview.command || {};
-  ingestionParagraph(content, `Command: ${command.command || "unknown"}${(command.device_environment || []).length > 0 ? `; environment ${command.device_environment.join(", ")}` : ""}.`);
+  const deviceEnvironment = (command.device_environment || []).length > 0 ? `; environment ${command.device_environment.join(", ")}` : "";
+  smallNoteParagraph(content, `Command: ${command.command || "unknown"}${deviceEnvironment}.`);
   byId("ingestion-preview").hidden = false;
 }
 
@@ -1025,10 +1058,7 @@ async function rollbackIngestion() {
 }
 
 function remoteSettingsNotice(message, isError = false) {
-  const notice = byId("remote-settings-notice");
-  notice.textContent = message;
-  notice.classList.toggle("notice-error", isError);
-  notice.hidden = !message;
+  setNoticeState("remote-settings-notice", message, isError);
 }
 
 async function loadRemoteGrants(event) {
@@ -1081,6 +1111,12 @@ function resetRemoteSettings() {
   remoteSettings = null;
   remoteProposal = null;
   byId("remote-grant-selection").hidden = true;
+  resetRemoteSettingsForm();
+}
+
+// resetRemoteSettingsForm clears every typed input and hides every result
+// pane, so a new grant load or model change always starts from a blank form.
+function resetRemoteSettingsForm() {
   byId("remote-settings-current").hidden = true;
   byId("remote-settings-form").hidden = true;
   byId("remote-settings-preview").hidden = true;
@@ -1102,17 +1138,7 @@ function populateRemoteModels() {
   remoteSnapshot = null;
   remotePreview = null;
   remoteProposal = null;
-  byId("remote-settings-current").hidden = true;
-  byId("remote-settings-form").hidden = true;
-  byId("remote-settings-preview").hidden = true;
-  byId("remote-settings-review").hidden = true;
-  byId("remote-operation").hidden = true;
-  byId("remote-create-proposal").disabled = false;
-  byId("remote-recover-proposal").hidden = true;
-  byId("remote-apply").disabled = false;
-  for (const id of ["setting-context", "setting-fit-context", "setting-fit-target", "setting-cache-ram"]) byId(id).value = "";
-  byId("setting-fit").value = "";
-  for (const id of ["ack-review", "ack-disruption", "ack-exclusive"]) byId(id).checked = false;
+  resetRemoteSettingsForm();
   const models = byId("remote-model-select");
   models.replaceChildren();
   for (const modelID of remoteGrant.model_ids) {
@@ -1323,19 +1349,12 @@ function renderMembers(memberData) {
     const fingerprint = document.createElement("td");
     const paired = document.createElement("td");
     const action = document.createElement("td");
-    const revoke = document.createElement("button");
     node.textContent = member.node_id;
     fingerprint.textContent = member.certificate_sha256;
     paired.textContent = new Date(member.paired_at).toLocaleString();
-    revoke.type = "button";
-    revoke.className = "button quiet";
-    revoke.textContent = "Revoke identity";
-    revoke.addEventListener("click", () => {
-      if (window.confirm(`Revoke ${member.node_id}? This blocks it immediately and requires a new identity certificate to pair again.`)) {
-        void removePairing(`/admin/api/v1/federation/members/${encodeURIComponent(member.node_id)}`, "Identity revoked. A new certificate is required to pair this node again.");
-      }
-    });
-    action.append(revoke);
+    action.append(confirmActionButton("Revoke identity", `Revoke ${member.node_id}? This blocks it immediately and requires a new identity certificate to pair again.`, () => {
+      void removePairing(`/admin/api/v1/federation/members/${encodeURIComponent(member.node_id)}`, "Identity revoked. A new certificate is required to pair this node again.");
+    }));
     row.append(node, fingerprint, paired, action);
     members.append(row);
   }
@@ -1364,6 +1383,19 @@ function renderInvitations(invitationData) {
   }
 }
 
+// confirmActionButton builds a quiet table button that confirms before acting,
+// so every grant-revoke row shares one confirmation gate.
+function confirmActionButton(label, confirmMessage, onConfirm) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "button quiet";
+  button.textContent = label;
+  button.addEventListener("click", () => {
+    if (window.confirm(confirmMessage)) onConfirm();
+  });
+  return button;
+}
+
 function renderOwnerGrants(grantData) {
   const grantsTable = byId("owner-grants");
   grantsTable.replaceChildren();
@@ -1378,19 +1410,12 @@ function renderOwnerGrants(grantData) {
     const scope = document.createElement("td");
     const expires = document.createElement("td");
     const action = document.createElement("td");
-    const revoke = document.createElement("button");
     requester.textContent = grant.requester_node_id;
     scope.textContent = `${grant.backend_id} / ${grant.target_id}: ${(grant.model_ids || []).join(", ")}`;
     expires.textContent = new Date(grant.expires_at).toLocaleString();
-    revoke.type = "button";
-    revoke.className = "button quiet";
-    revoke.textContent = "Revoke grant";
-    revoke.addEventListener("click", () => {
-      if (window.confirm(`Revoke the settings grant for ${grant.requester_node_id} on ${grant.target_id}?`)) {
-        void removePairing(`/admin/api/v1/federation/grants/${encodeURIComponent(grant.id)}`, "Settings grant revoked.");
-      }
-    });
-    action.append(revoke);
+    action.append(confirmActionButton("Revoke grant", `Revoke the settings grant for ${grant.requester_node_id} on ${grant.target_id}?`, () => {
+      void removePairing(`/admin/api/v1/federation/grants/${encodeURIComponent(grant.id)}`, "Settings grant revoked.");
+    }));
     row.append(requester, scope, expires, action);
     grantsTable.append(row);
   }
@@ -1410,19 +1435,12 @@ function renderCatalogGrants(catalogGrantData) {
     const fingerprint = document.createElement("td");
     const state = document.createElement("td");
     const action = document.createElement("td");
-    const revoke = document.createElement("button");
     node.textContent = grant.node_id;
     fingerprint.textContent = grant.certificate_sha256;
     state.textContent = grant.current_fingerprint ? "Fingerprint matches current paired identity" : "Fingerprint is no longer paired; re-grant explicitly";
-    revoke.type = "button";
-    revoke.className = "button quiet";
-    revoke.textContent = "Revoke catalog read";
-    revoke.addEventListener("click", () => {
-      if (window.confirm(`Revoke catalog read for ${grant.node_id}? This does not revoke identity membership.`)) {
-        void removeCatalogGrant(grant.node_id);
-      }
-    });
-    action.append(revoke);
+    action.append(confirmActionButton("Revoke catalog read", `Revoke catalog read for ${grant.node_id}? This does not revoke identity membership.`, () => {
+      void removeCatalogGrant(grant.node_id);
+    }));
     row.append(node, fingerprint, state, action);
     catalogTable.append(row);
   }
@@ -1444,21 +1462,14 @@ function renderInferenceGrants(inferenceGrantData) {
     const outgoing = document.createElement("td");
     const state = document.createElement("td");
     const action = document.createElement("td");
-    const revoke = document.createElement("button");
     node.textContent = grant.node_id;
     fingerprint.textContent = grant.certificate_sha256;
     incoming.textContent = grant.allow_incoming_inference ? "Allowed" : "Off";
     outgoing.textContent = grant.route_outgoing_inference ? "Allowed" : "Off";
     state.textContent = grant.current_fingerprint ? "Fingerprint matches current paired identity" : "Fingerprint is no longer paired; re-grant explicitly";
-    revoke.type = "button";
-    revoke.className = "button quiet";
-    revoke.textContent = "Revoke inference";
-    revoke.addEventListener("click", () => {
-      if (window.confirm(`Revoke all inference permissions for ${grant.node_id}? Catalog read remains separate.`)) {
-        void removeInferenceGrant(grant.node_id);
-      }
-    });
-    action.append(revoke);
+    action.append(confirmActionButton("Revoke inference", `Revoke all inference permissions for ${grant.node_id}? Catalog read remains separate.`, () => {
+      void removeInferenceGrant(grant.node_id);
+    }));
     row.append(node, fingerprint, incoming, outgoing, state, action);
     inferenceTable.append(row);
   }

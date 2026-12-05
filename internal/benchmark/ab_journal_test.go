@@ -38,13 +38,14 @@ func abBaseSnapshot(workflowID string, sequence int, phase ABPhase) ABJournalSna
 	}
 }
 
-// abCarry forwards state references from the previous snapshot so each
-// snapshot remains a complete state record. The recorded restore outcome is
-// carried once set so completion can be validated against it. Phase-specific
-// apply fields are never carried; they describe the current phase only. The
-// operator confirmation is per-variant workflow state: it may only be carried
-// forward within the same workflow, never across workflows sharing a
-// comparison ID.
+// abCarry is an independent test oracle for proxy.abCarryForward. It forwards
+// state references from the previous snapshot so each snapshot remains a
+// complete state record. The recorded restore outcome is carried once set so
+// completion can be validated against it. Phase-specific apply fields are
+// never carried; they describe the current phase only. Operator confirmation
+// may only be carried within the same workflow, never across workflows sharing
+// a comparison ID. Keep this mirror independent so journal lifecycle fixtures
+// can validate the production carry-forward contract.
 func abCarry(previous, next ABJournalSnapshot) ABJournalSnapshot {
 	if next.TargetID == "" {
 		next.TargetID = previous.TargetID

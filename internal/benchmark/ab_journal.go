@@ -819,6 +819,20 @@ func readABSnapshotFile(path string) (ABJournalSnapshot, error) {
 	return snapshot, nil
 }
 
+// abJournalWriteVocabulary supplies the A/B journal store's exact error
+// strings for each failure step of the shared immutable-write primitive.
+var abJournalWriteVocabulary = immutableWriteVocabulary{
+	tempCreated:     errors.New("temporary A/B journal file could not be created"),
+	permissions:     errors.New("A/B journal permissions could not be restricted"),
+	written:         errors.New("A/B journal snapshot could not be written"),
+	synced:          errors.New("A/B journal snapshot could not be synchronized"),
+	closed:          errors.New("A/B journal snapshot could not be closed"),
+	committed:       errors.New("A/B journal snapshot could not be committed without overwriting an existing file"),
+	tempRemoved:     errors.New("temporary A/B journal file could not be removed"),
+	directoryOpened: errors.New("A/B journal directory could not be opened"),
+	directorySynced: errors.New("A/B journal directory could not be synchronized"),
+}
+
 func (j *ABJournal) writeABSnapshot(snapshot ABJournalSnapshot) error {
 	if err := j.ensureABJournalDirectory(); err != nil {
 		return err
@@ -831,43 +845,7 @@ func (j *ABJournal) writeABSnapshot(snapshot ABJournalSnapshot) error {
 		return errors.New("A/B journal snapshot exceeds the size limit")
 	}
 	name := fmt.Sprintf("%s-%06d.json", snapshot.WorkflowID, snapshot.Sequence)
-	target := filepath.Join(j.journalDirectory(), name)
-	temp, err := os.CreateTemp(j.journalDirectory(), ".ab-journal-*")
-	if err != nil {
-		return errors.New("temporary A/B journal file could not be created")
-	}
-	tempName := temp.Name()
-	defer os.Remove(tempName)
-	if err := temp.Chmod(0600); err != nil {
-		_ = temp.Close()
-		return errors.New("A/B journal permissions could not be restricted")
-	}
-	if _, err := temp.Write(data); err != nil {
-		_ = temp.Close()
-		return errors.New("A/B journal snapshot could not be written")
-	}
-	if err := temp.Sync(); err != nil {
-		_ = temp.Close()
-		return errors.New("A/B journal snapshot could not be synchronized")
-	}
-	if err := temp.Close(); err != nil {
-		return errors.New("A/B journal snapshot could not be closed")
-	}
-	if err := os.Link(tempName, target); err != nil {
-		return errors.New("A/B journal snapshot could not be committed without overwriting an existing file")
-	}
-	if err := os.Remove(tempName); err != nil {
-		return errors.New("temporary A/B journal file could not be removed")
-	}
-	dir, err := os.Open(j.journalDirectory())
-	if err != nil {
-		return errors.New("A/B journal directory could not be opened")
-	}
-	defer dir.Close()
-	if err := dir.Sync(); err != nil {
-		return errors.New("A/B journal directory could not be synchronized")
-	}
-	return nil
+	return writeImmutableFile(j.journalDirectory(), ".ab-journal-*", name, data, abJournalWriteVocabulary)
 }
 
 func (j *ABJournal) ensureABJournalDirectory() (err error) {

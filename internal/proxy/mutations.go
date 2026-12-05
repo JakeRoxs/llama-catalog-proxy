@@ -30,6 +30,38 @@ func (r *Reloader) serveMutation(w http.ResponseWriter, req *http.Request, state
 		http.NotFound(w, req)
 		return
 	}
+	r.withMutationRequest(w, req, func() {
+		const proposals = "/management/v1/proposals/"
+		const backups = "/management/v1/backups/"
+		operation := "apply"
+		id := strings.TrimSuffix(strings.TrimPrefix(req.URL.Path, proposals), "/apply")
+		if strings.HasPrefix(req.URL.Path, backups) {
+			operation = "rollback"
+			id = strings.TrimSuffix(strings.TrimPrefix(req.URL.Path, backups), "/rollback")
+		}
+
+		r.lifecycleMu.Lock()
+		if r.stopped || r.state.Load() != state {
+			r.lifecycleMu.Unlock()
+			http.Error(w, managementConfigChangedMsg, http.StatusServiceUnavailable)
+			return
+		}
+		result, err := r.runMutation(state, operation, id)
+		r.lifecycleMu.Unlock()
+
+		r.writeMutationOutcome(w, operation, result, err)
+	})
+}
+
+// withMutationRequest validates the management mutation request contract
+// shared by the management listener and the admin creation adapters: POST
+// method, JSON content type without content encoding, the management slot,
+// the size-capped body read, strict JSON, and the three review
+// acknowledgements. proceed runs only when every guard passes, while the
+// slot is held; the slot is released when withMutationRequest returns. The
+// lifecycle recheck, audit wrapping, and outcome mapping stay
+// caller-specific.
+func (r *Reloader) withMutationRequest(w http.ResponseWriter, req *http.Request, proceed func()) {
 	if req.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -44,7 +76,7 @@ func (r *Reloader) serveMutation(w http.ResponseWriter, req *http.Request, state
 	case r.managementSlots <- struct{}{}:
 		defer func() { <-r.managementSlots }()
 	default:
-		http.Error(w, "management service busy", http.StatusServiceUnavailable)
+		http.Error(w, managementBusyMsg, http.StatusServiceUnavailable)
 		return
 	}
 	if req.Body == nil {
@@ -72,24 +104,12 @@ func (r *Reloader) serveMutation(w http.ResponseWriter, req *http.Request, state
 		http.Error(w, "review, disruption, and exclusive-window acknowledgements are required", http.StatusBadRequest)
 		return
 	}
-	const proposals = "/management/v1/proposals/"
-	const backups = "/management/v1/backups/"
-	operation := "apply"
-	id := strings.TrimSuffix(strings.TrimPrefix(req.URL.Path, proposals), "/apply")
-	if strings.HasPrefix(req.URL.Path, backups) {
-		operation = "rollback"
-		id = strings.TrimSuffix(strings.TrimPrefix(req.URL.Path, backups), "/rollback")
-	}
+	proceed()
+}
 
-	r.lifecycleMu.Lock()
-	if r.stopped || r.state.Load() != state {
-		r.lifecycleMu.Unlock()
-		http.Error(w, "management configuration changed", http.StatusServiceUnavailable)
-		return
-	}
-	result, err := r.runMutation(state, operation, id)
-	r.lifecycleMu.Unlock()
-
+// writeMutationOutcome maps the mutation result to the response shape, logs
+// the disposition, and writes the JSON response.
+func (r *Reloader) writeMutationOutcome(w http.ResponseWriter, operation string, result modelconfig.MutationResult, err error) {
 	response, code := mutationOutcome(result, err)
 	r.logger.Info("management mutation", "operation", operation, "status", response.Status,
 		"durability", response.Durability, "error", response.Error)

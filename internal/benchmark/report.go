@@ -156,6 +156,82 @@ func validComparisonWorkloadCount(report ComparisonReport) bool {
 	return specs != nil && len(report.Workloads) == len(specs)
 }
 
+// immutableWriteVocabulary carries the caller-specific errors returned at
+// each step of the shared immutable atomic-write primitive. Pre-building the
+// errors keeps every caller's exact error vocabulary while the primitive
+// itself stays generic and free of message construction.
+type immutableWriteVocabulary struct {
+	tempCreated     error
+	permissions     error
+	written         error
+	synced          error
+	closed          error
+	committed       error
+	tempRemoved     error
+	directoryOpened error
+	directorySynced error
+}
+
+// writeImmutableFile is the shared durable write primitive used by the
+// benchmark report writer and the A/B journal store. It commits data as a new
+// file named name inside directory: a 0600 temp file is written, fsynced, and
+// closed, then hard-linked into place so an existing target is never
+// overwritten, the temp file is removed, and the directory is fsynced. Each
+// failure returns the caller's pre-built error for that step. The directory
+// must already exist with private permissions; directory validation stays
+// with the callers.
+func writeImmutableFile(directory, pattern, name string, data []byte, vocab immutableWriteVocabulary) error {
+	temp, err := os.CreateTemp(directory, pattern)
+	if err != nil {
+		return vocab.tempCreated
+	}
+	tempName := temp.Name()
+	defer os.Remove(tempName)
+	if err := temp.Chmod(0600); err != nil {
+		_ = temp.Close()
+		return vocab.permissions
+	}
+	if _, err := temp.Write(data); err != nil {
+		_ = temp.Close()
+		return vocab.written
+	}
+	if err := temp.Sync(); err != nil {
+		_ = temp.Close()
+		return vocab.synced
+	}
+	if err := temp.Close(); err != nil {
+		return vocab.closed
+	}
+	target := filepath.Join(directory, name)
+	if err := os.Link(tempName, target); err != nil {
+		return vocab.committed
+	}
+	if err := os.Remove(tempName); err != nil {
+		return vocab.tempRemoved
+	}
+	dir, err := os.Open(directory)
+	if err != nil {
+		return vocab.directoryOpened
+	}
+	defer dir.Close()
+	if err := dir.Sync(); err != nil {
+		return vocab.directorySynced
+	}
+	return nil
+}
+
+var reportWriteVocabulary = immutableWriteVocabulary{
+	tempCreated:     errors.New("temporary benchmark report could not be created"),
+	permissions:     errors.New("benchmark report permissions could not be restricted"),
+	written:         errors.New("benchmark report could not be written"),
+	synced:          errors.New("benchmark report could not be synchronized"),
+	closed:          errors.New("benchmark report could not be closed"),
+	committed:       errors.New("benchmark report could not be committed without overwriting an existing file"),
+	tempRemoved:     errors.New("temporary benchmark report could not be removed"),
+	directoryOpened: errors.New("benchmark report directory could not be opened"),
+	directorySynced: errors.New("benchmark report directory could not be synchronized"),
+}
+
 func writeNewReport(directory, name string, data []byte) error {
 	if filepath.Base(name) != name || name == "." || name == string(filepath.Separator) {
 		return errors.New("invalid benchmark report filename")
@@ -170,42 +246,5 @@ func writeNewReport(directory, name string, data []byte) error {
 	if err := os.Chmod(directory, 0700); err != nil {
 		return errors.New("benchmark report directory permissions could not be restricted")
 	}
-
-	temp, err := os.CreateTemp(directory, ".benchmark-report-*")
-	if err != nil {
-		return errors.New("temporary benchmark report could not be created")
-	}
-	tempName := temp.Name()
-	defer os.Remove(tempName)
-	if err := temp.Chmod(0600); err != nil {
-		_ = temp.Close()
-		return errors.New("benchmark report permissions could not be restricted")
-	}
-	if _, err := temp.Write(data); err != nil {
-		_ = temp.Close()
-		return errors.New("benchmark report could not be written")
-	}
-	if err := temp.Sync(); err != nil {
-		_ = temp.Close()
-		return errors.New("benchmark report could not be synchronized")
-	}
-	if err := temp.Close(); err != nil {
-		return errors.New("benchmark report could not be closed")
-	}
-	target := filepath.Join(directory, name)
-	if err := os.Link(tempName, target); err != nil {
-		return errors.New("benchmark report could not be committed without overwriting an existing file")
-	}
-	if err := os.Remove(tempName); err != nil {
-		return errors.New("temporary benchmark report could not be removed")
-	}
-	dir, err := os.Open(directory)
-	if err != nil {
-		return errors.New("benchmark report directory could not be opened")
-	}
-	defer dir.Close()
-	if err := dir.Sync(); err != nil {
-		return errors.New("benchmark report directory could not be synchronized")
-	}
-	return nil
+	return writeImmutableFile(directory, ".benchmark-report-*", name, data, reportWriteVocabulary)
 }

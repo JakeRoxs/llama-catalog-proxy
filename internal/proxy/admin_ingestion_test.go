@@ -364,6 +364,21 @@ func TestAdminCreationBusyAndMethodGuards(t *testing.T) {
 	}
 }
 
+// TestAdminCreationMutationBusyGuard requires the shared mutation request
+// contract to fail closed with the busy 503 on the admin apply surface when
+// the management slot is held, before any body is read or audited.
+func TestAdminCreationMutationBusyGuard(t *testing.T) {
+	r, _ := newAdminIngestionReloader(t, true)
+	r.managementSlots <- struct{}{}
+	response := adminIngestionRequest(t, r, "operator", http.MethodPost,
+		adminManagementPath+"/creation/proposals/"+adminTestProposalID+"/apply",
+		`{"acknowledge_review":true,"acknowledge_disruption":true,"acknowledge_exclusive_window":true}`)
+	if response.Code != http.StatusServiceUnavailable || !strings.Contains(response.Body.String(), managementBusyMsg) {
+		t.Fatalf("busy apply = %d %s", response.Code, response.Body.String())
+	}
+	<-r.managementSlots
+}
+
 // adminHTTPOriginRequest issues an admin creation preview with an explicit
 // Origin header and cookie name, exercising the origin/CSRF gates in both
 // the default HTTPS-only mode and the allow_http_origin opt-in.

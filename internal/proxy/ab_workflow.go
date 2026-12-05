@@ -298,13 +298,25 @@ func abDecodeAcks(w http.ResponseWriter, req *http.Request) (abAckRequest, bool)
 	return input, true
 }
 
+// abAuditFinalization carries the audit context for one completed A/B
+// mutation so the finalization helper takes a single contextual parameter.
+// The transaction reports the actual outcome; the journal remains the durable
+// record.
+type abAuditFinalization struct {
+	tx            *auditlog.Transaction
+	phase         string
+	outcome       benchmark.ABOutcome
+	targetID      string
+	modelID       string
+	correlationID string
+}
+
 // abFinalizeAudit records the audit outcome for a completed A/B mutation and
 // writes the shared audit-completion response when finalization fails, so an
 // unknown outcome is never reported as success.
-func abFinalizeAudit(r *Reloader, w http.ResponseWriter, tx *auditlog.Transaction, phase string,
-	outcome benchmark.ABOutcome, targetID, modelID, correlationID string) bool {
-	if err := abFinishAudit(tx, outcome, targetID, modelID, correlationID); err != nil {
-		r.logger.Error("A/B "+phase+" audit completion failed", "error", err)
+func abFinalizeAudit(r *Reloader, w http.ResponseWriter, final abAuditFinalization) bool {
+	if err := abFinishAudit(final.tx, final.outcome, final.targetID, final.modelID, final.correlationID); err != nil {
+		r.logger.Error("A/B "+final.phase+" audit completion failed", "error", err)
 		http.Error(w, "audit completion unavailable; outcome unknown", http.StatusServiceUnavailable)
 		return false
 	}
@@ -367,6 +379,64 @@ func abPreValidDiff(diff []benchmark.ABSettingChange) bool {
 	return true
 }
 
+// abWorkflowGuard holds the management slot and the lifecycle lock for one A/B
+// workflow mutation. releaseLock drops the lifecycle lock once so the handler
+// can write its response and finalize its audit without holding it;
+// releaseSlot drops the management slot once when the handler returns. Both are
+// idempotent, so a handler may release either early and still defer the other.
+type abWorkflowGuard struct {
+	r        *Reloader
+	lockHeld bool
+	slotHeld bool
+}
+
+func (g *abWorkflowGuard) releaseLock() {
+	if g == nil || !g.lockHeld {
+		return
+	}
+	g.lockHeld = false
+	g.r.lifecycleMu.Unlock()
+}
+
+func (g *abWorkflowGuard) releaseSlot() {
+	if g == nil || !g.slotHeld {
+		return
+	}
+	g.slotHeld = false
+	<-g.r.managementSlots
+}
+
+// abAcquireWorkflowGuard takes the management slot and the lifecycle lock for
+// one A/B workflow mutation and re-checks that the reloader state pointer has
+// not changed. It returns the guard and false when the action is rejected.
+// onBlocked, when set, records the not-written audit outcome before the
+// rejection response so the audit is never written after the response.
+func (r *Reloader) abAcquireWorkflowGuard(w http.ResponseWriter, state *reloaderState,
+	onBlocked func()) (*abWorkflowGuard, bool) {
+	select {
+	case r.managementSlots <- struct{}{}:
+	default:
+		if onBlocked != nil {
+			onBlocked()
+		}
+		http.Error(w, managementBusyMsg, http.StatusServiceUnavailable)
+		return nil, false
+	}
+	guard := &abWorkflowGuard{r: r, slotHeld: true}
+	r.lifecycleMu.Lock()
+	guard.lockHeld = true
+	if r.stopped || r.state.Load() != state {
+		guard.releaseLock()
+		if onBlocked != nil {
+			onBlocked()
+		}
+		http.Error(w, managementConfigChangedMsg, http.StatusServiceUnavailable)
+		guard.releaseSlot()
+		return nil, false
+	}
+	return guard, true
+}
+
 func (r *Reloader) abWorkflowPropose(w http.ResponseWriter, req *http.Request, state *reloaderState,
 	journal *benchmark.ABJournal, id string, workflowState benchmark.ABJournalState) {
 	if !abPhaseAllowed(workflowState, benchmark.ABPhaseOpen) {
@@ -408,22 +478,14 @@ func (r *Reloader) abWorkflowPropose(w http.ResponseWriter, req *http.Request, s
 		http.Error(w, "could not create proposal", http.StatusServiceUnavailable)
 		return
 	}
-	select {
-	case r.managementSlots <- struct{}{}:
-		defer func() { <-r.managementSlots }()
-	default:
-		http.Error(w, managementBusyMsg, http.StatusServiceUnavailable)
+	guard, ok := r.abAcquireWorkflowGuard(w, state, nil)
+	if !ok {
 		return
 	}
-	r.lifecycleMu.Lock()
-	if r.stopped || r.state.Load() != state {
-		r.lifecycleMu.Unlock()
-		http.Error(w, managementConfigChangedMsg, http.StatusServiceUnavailable)
-		return
-	}
+	defer guard.releaseSlot()
 	proposalDir := state.management.ProposalStore.Directory
 	if err := modelconfig.SaveProposal(proposalDir, proposal); err != nil {
-		r.lifecycleMu.Unlock()
+		guard.releaseLock()
 		writeProposalError(w, err)
 		return
 	}
@@ -439,7 +501,7 @@ func (r *Reloader) abWorkflowPropose(w http.ResponseWriter, req *http.Request, s
 	}
 	next = abCarryForward(workflowState.Snapshot, next)
 	appendErr := journal.Append(id, workflowState.Sequence, next)
-	r.lifecycleMu.Unlock()
+	guard.releaseLock()
 	if appendErr != nil {
 		r.writeABError(w, appendErr)
 		return
@@ -483,21 +545,13 @@ func (r *Reloader) abWorkflowApply(w http.ResponseWriter, req *http.Request, sta
 		http.Error(w, auditStoreUnavailableMsg, http.StatusServiceUnavailable)
 		return
 	}
-	select {
-	case r.managementSlots <- struct{}{}:
-		defer func() { <-r.managementSlots }()
-	default:
+	guard, ok := r.abAcquireWorkflowGuard(w, state, func() {
 		_ = abFinishAudit(tx, benchmark.ABOutcomeNotWritten, proposal.TargetID, proposal.ModelID, proposalID)
-		http.Error(w, managementBusyMsg, http.StatusServiceUnavailable)
+	})
+	if !ok {
 		return
 	}
-	r.lifecycleMu.Lock()
-	if r.stopped || r.state.Load() != state {
-		r.lifecycleMu.Unlock()
-		_ = abFinishAudit(tx, benchmark.ABOutcomeNotWritten, proposal.TargetID, proposal.ModelID, proposalID)
-		http.Error(w, managementConfigChangedMsg, http.StatusServiceUnavailable)
-		return
-	}
+	defer guard.releaseSlot()
 	intent := benchmark.ABJournalSnapshot{
 		SchemaVersion: benchmark.ABJournalSchemaVersion,
 		WorkflowID:    id,
@@ -507,7 +561,7 @@ func (r *Reloader) abWorkflowApply(w http.ResponseWriter, req *http.Request, sta
 	}
 	intent = abCarryForward(workflowState.Snapshot, intent)
 	if err := journal.Append(id, workflowState.Sequence, intent); err != nil {
-		r.lifecycleMu.Unlock()
+		guard.releaseLock()
 		_ = abFinishAudit(tx, benchmark.ABOutcomeNotWritten, proposal.TargetID, proposal.ModelID, proposalID)
 		r.writeABError(w, err)
 		return
@@ -533,13 +587,20 @@ func (r *Reloader) abWorkflowApply(w http.ResponseWriter, req *http.Request, sta
 	}
 	resolved = abCarryForward(intent, resolved)
 	appendErr := journal.Append(id, workflowState.Sequence+1, resolved)
-	r.lifecycleMu.Unlock()
+	guard.releaseLock()
 	if appendErr != nil {
 		_ = abFinishAudit(tx, outcome, proposal.TargetID, proposal.ModelID, proposalID)
 		r.writeABError(w, appendErr)
 		return
 	}
-	if !abFinalizeAudit(r, w, tx, "apply", outcome, proposal.TargetID, proposal.ModelID, proposalID) {
+	if !abFinalizeAudit(r, w, abAuditFinalization{
+		tx:            tx,
+		phase:         "apply",
+		outcome:       outcome,
+		targetID:      proposal.TargetID,
+		modelID:       proposal.ModelID,
+		correlationID: proposalID,
+	}) {
 		return
 	}
 	code := http.StatusOK
@@ -615,19 +676,11 @@ func (r *Reloader) abWorkflowConfirm(w http.ResponseWriter, req *http.Request, s
 	if _, ok := abResolveBackupRecord(w, state, workflowState.Snapshot); !ok {
 		return
 	}
-	select {
-	case r.managementSlots <- struct{}{}:
-		defer func() { <-r.managementSlots }()
-	default:
-		http.Error(w, managementBusyMsg, http.StatusServiceUnavailable)
+	guard, ok := r.abAcquireWorkflowGuard(w, state, nil)
+	if !ok {
 		return
 	}
-	r.lifecycleMu.Lock()
-	if r.stopped || r.state.Load() != state {
-		r.lifecycleMu.Unlock()
-		http.Error(w, managementConfigChangedMsg, http.StatusServiceUnavailable)
-		return
-	}
+	defer guard.releaseSlot()
 	now := time.Now().UTC()
 	next := benchmark.ABJournalSnapshot{
 		SchemaVersion:       benchmark.ABJournalSchemaVersion,
@@ -641,7 +694,7 @@ func (r *Reloader) abWorkflowConfirm(w http.ResponseWriter, req *http.Request, s
 	}
 	next = abCarryForward(workflowState.Snapshot, next)
 	appendErr := journal.Append(id, workflowState.Sequence, next)
-	r.lifecycleMu.Unlock()
+	guard.releaseLock()
 	if appendErr != nil {
 		r.writeABError(w, appendErr)
 		return
@@ -751,19 +804,11 @@ func (r *Reloader) abWorkflowMeasure(w http.ResponseWriter, req *http.Request, s
 	if _, ok := abResolveBackupRecord(w, state, workflowState.Snapshot); !ok {
 		return
 	}
-	select {
-	case r.managementSlots <- struct{}{}:
-		defer func() { <-r.managementSlots }()
-	default:
-		http.Error(w, managementBusyMsg, http.StatusServiceUnavailable)
+	guard, ok := r.abAcquireWorkflowGuard(w, state, nil)
+	if !ok {
 		return
 	}
-	r.lifecycleMu.Lock()
-	if r.stopped || r.state.Load() != state {
-		r.lifecycleMu.Unlock()
-		http.Error(w, managementConfigChangedMsg, http.StatusServiceUnavailable)
-		return
-	}
+	defer guard.releaseSlot()
 	next := benchmark.ABJournalSnapshot{
 		SchemaVersion:  benchmark.ABJournalSchemaVersion,
 		WorkflowID:     id,
@@ -776,7 +821,7 @@ func (r *Reloader) abWorkflowMeasure(w http.ResponseWriter, req *http.Request, s
 	}
 	next = abCarryForward(workflowState.Snapshot, next)
 	err = journal.Append(id, workflowState.Sequence, next)
-	r.lifecycleMu.Unlock()
+	guard.releaseLock()
 	if err != nil {
 		r.writeABError(w, err)
 		return
@@ -821,21 +866,13 @@ func (r *Reloader) abWorkflowRestore(w http.ResponseWriter, req *http.Request, s
 		http.Error(w, auditStoreUnavailableMsg, http.StatusServiceUnavailable)
 		return
 	}
-	select {
-	case r.managementSlots <- struct{}{}:
-		defer func() { <-r.managementSlots }()
-	default:
+	guard, ok := r.abAcquireWorkflowGuard(w, state, func() {
 		_ = abFinishAudit(tx, benchmark.ABOutcomeNotWritten, backup.TargetID, "", backupID)
-		http.Error(w, managementBusyMsg, http.StatusServiceUnavailable)
+	})
+	if !ok {
 		return
 	}
-	r.lifecycleMu.Lock()
-	if r.stopped || r.state.Load() != state {
-		r.lifecycleMu.Unlock()
-		_ = abFinishAudit(tx, benchmark.ABOutcomeNotWritten, backup.TargetID, "", backupID)
-		http.Error(w, managementConfigChangedMsg, http.StatusServiceUnavailable)
-		return
-	}
+	defer guard.releaseSlot()
 	intent := benchmark.ABJournalSnapshot{
 		SchemaVersion: benchmark.ABJournalSchemaVersion,
 		WorkflowID:    id,
@@ -845,7 +882,7 @@ func (r *Reloader) abWorkflowRestore(w http.ResponseWriter, req *http.Request, s
 	}
 	intent = abCarryForward(workflowState.Snapshot, intent)
 	if err := journal.Append(id, workflowState.Sequence, intent); err != nil {
-		r.lifecycleMu.Unlock()
+		guard.releaseLock()
 		_ = abFinishAudit(tx, benchmark.ABOutcomeNotWritten, backup.TargetID, "", backupID)
 		r.writeABError(w, err)
 		return
@@ -863,7 +900,7 @@ func (r *Reloader) abWorkflowRestore(w http.ResponseWriter, req *http.Request, s
 	}
 	restored = abCarryForward(intent, restored)
 	if err := journal.Append(id, workflowState.Sequence+1, restored); err != nil {
-		r.lifecycleMu.Unlock()
+		guard.releaseLock()
 		_ = abFinishAudit(tx, outcome, backup.TargetID, "", backupID)
 		r.writeABError(w, err)
 		return
@@ -882,13 +919,19 @@ func (r *Reloader) abWorkflowRestore(w http.ResponseWriter, req *http.Request, s
 	}
 	completed = abCarryForward(restored, completed)
 	appendErr := journal.Append(id, workflowState.Sequence+2, completed)
-	r.lifecycleMu.Unlock()
+	guard.releaseLock()
 	if appendErr != nil {
 		_ = abFinishAudit(tx, outcome, backup.TargetID, "", backupID)
 		r.writeABError(w, appendErr)
 		return
 	}
-	if !abFinalizeAudit(r, w, tx, "restore", outcome, backup.TargetID, "", backupID) {
+	if !abFinalizeAudit(r, w, abAuditFinalization{
+		tx:            tx,
+		phase:         "restore",
+		outcome:       outcome,
+		targetID:      backup.TargetID,
+		correlationID: backupID,
+	}) {
 		return
 	}
 	code := http.StatusOK
@@ -910,19 +953,11 @@ func (r *Reloader) abWorkflowCancel(w http.ResponseWriter, req *http.Request, st
 		http.Error(w, "workflow phase does not allow cancel", http.StatusConflict)
 		return
 	}
-	select {
-	case r.managementSlots <- struct{}{}:
-		defer func() { <-r.managementSlots }()
-	default:
-		http.Error(w, managementBusyMsg, http.StatusServiceUnavailable)
+	guard, ok := r.abAcquireWorkflowGuard(w, state, nil)
+	if !ok {
 		return
 	}
-	r.lifecycleMu.Lock()
-	if r.stopped || r.state.Load() != state {
-		r.lifecycleMu.Unlock()
-		http.Error(w, managementConfigChangedMsg, http.StatusServiceUnavailable)
-		return
-	}
+	defer guard.releaseSlot()
 	next := benchmark.ABJournalSnapshot{
 		SchemaVersion: benchmark.ABJournalSchemaVersion,
 		WorkflowID:    id,
@@ -932,7 +967,7 @@ func (r *Reloader) abWorkflowCancel(w http.ResponseWriter, req *http.Request, st
 	}
 	next = abCarryForward(workflowState.Snapshot, next)
 	err := journal.Append(id, workflowState.Sequence, next)
-	r.lifecycleMu.Unlock()
+	guard.releaseLock()
 	if err != nil {
 		r.writeABError(w, err)
 		return

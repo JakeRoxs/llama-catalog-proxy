@@ -152,34 +152,45 @@ function renderProxyObservations(content, workloads) {
     for (const sample of workload.samples || []) {
       const requests = sample.requests || [];
       if (requests.length === 0) {
-        const row = document.createElement("tr");
-        cell(row, workload.name);
-        cell(row, sample.iteration);
-        cell(row, sample.status);
-        for (let index = 0; index < 7; index++) cell(row, "unknown");
-        body.appendChild(row);
+        appendUnknownRequestRow(body, workload, sample);
         rows++;
         continue;
       }
       for (const request of requests) {
-        const observation = request.proxy_observation || null;
-        const row = document.createElement("tr");
-        cell(row, workload.name);
-        cell(row, sample.iteration);
-        cell(row, sample.status);
-        cell(row, observation ? formatInt(observation.cached_tokens) : "unknown");
-        cell(row, observation ? formatInt(observation.prompt_n) : "unknown");
-        cell(row, observation ? formatInt(observation.predicted_n) : "unknown");
-        cell(row, observation ? formatMetric(observation.prompt_ms) : "unknown");
-        cell(row, observation ? formatMetric(observation.predicted_ms) : "unknown");
-        cell(row, observation ? derivedRate(observation.prompt_n, observation.prompt_ms) : "unknown");
-        cell(row, observation ? derivedRate(observation.predicted_n, observation.predicted_ms) : "unknown");
-        body.appendChild(row);
+        appendRequestObservationRow(body, workload, sample, request.proxy_observation || null);
         rows++;
       }
     }
   }
   if (rows === 0) paragraph(content, "No request evidence was recorded.");
+}
+
+function appendUnknownRequestRow(body, workload, sample) {
+  const row = document.createElement("tr");
+  cell(row, workload.name);
+  cell(row, sample.iteration);
+  cell(row, sample.status);
+  for (let index = 0; index < 7; index++) cell(row, "unknown");
+  body.appendChild(row);
+}
+
+function appendRequestObservationRow(body, workload, sample, observation) {
+  const row = document.createElement("tr");
+  cell(row, workload.name);
+  cell(row, sample.iteration);
+  cell(row, sample.status);
+  cell(row, observedValue(observation, (entry) => formatInt(entry.cached_tokens)));
+  cell(row, observedValue(observation, (entry) => formatInt(entry.prompt_n)));
+  cell(row, observedValue(observation, (entry) => formatInt(entry.predicted_n)));
+  cell(row, observedValue(observation, (entry) => formatMetric(entry.prompt_ms)));
+  cell(row, observedValue(observation, (entry) => formatMetric(entry.predicted_ms)));
+  cell(row, observedValue(observation, (entry) => derivedRate(entry.prompt_n, entry.prompt_ms)));
+  cell(row, observedValue(observation, (entry) => derivedRate(entry.predicted_n, entry.predicted_ms)));
+  body.appendChild(row);
+}
+
+function observedValue(observation, format) {
+  return observation ? format(observation) : "unknown";
 }
 
 function displayComparison(report) {
@@ -365,16 +376,20 @@ function parseModelFromFragment(hash) {
     const key = separator === -1 ? part : part.slice(0, separator);
     if (key !== "model") continue;
     if (value !== null) return "";
-    let decoded;
-    try {
-      decoded = decodeURIComponent(separator === -1 ? "" : part.slice(separator + 1));
-    } catch {
-      return "";
-    }
-    value = decoded;
+    value = decodeFragmentValue(separator === -1 ? "" : part.slice(separator + 1));
+    if (value === null) return "";
   }
   if (!value || value.length > 256) return "";
   return value;
+}
+
+// Returns the decoded value, or null when percent-decoding fails.
+function decodeFragmentValue(raw) {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
 }
 
 function applyModelPreselection() {

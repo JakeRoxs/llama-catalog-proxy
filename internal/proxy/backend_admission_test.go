@@ -180,17 +180,7 @@ func TestConfiguredComfyUIAdmissionWaitsForReleaseAndAllowsRetryAfterLoadFailure
 	backend := newBackendTestServer(t, &competingRequests, &promptRequests)
 	defer backend.Close()
 
-	cfg := baseConfig(backend.URL)
-	cfg.PathRoutes = map[string]string{"/comfyui": "default"}
-	cfg.Peer = &config.PeerConfig{
-		NodeID: "owner", Listen: "127.0.0.1:9294", TLSCertFile: "cert.pem", TLSKeyFile: "key.pem",
-		ComfyUIResultRead: &config.ComfyUIResultReadConfig{URL: comfy.URL},
-		ComfyUILease: &config.ComfyUILeaseConfig{
-			ReleaseTimeout: "5s", PollInterval: "100ms", QueueIdleSamples: 2,
-			MinimumFreeVRAMBytes: map[string]int64{"cuda:0": 800},
-			AdmissionBackends:    []string{"default"},
-		},
-	}
+	cfg := comfyUIAdmissionConfig(backend.URL, comfy.URL)
 	h := newHandler(t, cfg).(*Handler)
 	request := func(method, path string) *httptest.ResponseRecorder {
 		t.Helper()
@@ -216,6 +206,26 @@ func TestConfiguredComfyUIAdmissionWaitsForReleaseAndAllowsRetryAfterLoadFailure
 	if secondCompeting.Code != http.StatusAccepted || freeRequests.Load() != 2 || competingRequests.Load() != 2 {
 		t.Fatalf("active lease handoff status=%d frees=%d competing=%d", secondCompeting.Code, freeRequests.Load(), competingRequests.Load())
 	}
+}
+
+// comfyUIAdmissionConfig builds the shared ComfyUI admission fixture config:
+// the default backend routed at /comfyui, a peer node with result-read and
+// lease settings pointing at the ComfyUI test server, and admission limited to
+// the "default" backend. Scenario-specific adjustments (extra backends, other
+// lease values) are applied by the caller after this returns.
+func comfyUIAdmissionConfig(defaultURL, comfyURL string) config.Config {
+	cfg := baseConfig(defaultURL)
+	cfg.PathRoutes = map[string]string{"/comfyui": "default"}
+	cfg.Peer = &config.PeerConfig{
+		NodeID: "owner", Listen: "127.0.0.1:9294", TLSCertFile: "cert.pem", TLSKeyFile: "key.pem",
+		ComfyUIResultRead: &config.ComfyUIResultReadConfig{URL: comfyURL},
+		ComfyUILease: &config.ComfyUILeaseConfig{
+			ReleaseTimeout: "5s", PollInterval: "100ms", QueueIdleSamples: 2,
+			MinimumFreeVRAMBytes: map[string]int64{"cuda:0": 800},
+			AdmissionBackends:    []string{"default"},
+		},
+	}
+	return cfg
 }
 
 func newComfyTestServer(t *testing.T, freeRequests, statsRequests *atomic.Int32) *httptest.Server {

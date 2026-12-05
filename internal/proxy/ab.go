@@ -29,6 +29,8 @@ func abValidWorkflowID(id string) bool {
 // abCarryForward carries forward state references from the previous snapshot so
 // each snapshot remains a complete state record. The apply outcome is specific
 // to the current phase; activation and restoration are durable workflow facts.
+// This mirrors benchmark.abCarry in the benchmark journal tests; both sides
+// have independent tests to detect drift in the snapshot completeness contract.
 func abCarryForward(previous, next benchmark.ABJournalSnapshot) benchmark.ABJournalSnapshot {
 	if next.TargetID == "" {
 		next.TargetID = previous.TargetID

@@ -198,6 +198,15 @@ func assertRunPersistence(t *testing.T, record RunRecord) {
 	if _, err := WriteRun(directory, record); err == nil {
 		t.Fatal("WriteRun overwrote an existing report")
 	}
+	entries, err := os.ReadDir(directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if matched, _ := filepath.Match(".benchmark-report-*", entry.Name()); matched {
+			t.Fatalf("rejected write left temp residue %q", entry.Name())
+		}
+	}
 	loaded, err := ReadRun(directory, record.RunID)
 	if err != nil || loaded.RunID != record.RunID {
 		t.Fatalf("ReadRun = %q, %v", loaded.RunID, err)

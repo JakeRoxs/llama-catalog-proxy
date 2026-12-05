@@ -1,11 +1,7 @@
 package proxy
 
 import (
-	"bytes"
-	"encoding/json"
 	"errors"
-	"io"
-	"mime"
 	"net/http"
 	"regexp"
 	"strings"
@@ -430,77 +426,36 @@ func (r *Reloader) adminProposalStoreDirectory(w http.ResponseWriter, state *rel
 }
 
 // adminCreationMutation serves the admin apply and rollback mutations. It
-// mirrors serveMutation exactly — method, content type, slot, body limits,
-// JSON validation, the three acknowledgements, the lifecycle recheck, and the
-// mutation outcome mapping — and adds a fail-closed audit transaction keyed by
-// the proposal or backup id as the correlation id.
+// reuses withMutationRequest — the same method, content-type, slot, body
+// limits, JSON validation, and three-acknowledgement contract the management
+// listener applies — and adds a fail-closed audit transaction keyed by the
+// proposal or backup id as the correlation id. The audit wrapping and
+// lifecycle recheck are intentionally admin-specific; the shared guards keep
+// the validation order identical across both surfaces.
 func (r *Reloader) adminCreationMutation(w http.ResponseWriter, req *http.Request, state *reloaderState, operation, id string) {
-	if req.Method != http.MethodPost {
-		w.Header().Set("Allow", http.MethodPost)
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	contentType, _, err := mime.ParseMediaType(req.Header.Get("Content-Type"))
-	if err != nil || contentType != "application/json" || req.Header.Get("Content-Encoding") != "" {
-		http.Error(w, "JSON request required", http.StatusUnsupportedMediaType)
-		return
-	}
-	select {
-	case r.managementSlots <- struct{}{}:
-		defer func() { <-r.managementSlots }()
-	default:
-		http.Error(w, managementBusyMsg, http.StatusServiceUnavailable)
-		return
-	}
-	if req.Body == nil {
-		http.Error(w, "request body required", http.StatusBadRequest)
-		return
-	}
-	data, err := io.ReadAll(io.LimitReader(req.Body, maxManagementRequest+1))
-	if err != nil {
-		http.Error(w, "request could not be read", http.StatusBadRequest)
-		return
-	}
-	if len(data) > maxManagementRequest {
-		http.Error(w, "request too large", http.StatusRequestEntityTooLarge)
-		return
-	}
-	var input struct {
-		AcknowledgeReview          bool `json:"acknowledge_review"`
-		AcknowledgeDisruption      bool `json:"acknowledge_disruption"`
-		AcknowledgeExclusiveWindow bool `json:"acknowledge_exclusive_window"`
-	}
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.DisallowUnknownFields()
-	if validateManagementJSON(data) != nil || decoder.Decode(&input) != nil ||
-		!input.AcknowledgeReview || !input.AcknowledgeDisruption || !input.AcknowledgeExclusiveWindow {
-		http.Error(w, "review, disruption, and exclusive-window acknowledgements are required", http.StatusBadRequest)
-		return
-	}
-	action := "creation.proposal.apply"
-	if operation != "apply" {
-		action = "creation.backup.rollback"
-	}
-	tx, err := r.beginAdminAudit(req, action, "", "", id)
-	if err != nil {
-		http.Error(w, auditStoreUnavailableMsg, http.StatusServiceUnavailable)
-		return
-	}
-	r.lifecycleMu.Lock()
-	if r.stopped || r.state.Load() != state {
-		r.lifecycleMu.Unlock()
-		if r.finishAdminMutation(w, tx, errAdminConfigChanged, "", "", id) {
-			http.Error(w, managementConfigChangedMsg, http.StatusServiceUnavailable)
+	r.withMutationRequest(w, req, func() {
+		action := "creation.proposal.apply"
+		if operation != "apply" {
+			action = "creation.backup.rollback"
 		}
-		return
-	}
-	result, err := r.runMutation(state, operation, id)
-	r.lifecycleMu.Unlock()
-	if !r.finishAdminMutation(w, tx, err, "", "", id) {
-		return
-	}
-	response, code := mutationOutcome(result, err)
-	r.logger.Info("management mutation", "operation", operation, "status", response.Status,
-		"durability", response.Durability, "error", response.Error)
-	writeJSON(r.logger, w, code, response)
+		tx, err := r.beginAdminAudit(req, action, "", "", id)
+		if err != nil {
+			http.Error(w, auditStoreUnavailableMsg, http.StatusServiceUnavailable)
+			return
+		}
+		r.lifecycleMu.Lock()
+		if r.stopped || r.state.Load() != state {
+			r.lifecycleMu.Unlock()
+			if r.finishAdminMutation(w, tx, errAdminConfigChanged, "", "", id) {
+				http.Error(w, managementConfigChangedMsg, http.StatusServiceUnavailable)
+			}
+			return
+		}
+		result, err := r.runMutation(state, operation, id)
+		r.lifecycleMu.Unlock()
+		if !r.finishAdminMutation(w, tx, err, "", "", id) {
+			return
+		}
+		r.writeMutationOutcome(w, operation, result, err)
+	})
 }

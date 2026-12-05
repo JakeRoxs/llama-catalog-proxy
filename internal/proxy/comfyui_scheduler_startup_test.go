@@ -32,17 +32,7 @@ func testSchedulerStartupAndHandoff(t *testing.T, singleBackend bool) {
 	})
 	defer backend.Close()
 
-	cfg := baseConfig(backend.URL)
-	cfg.PathRoutes = map[string]string{"/comfyui": "default"}
-	cfg.Peer = &config.PeerConfig{
-		NodeID: "owner", Listen: "127.0.0.1:9294", TLSCertFile: "cert.pem", TLSKeyFile: "key.pem",
-		ComfyUIResultRead: &config.ComfyUIResultReadConfig{URL: comfy.URL},
-		ComfyUILease: &config.ComfyUILeaseConfig{
-			ReleaseTimeout: "5s", PollInterval: "100ms", QueueIdleSamples: 2,
-			MinimumFreeVRAMBytes: map[string]int64{"cuda:0": 800},
-			AdmissionBackends:    []string{"default"},
-		},
-	}
+	cfg := comfyUIAdmissionConfig(backend.URL, comfy.URL)
 	if !singleBackend {
 		cfg.Backends["other"] = config.Backend{URL: backend.URL, Prefix: "other/"}
 		cfg.Peer.ComfyUILease.AdmissionBackends = append(cfg.Peer.ComfyUILease.AdmissionBackends, "other")
