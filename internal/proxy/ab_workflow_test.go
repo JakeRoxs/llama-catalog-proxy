@@ -139,82 +139,307 @@ func abTestRunRecord(runID string) benchmark.RunRecord {
 	}
 }
 
-func TestABWorkflowFullLifecycleReachesCompleted(t *testing.T) {
-	r, reportDir := abTestReloader(t)
-	abTestManagementTarget(t, r)
-	journal, err := benchmark.NewABJournal(reportDir)
+const (
+	abTestBaselineRunID  = "bench-0123456789abcdef0123456789abcdef"
+	abTestCandidateRunID = "bench-abcdef0123456789abcdef0123456789"
+)
+
+// abTestOpenJournal opens the A/B journal rooted at the reloader's report
+// directory.
+func abTestOpenJournal(t *testing.T, r *Reloader) *benchmark.ABJournal {
+	t.Helper()
+	journal, err := benchmark.NewABJournal(r.benchmark.config.ReportDirectory)
 	if err != nil {
 		t.Fatal(err)
 	}
-	phase := func(t *testing.T, id string) benchmark.ABPhase {
-		t.Helper()
-		state, err := journal.Read(id)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return state.Phase
+	return journal
+}
+
+// abTestExpectCode asserts an A/B action response carries the expected status.
+func abTestExpectCode(t *testing.T, label string, response *httptest.ResponseRecorder, want int) {
+	t.Helper()
+	if response.Code != want {
+		t.Fatalf("%s = %d %s", label, response.Code, response.Body.String())
 	}
+}
+
+// abTestExpectAction posts a workflow action and asserts the response status.
+func abTestExpectAction(t *testing.T, r *Reloader, id, action, body string, want int, label string) {
+	t.Helper()
+	response := abPost(t, r, abWorkflowPath(id, action), body)
+	abTestExpectCode(t, label, response, want)
+}
+
+// abTestProposeSettings posts a proposal with explicit settings JSON and
+// expects success.
+func abTestProposeSettings(t *testing.T, r *Reloader, id, settings string) {
+	t.Helper()
+	response := abPost(t, r, abWorkflowPath(id, "propose"),
+		`{"target_id":"target-a","model_id":"m","settings":`+settings+`}`)
+	abTestExpectCode(t, "propose", response, http.StatusOK)
+}
+
+// abTestPropose posts the standard context-size proposal and expects success.
+func abTestPropose(t *testing.T, r *Reloader, id string) {
+	t.Helper()
+	abTestProposeSettings(t, r, id, `{"context_size":4096}`)
+}
+
+// abTestApply posts the apply action with all acknowledgements and expects
+// success.
+func abTestApply(t *testing.T, r *Reloader, id string) {
+	t.Helper()
+	response := abPost(t, r, abWorkflowPath(id, "apply"), abTestAcks)
+	abTestExpectCode(t, "apply", response, http.StatusOK)
+}
+
+// abTestConfirm posts the explicit-activation confirm and expects success.
+func abTestConfirm(t *testing.T, r *Reloader, id string) {
+	t.Helper()
+	response := abPost(t, r, abWorkflowPath(id, "confirm"), `{"confirm_activation":true}`)
+	abTestExpectCode(t, "confirm", response, http.StatusOK)
+}
+
+// abTestWriteRun persists a single benchmark run record.
+func abTestWriteRun(t *testing.T, reportDir string, record benchmark.RunRecord) {
+	t.Helper()
+	if _, err := benchmark.WriteRun(reportDir, record); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// abTestWriteRunPair records the compatible baseline/candidate run pair that a
+// successful measure action requires.
+func abTestWriteRunPair(t *testing.T, reportDir string) {
+	t.Helper()
+	abTestWriteRun(t, reportDir, abTestRunRecord(abTestBaselineRunID))
+	abTestWriteRun(t, reportDir, abTestRunRecord(abTestCandidateRunID))
+}
+
+// abTestMeasureBody builds the measure request body for a run pair.
+func abTestMeasureBody(baselineID, candidateID string) string {
+	return fmt.Sprintf(`{"baseline_run_id":%q,"candidate_run_id":%q}`, baselineID, candidateID)
+}
+
+// abTestMeasureWorkflow records a compatible run pair, measures it, and
+// expects success.
+func abTestMeasureWorkflow(t *testing.T, r *Reloader, reportDir, id string) {
+	t.Helper()
+	abTestWriteRunPair(t, reportDir)
+	abTestExpectAction(t, r, id, "measure", abTestMeasureBody(abTestBaselineRunID, abTestCandidateRunID), http.StatusOK, "measure")
+}
+
+// abTestCreateWorkflow creates a workflow bound to target-a and model m and
+// returns its ID.
+func abTestCreateWorkflow(t *testing.T, r *Reloader) string {
+	t.Helper()
+	response := abPost(t, r, "/admin/api/v1/management/ab/workflows", `{"target_id":"target-a","model_id":"m"}`)
+	abTestExpectCode(t, "create", response, http.StatusCreated)
+	return abDecode(t, response)["workflow_id"].(string)
+}
+
+// abTestExpectPhase asserts the journal's latest phase for a workflow, failing
+// with the given label when it diverges.
+func abTestExpectPhase(t *testing.T, journal *benchmark.ABJournal, id, label string, want benchmark.ABPhase) {
+	t.Helper()
+	state, err := journal.Read(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.Phase != want {
+		t.Fatalf("%s phase = %q", label, state.Phase)
+	}
+}
+
+// abTestExpectJournalOutcome asserts the journal's latest phase and recorded
+// outcome for a workflow.
+func abTestExpectJournalOutcome(t *testing.T, journal *benchmark.ABJournal, id string, phase benchmark.ABPhase, outcome benchmark.ABOutcome) {
+	t.Helper()
+	state, err := journal.Read(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.Phase != phase || state.Snapshot.Outcome != outcome {
+		t.Fatalf("state = %q/%q", state.Phase, state.Snapshot.Outcome)
+	}
+}
+
+// abTestExpectJournalState asserts the journal's latest phase and sequence,
+// failing with the given label when a rejected action advanced the journal.
+func abTestExpectJournalState(t *testing.T, journal *benchmark.ABJournal, id, label string, phase benchmark.ABPhase, sequence int) {
+	t.Helper()
+	state, err := journal.Read(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.Phase != phase || state.Sequence != sequence {
+		t.Fatalf("%s advanced the journal: %+v", label, state)
+	}
+}
+
+// abTestExpectMeasureRejected asserts a rejected measure leaves the journal at
+// confirmed with sequence 5 and no recorded run IDs.
+func abTestExpectMeasureRejected(t *testing.T, journal *benchmark.ABJournal, id string) {
+	t.Helper()
+	state, err := journal.Read(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.Phase != benchmark.ABPhaseConfirmed || state.Sequence != 5 {
+		t.Fatalf("rejected measure advanced the journal: %+v", state)
+	}
+	if state.Snapshot.BaselineRunID != "" || state.Snapshot.CandidateRunID != "" {
+		t.Fatalf("rejected measure recorded run IDs: %+v", state.Snapshot)
+	}
+}
+
+// abTestWorkflowAtPhase drives a fresh workflow to the named phase (applied,
+// confirmed, or measured) and returns the reloader, report directory, workflow
+// ID, and journal store.
+func abTestWorkflowAtPhase(t *testing.T, phase string) (*Reloader, string, string, *benchmark.ABJournal) {
+	t.Helper()
+	r, reportDir := abTestReloader(t)
+	abTestManagementTarget(t, r)
+	journal := abTestOpenJournal(t, r)
+	response := abPost(t, r, "/admin/api/v1/management/ab/workflows", `{"target_id":"target-a","model_id":"m"}`)
+	abTestExpectCode(t, "create", response, http.StatusCreated)
+	id := abDecode(t, response)["workflow_id"].(string)
+	abTestPropose(t, r, id)
+	abTestApply(t, r, id)
+	if phase == "applied" {
+		return r, reportDir, id, journal
+	}
+	abTestConfirm(t, r, id)
+	if phase == "confirmed" {
+		return r, reportDir, id, journal
+	}
+	abTestMeasureWorkflow(t, r, reportDir, id)
+	return r, reportDir, id, journal
+}
+
+// abTestExpectAuditEvent asserts a succeeded audit event with the given action
+// exists among the most recent events.
+func abTestExpectAuditEvent(t *testing.T, r *Reloader, action string) {
+	t.Helper()
+	events, err := r.auditStore.ListRecent(20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var found bool
+	for _, event := range events {
+		if event.Action == action && event.Phase == "completed" && event.Outcome == "succeeded" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("no succeeded %s audit event: %+v", action, events)
+	}
+}
+
+// abTestRemoveBackupRecord deletes the stored backup record for a workflow.
+func abTestRemoveBackupRecord(t *testing.T, r *Reloader, journal *benchmark.ABJournal, id string) {
+	t.Helper()
+	state, err := journal.Read(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backupDir := r.state.Load().management.BackupStore.Directory
+	if err := os.Remove(abTestBackupRecordPath(backupDir, state.Snapshot.BackupID)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// abTestRegisterSecondTarget adds target-b to the management configuration so
+// a misbound backup record could otherwise redirect the rollback to it. It
+// returns the target directory and its original settings bytes.
+func abTestRegisterSecondTarget(t *testing.T, r *Reloader) (string, []byte) {
+	t.Helper()
+	targetBDir := t.TempDir()
+	sourceB := []byte("models: {m: {cmd: 'llama-server -m /models/b.gguf -c 8192'}}\n")
+	if err := os.WriteFile(filepath.Join(targetBDir, "config.yaml"), sourceB, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	management := r.state.Load().management
+	management.Targets["target-b"] = config.ManagementTarget{Directory: targetBDir, Filename: "config.yaml"}
+	return targetBDir, sourceB
+}
+
+// abTestExpectIncompatiblePair drives a confirmed workflow with a mutated run
+// pair and asserts measure rejects it without advancing the journal.
+func abTestExpectIncompatiblePair(t *testing.T, mutate func(baseline, candidate *benchmark.RunRecord)) {
+	t.Helper()
+	r, reportDir, id, journal := abTestConfirmedWorkflow(t)
+	baseline := abTestRunRecord(abTestBaselineRunID)
+	candidate := abTestRunRecord(abTestCandidateRunID)
+	mutate(&baseline, &candidate)
+	abTestWriteRun(t, reportDir, baseline)
+	abTestWriteRun(t, reportDir, candidate)
+	abTestExpectAction(t, r, id, "measure", abTestMeasureBody(abTestBaselineRunID, abTestCandidateRunID), http.StatusBadRequest, "measure")
+	abTestExpectMeasureRejected(t, journal, id)
+}
+
+// abTestExpectBindingMismatch drives a workflow to applied, tampers with its
+// backup record, and asserts confirm and restore are rejected without journal
+// movement or rollback redirection.
+func abTestExpectBindingMismatch(t *testing.T, mutate func(info map[string]any)) {
+	t.Helper()
+	r, _ := abTestReloader(t)
+	abTestManagementTarget(t, r)
+	targetBDir, sourceB := abTestRegisterSecondTarget(t, r)
+	journal := abTestOpenJournal(t, r)
+	response := abPost(t, r, "/admin/api/v1/management/ab/workflows", `{"target_id":"target-a","model_id":"m"}`)
+	abTestExpectCode(t, "create", response, http.StatusCreated)
+	id := abDecode(t, response)["workflow_id"].(string)
+	abTestPropose(t, r, id)
+	abTestApply(t, r, id)
+	state, err := journal.Read(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	abTestTamperBackupRecord(t, r.state.Load().management.BackupStore.Directory, state.Snapshot.BackupID, mutate)
+	abTestExpectAction(t, r, id, "confirm", `{"confirm_activation":true}`, http.StatusConflict, "mismatch confirm")
+	abTestExpectAction(t, r, id, "restore", abTestAcks, http.StatusConflict, "mismatch restore")
+	abTestExpectJournalOutcome(t, journal, id, benchmark.ABPhaseApplied, benchmark.ABOutcomeWritten)
+	// Neither target's configuration may have changed.
+	restoredB, err := os.ReadFile(filepath.Join(targetBDir, "config.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(restoredB) != string(sourceB) {
+		t.Fatalf("misbound record redirected rollback: %s", restoredB)
+	}
+}
+
+func TestABWorkflowFullLifecycleReachesCompleted(t *testing.T) {
+	r, reportDir := abTestReloader(t)
+	abTestManagementTarget(t, r)
+	journal := abTestOpenJournal(t, r)
 
 	response := abPost(t, r, "/admin/api/v1/management/ab/workflows", `{"target_id":"target-a","model_id":"m"}`)
-	if response.Code != http.StatusCreated {
-		t.Fatalf("create = %d %s", response.Code, response.Body.String())
-	}
+	abTestExpectCode(t, "create", response, http.StatusCreated)
 	id := abDecode(t, response)["workflow_id"].(string)
-	if got := phase(t, id); got != benchmark.ABPhaseOpen {
-		t.Fatalf("created phase = %q", got)
-	}
+	abTestExpectPhase(t, journal, id, "created", benchmark.ABPhaseOpen)
 
-	response = abPost(t, r, abWorkflowPath(id, "propose"),
-		`{"target_id":"target-a","model_id":"m","settings":{"context_size":4096}}`)
-	if response.Code != http.StatusOK {
-		t.Fatalf("propose = %d %s", response.Code, response.Body.String())
-	}
-	if got := phase(t, id); got != benchmark.ABPhaseProposed {
-		t.Fatalf("proposed phase = %q", got)
-	}
+	abTestPropose(t, r, id)
+	abTestExpectPhase(t, journal, id, "proposed", benchmark.ABPhaseProposed)
 
 	response = abPost(t, r, abWorkflowPath(id, "apply"), abTestAcks)
-	if response.Code != http.StatusOK {
-		t.Fatalf("apply = %d %s", response.Code, response.Body.String())
-	}
+	abTestExpectCode(t, "apply", response, http.StatusOK)
 	if outcome := abDecode(t, response)["outcome"]; outcome != string(benchmark.ABOutcomeWritten) {
 		t.Fatalf("apply outcome = %v", outcome)
 	}
-	if got := phase(t, id); got != benchmark.ABPhaseApplied {
-		t.Fatalf("applied phase = %q", got)
-	}
+	abTestExpectPhase(t, journal, id, "applied", benchmark.ABPhaseApplied)
 
-	response = abPost(t, r, abWorkflowPath(id, "confirm"), `{"confirm_activation":true}`)
-	if response.Code != http.StatusOK {
-		t.Fatalf("confirm = %d %s", response.Code, response.Body.String())
-	}
-	if got := phase(t, id); got != benchmark.ABPhaseConfirmed {
-		t.Fatalf("confirmed phase = %q", got)
-	}
+	abTestConfirm(t, r, id)
+	abTestExpectPhase(t, journal, id, "confirmed", benchmark.ABPhaseConfirmed)
 
-	baselineID := "bench-0123456789abcdef0123456789abcdef"
-	candidateID := "bench-abcdef0123456789abcdef0123456789"
-	for _, runID := range []string{baselineID, candidateID} {
-		if _, err := benchmark.WriteRun(reportDir, abTestRunRecord(runID)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	response = abPost(t, r, abWorkflowPath(id, "measure"),
-		fmt.Sprintf(`{"baseline_run_id":%q,"candidate_run_id":%q}`, baselineID, candidateID))
-	if response.Code != http.StatusOK {
-		t.Fatalf("measure = %d %s", response.Code, response.Body.String())
-	}
-	if got := phase(t, id); got != benchmark.ABPhaseMeasured {
-		t.Fatalf("measured phase = %q", got)
-	}
+	abTestMeasureWorkflow(t, r, reportDir, id)
+	abTestExpectPhase(t, journal, id, "measured", benchmark.ABPhaseMeasured)
 
 	response = abPost(t, r, abWorkflowPath(id, "restore"), abTestAcks)
-	if response.Code != http.StatusOK {
-		t.Fatalf("restore = %d %s", response.Code, response.Body.String())
-	}
-	if got := phase(t, id); got != benchmark.ABPhaseCompleted {
-		t.Fatalf("completed phase = %q", got)
-	}
+	abTestExpectCode(t, "restore", response, http.StatusOK)
+	abTestExpectPhase(t, journal, id, "completed", benchmark.ABPhaseCompleted)
+
 	restored, err := os.ReadFile(filepath.Join(r.state.Load().management.Targets["target-a"].Directory, "config.yaml"))
 	if err != nil {
 		t.Fatal(err)
@@ -255,53 +480,27 @@ func TestABWorkflowCreateRejectsInvalidInput(t *testing.T) {
 func TestABWorkflowProposeRejectsNoOpDiff(t *testing.T) {
 	r, _ := abTestReloader(t)
 	abTestManagementTarget(t, r)
-	response := abPost(t, r, "/admin/api/v1/management/ab/workflows", `{"target_id":"target-a","model_id":"m"}`)
-	if response.Code != http.StatusCreated {
-		t.Fatalf("create = %d %s", response.Code, response.Body.String())
-	}
-	id := abDecode(t, response)["workflow_id"].(string)
+	id := abTestCreateWorkflow(t, r)
 	// The target command already declares -c 8192; requesting the same value
 	// produces an empty variant diff that the journal would refuse.
-	response = abPost(t, r, abWorkflowPath(id, "propose"),
-		`{"target_id":"target-a","model_id":"m","settings":{"context_size":8192}}`)
-	if response.Code != http.StatusBadRequest {
-		t.Fatalf("no-op propose = %d %s", response.Code, response.Body.String())
-	}
-	journal, err := benchmark.NewABJournal(r.benchmark.config.ReportDirectory)
-	if err != nil {
-		t.Fatal(err)
-	}
-	state, err := journal.Read(id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if state.Phase != benchmark.ABPhaseOpen || state.Sequence != 1 {
-		t.Fatalf("rejected propose advanced the journal: %+v", state)
-	}
+	abTestExpectAction(t, r, id, "propose",
+		`{"target_id":"target-a","model_id":"m","settings":{"context_size":8192}}`, http.StatusBadRequest, "no-op propose")
+	journal := abTestOpenJournal(t, r)
+	abTestExpectJournalState(t, journal, id, "rejected propose", benchmark.ABPhaseOpen, 1)
 }
 
 func TestABWorkflowProposeRejectsCrossBinding(t *testing.T) {
 	r, _ := abTestReloader(t)
 	abTestManagementTarget(t, r)
-	response := abPost(t, r, "/admin/api/v1/management/ab/workflows", `{"target_id":"target-a","model_id":"m"}`)
-	if response.Code != http.StatusCreated {
-		t.Fatalf("create = %d %s", response.Code, response.Body.String())
-	}
-	id := abDecode(t, response)["workflow_id"].(string)
+	id := abTestCreateWorkflow(t, r)
 	// A cross-model proposal is rejected before the proposal is saved and
 	// before the journal advances.
-	response = abPost(t, r, abWorkflowPath(id, "propose"),
-		`{"target_id":"target-a","model_id":"other","settings":{"context_size":4096}}`)
-	if response.Code != http.StatusConflict {
-		t.Fatalf("cross-model propose = %d %s", response.Code, response.Body.String())
-	}
+	abTestExpectAction(t, r, id, "propose",
+		`{"target_id":"target-a","model_id":"other","settings":{"context_size":4096}}`, http.StatusConflict, "cross-model propose")
 	// A cross-target proposal is rejected the same way even when the target
 	// is unknown to the current management configuration.
-	response = abPost(t, r, abWorkflowPath(id, "propose"),
-		`{"target_id":"target-b","model_id":"m","settings":{"context_size":4096}}`)
-	if response.Code != http.StatusConflict {
-		t.Fatalf("cross-target propose = %d %s", response.Code, response.Body.String())
-	}
+	abTestExpectAction(t, r, id, "propose",
+		`{"target_id":"target-b","model_id":"m","settings":{"context_size":4096}}`, http.StatusConflict, "cross-target propose")
 	proposalDir := r.state.Load().management.ProposalStore.Directory
 	entries, err := os.ReadDir(proposalDir)
 	if err != nil {
@@ -310,10 +509,7 @@ func TestABWorkflowProposeRejectsCrossBinding(t *testing.T) {
 	if len(entries) != 0 {
 		t.Fatalf("rejected propose saved %d proposals", len(entries))
 	}
-	journal, err := benchmark.NewABJournal(r.benchmark.config.ReportDirectory)
-	if err != nil {
-		t.Fatal(err)
-	}
+	journal := abTestOpenJournal(t, r)
 	state, err := journal.Read(id)
 	if err != nil {
 		t.Fatal(err)
@@ -326,28 +522,16 @@ func TestABWorkflowProposeRejectsCrossBinding(t *testing.T) {
 		t.Fatalf("persisted binding = %q/%q", state.Snapshot.TargetID, state.Snapshot.ModelID)
 	}
 	// The correctly bound propose still succeeds.
-	response = abPost(t, r, abWorkflowPath(id, "propose"),
-		`{"target_id":"target-a","model_id":"m","settings":{"context_size":4096}}`)
-	if response.Code != http.StatusOK {
-		t.Fatalf("bound propose = %d %s", response.Code, response.Body.String())
-	}
+	abTestPropose(t, r, id)
 }
 
 func TestABWorkflowConfirmRequiresExplicitActivation(t *testing.T) {
 	r, _ := abTestReloader(t)
 	abTestManagementTarget(t, r)
-	response := abPost(t, r, "/admin/api/v1/management/ab/workflows", `{"target_id":"target-a","model_id":"m"}`)
-	id := abDecode(t, response)["workflow_id"].(string)
-	abPost(t, r, abWorkflowPath(id, "propose"),
-		`{"target_id":"target-a","model_id":"m","settings":{"context_size":4096}}`)
-	response = abPost(t, r, abWorkflowPath(id, "apply"), abTestAcks)
-	if response.Code != http.StatusOK {
-		t.Fatalf("apply = %d %s", response.Code, response.Body.String())
-	}
-	journal, err := benchmark.NewABJournal(r.benchmark.config.ReportDirectory)
-	if err != nil {
-		t.Fatal(err)
-	}
+	id := abTestCreateWorkflow(t, r)
+	abTestPropose(t, r, id)
+	abTestApply(t, r, id)
+	journal := abTestOpenJournal(t, r)
 	for name, body := range map[string]string{
 		"empty object":   `{}`,
 		"false":          `{"confirm_activation":false}`,
@@ -364,24 +548,9 @@ func TestABWorkflowConfirmRequiresExplicitActivation(t *testing.T) {
 			}
 		})
 	}
-	state, err := journal.Read(id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if state.Phase != benchmark.ABPhaseApplied || state.Sequence != 4 {
-		t.Fatalf("rejected confirm advanced the journal: %+v", state)
-	}
-	response = abPost(t, r, abWorkflowPath(id, "confirm"), `{"confirm_activation":true}`)
-	if response.Code != http.StatusOK {
-		t.Fatalf("explicit confirm = %d %s", response.Code, response.Body.String())
-	}
-	state, err = journal.Read(id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if state.Phase != benchmark.ABPhaseConfirmed {
-		t.Fatalf("confirmed phase = %q", state.Phase)
-	}
+	abTestExpectJournalState(t, journal, id, "rejected confirm", benchmark.ABPhaseApplied, 4)
+	abTestConfirm(t, r, id)
+	abTestExpectPhase(t, journal, id, "confirmed phase", benchmark.ABPhaseConfirmed)
 }
 
 func TestABWorkflowComparisonBindingIsConsistent(t *testing.T) {
@@ -428,98 +597,52 @@ func TestABWorkflowComparisonBindingIsConsistent(t *testing.T) {
 func TestABWorkflowApplyRequiresAllAcks(t *testing.T) {
 	r, _ := abTestReloader(t)
 	abTestManagementTarget(t, r)
-	response := abPost(t, r, "/admin/api/v1/management/ab/workflows", `{"target_id":"target-a","model_id":"m"}`)
-	id := abDecode(t, response)["workflow_id"].(string)
-	abPost(t, r, abWorkflowPath(id, "propose"),
-		`{"target_id":"target-a","model_id":"m","settings":{"context_size":4096}}`)
-
-	response = abPost(t, r, abWorkflowPath(id, "apply"),
-		`{"acknowledge_review":true,"acknowledge_disruption":true}`)
-	if response.Code != http.StatusBadRequest {
-		t.Fatalf("partial acks = %d %s", response.Code, response.Body.String())
-	}
-	journal, err := benchmark.NewABJournal(r.benchmark.config.ReportDirectory)
-	if err != nil {
-		t.Fatal(err)
-	}
-	state, err := journal.Read(id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if state.Phase != benchmark.ABPhaseProposed || state.Sequence != 2 {
-		t.Fatalf("rejected apply advanced the journal: %+v", state)
-	}
+	id := abTestCreateWorkflow(t, r)
+	abTestPropose(t, r, id)
+	abTestExpectAction(t, r, id, "apply",
+		`{"acknowledge_review":true,"acknowledge_disruption":true}`, http.StatusBadRequest, "partial acks")
+	journal := abTestOpenJournal(t, r)
+	abTestExpectJournalState(t, journal, id, "rejected apply", benchmark.ABPhaseProposed, 2)
 }
 
 func TestABWorkflowPhaseRejections(t *testing.T) {
 	r, _ := abTestReloader(t)
 	abTestManagementTarget(t, r)
-	response := abPost(t, r, "/admin/api/v1/management/ab/workflows", `{"target_id":"target-a","model_id":"m"}`)
-	id := abDecode(t, response)["workflow_id"].(string)
+	id := abTestCreateWorkflow(t, r)
 
 	// From open: confirm, measure, and apply are rejected; cancel is allowed.
 	for _, action := range []string{"confirm", "measure", "apply"} {
-		response := abPost(t, r, abWorkflowPath(id, action), abTestAcks)
-		if response.Code != http.StatusConflict {
-			t.Fatalf("open %s = %d %s", action, response.Code, response.Body.String())
-		}
+		abTestExpectAction(t, r, id, action, abTestAcks, http.StatusConflict, "open "+action)
 	}
-	response = abPost(t, r, abWorkflowPath(id, "cancel"), `{}`)
-	if response.Code != http.StatusOK {
-		t.Fatalf("cancel = %d %s", response.Code, response.Body.String())
-	}
-	response = abPost(t, r, abWorkflowPath(id, "cancel"), `{}`)
-	if response.Code != http.StatusConflict {
-		t.Fatalf("second cancel = %d %s", response.Code, response.Body.String())
-	}
+	abTestExpectAction(t, r, id, "cancel", `{}`, http.StatusOK, "cancel")
+	abTestExpectAction(t, r, id, "cancel", `{}`, http.StatusConflict, "second cancel")
 }
 
 func TestABWorkflowUnknownActionAndWorkflow(t *testing.T) {
 	r, _ := abTestReloader(t)
 	abTestManagementTarget(t, r)
-	response := abPost(t, r, "/admin/api/v1/management/ab/workflows", `{"target_id":"target-a","model_id":"m"}`)
-	id := abDecode(t, response)["workflow_id"].(string)
+	id := abTestCreateWorkflow(t, r)
 
-	response = abPost(t, r, abWorkflowPath(id, "bogus"), `{}`)
-	if response.Code != http.StatusNotFound {
-		t.Fatalf("unknown action = %d %s", response.Code, response.Body.String())
-	}
-	response = abPost(t, r, abWorkflowPath(id, "confirm/extra"), `{}`)
-	if response.Code != http.StatusNotFound {
-		t.Fatalf("segmented action = %d %s", response.Code, response.Body.String())
-	}
+	abTestExpectAction(t, r, id, "bogus", `{}`, http.StatusNotFound, "unknown action")
+	abTestExpectAction(t, r, id, "confirm/extra", `{}`, http.StatusNotFound, "segmented action")
 	unknown := "abw-0123456789abcdef0123456789abcdef"
-	response = abPost(t, r, abWorkflowPath(unknown, "cancel"), `{}`)
-	if response.Code != http.StatusNotFound {
-		t.Fatalf("unknown workflow = %d %s", response.Code, response.Body.String())
-	}
+	abTestExpectAction(t, r, unknown, "cancel", `{}`, http.StatusNotFound, "unknown workflow")
 }
 
 func TestABWorkflowRestoreRoutesToNeedsReview(t *testing.T) {
 	r, _ := abTestReloader(t)
 	abTestManagementTarget(t, r)
-	journal, err := benchmark.NewABJournal(r.benchmark.config.ReportDirectory)
-	if err != nil {
-		t.Fatal(err)
-	}
-	response := abPost(t, r, "/admin/api/v1/management/ab/workflows", `{"target_id":"target-a","model_id":"m"}`)
-	id := abDecode(t, response)["workflow_id"].(string)
-	abPost(t, r, abWorkflowPath(id, "propose"),
-		`{"target_id":"target-a","model_id":"m","settings":{"context_size":4096}}`)
-	response = abPost(t, r, abWorkflowPath(id, "apply"), abTestAcks)
-	if response.Code != http.StatusOK {
-		t.Fatalf("apply = %d %s", response.Code, response.Body.String())
-	}
+	journal := abTestOpenJournal(t, r)
+	id := abTestCreateWorkflow(t, r)
+	abTestPropose(t, r, id)
+	abTestApply(t, r, id)
 	// Externally change the target so the rollback recheck fails closed.
 	target := r.state.Load().management.Targets["target-a"]
 	if err := os.WriteFile(filepath.Join(target.Directory, target.Filename),
 		[]byte("models: {m: {cmd: 'llama-server -m /models/a.gguf -c 8192'}}\n# external\n"), 0o640); err != nil {
 		t.Fatal(err)
 	}
-	response = abPost(t, r, abWorkflowPath(id, "restore"), abTestAcks)
-	if response.Code != http.StatusServiceUnavailable {
-		t.Fatalf("restore = %d %s", response.Code, response.Body.String())
-	}
+	abTestExpectAction(t, r, id, "restore", abTestAcks, http.StatusServiceUnavailable, "restore")
 	state, err := journal.Read(id)
 	if err != nil {
 		t.Fatal(err)
@@ -535,42 +658,20 @@ func TestABWorkflowRestoreRoutesToNeedsReview(t *testing.T) {
 func TestABWorkflowAuditFailClosedWithoutStore(t *testing.T) {
 	r, _ := abTestReloaderNoAudit(t)
 	abTestManagementTarget(t, r)
-	journal, err := benchmark.NewABJournal(r.benchmark.config.ReportDirectory)
-	if err != nil {
-		t.Fatal(err)
-	}
-	response := abPost(t, r, "/admin/api/v1/management/ab/workflows", `{"target_id":"target-a","model_id":"m"}`)
-	if response.Code != http.StatusCreated {
-		t.Fatalf("create = %d %s", response.Code, response.Body.String())
-	}
-	id := abDecode(t, response)["workflow_id"].(string)
-	response = abPost(t, r, abWorkflowPath(id, "propose"),
-		`{"target_id":"target-a","model_id":"m","settings":{"context_size":4096}}`)
-	if response.Code != http.StatusOK {
-		t.Fatalf("propose = %d %s", response.Code, response.Body.String())
-	}
+	journal := abTestOpenJournal(t, r)
+	id := abTestCreateWorkflow(t, r)
+	abTestPropose(t, r, id)
 	// Apply mutates the target, so it must fail closed when the audit store
 	// cannot record the transaction; the journal must not advance.
-	response = abPost(t, r, abWorkflowPath(id, "apply"), abTestAcks)
-	if response.Code != http.StatusServiceUnavailable {
-		t.Fatalf("apply without audit store = %d %s", response.Code, response.Body.String())
-	}
+	response := abPost(t, r, abWorkflowPath(id, "apply"), abTestAcks)
+	abTestExpectCode(t, "apply without audit store", response, http.StatusServiceUnavailable)
 	if !strings.Contains(response.Body.String(), "audit store unavailable") {
 		t.Fatalf("apply error = %q", response.Body.String())
 	}
-	state, err := journal.Read(id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if state.Phase != benchmark.ABPhaseProposed || state.Sequence != 2 {
-		t.Fatalf("failed-closed apply advanced the journal: %+v", state)
-	}
+	abTestExpectJournalState(t, journal, id, "failed-closed apply", benchmark.ABPhaseProposed, 2)
 	// Restore from the proposed phase is phase-gated before any audit
 	// transaction begins, so it must be rejected without journal movement.
-	response = abPost(t, r, abWorkflowPath(id, "restore"), abTestAcks)
-	if response.Code != http.StatusConflict {
-		t.Fatalf("restore from proposed = %d %s", response.Code, response.Body.String())
-	}
+	abTestExpectAction(t, r, id, "restore", abTestAcks, http.StatusConflict, "restore from proposed")
 }
 
 func TestABWorkflowApplyRecordsSucceededAudit(t *testing.T) {
@@ -601,48 +702,11 @@ func TestABWorkflowApplyRecordsSucceededAudit(t *testing.T) {
 }
 
 func TestABWorkflowRestoreFromConfirmedAndMeasured(t *testing.T) {
-	for _, throughMeasure := range []bool{false, true} {
-		name := "confirmed"
-		if throughMeasure {
-			name = "measured"
-		}
-		t.Run(name, func(t *testing.T) {
-			r, reportDir := abTestReloader(t)
-			abTestManagementTarget(t, r)
-			journal, err := benchmark.NewABJournal(reportDir)
-			if err != nil {
-				t.Fatal(err)
-			}
-			response := abPost(t, r, "/admin/api/v1/management/ab/workflows", `{"target_id":"target-a","model_id":"m"}`)
-			id := abDecode(t, response)["workflow_id"].(string)
-			abPost(t, r, abWorkflowPath(id, "propose"),
-				`{"target_id":"target-a","model_id":"m","settings":{"context_size":4096}}`)
-			response = abPost(t, r, abWorkflowPath(id, "apply"), abTestAcks)
-			if response.Code != http.StatusOK {
-				t.Fatalf("apply = %d %s", response.Code, response.Body.String())
-			}
-			response = abPost(t, r, abWorkflowPath(id, "confirm"), `{"confirm_activation":true}`)
-			if response.Code != http.StatusOK {
-				t.Fatalf("confirm = %d %s", response.Code, response.Body.String())
-			}
-			if throughMeasure {
-				baselineID := "bench-0123456789abcdef0123456789abcdef"
-				candidateID := "bench-abcdef0123456789abcdef0123456789"
-				for _, runID := range []string{baselineID, candidateID} {
-					if _, err := benchmark.WriteRun(reportDir, abTestRunRecord(runID)); err != nil {
-						t.Fatal(err)
-					}
-				}
-				response = abPost(t, r, abWorkflowPath(id, "measure"),
-					fmt.Sprintf(`{"baseline_run_id":%q,"candidate_run_id":%q}`, baselineID, candidateID))
-				if response.Code != http.StatusOK {
-					t.Fatalf("measure = %d %s", response.Code, response.Body.String())
-				}
-			}
-			response = abPost(t, r, abWorkflowPath(id, "restore"), abTestAcks)
-			if response.Code != http.StatusOK {
-				t.Fatalf("restore = %d %s", response.Code, response.Body.String())
-			}
+	for _, phase := range []string{"confirmed", "measured"} {
+		t.Run(phase, func(t *testing.T) {
+			r, _, id, journal := abTestWorkflowAtPhase(t, phase)
+			response := abPost(t, r, abWorkflowPath(id, "restore"), abTestAcks)
+			abTestExpectCode(t, "restore", response, http.StatusOK)
 			state, err := journal.Read(id)
 			if err != nil {
 				t.Fatal(err)
@@ -650,19 +714,7 @@ func TestABWorkflowRestoreFromConfirmedAndMeasured(t *testing.T) {
 			if state.Phase != benchmark.ABPhaseCompleted || state.Snapshot.RestoreOutcome != benchmark.ABOutcomeWritten {
 				t.Fatalf("restore phase = %q outcome = %q", state.Phase, state.Snapshot.RestoreOutcome)
 			}
-			events, err := r.auditStore.ListRecent(20)
-			if err != nil {
-				t.Fatal(err)
-			}
-			var found bool
-			for _, event := range events {
-				if event.Action == "ab.workflow.restore" && event.Phase == "completed" && event.Outcome == "succeeded" {
-					found = true
-				}
-			}
-			if !found {
-				t.Fatalf("no succeeded ab.workflow.restore audit event: %+v", events)
-			}
+			abTestExpectAuditEvent(t, r, "ab.workflow.restore")
 		})
 	}
 }
@@ -672,28 +724,7 @@ func TestABWorkflowRestoreFromConfirmedAndMeasured(t *testing.T) {
 // reloader, report directory, workflow ID, and journal store.
 func abTestConfirmedWorkflow(t *testing.T) (*Reloader, string, string, *benchmark.ABJournal) {
 	t.Helper()
-	r, reportDir := abTestReloader(t)
-	abTestManagementTarget(t, r)
-	response := abPost(t, r, "/admin/api/v1/management/ab/workflows", `{"target_id":"target-a","model_id":"m"}`)
-	if response.Code != http.StatusCreated {
-		t.Fatalf("create = %d %s", response.Code, response.Body.String())
-	}
-	id := abDecode(t, response)["workflow_id"].(string)
-	abPost(t, r, abWorkflowPath(id, "propose"),
-		`{"target_id":"target-a","model_id":"m","settings":{"context_size":4096}}`)
-	response = abPost(t, r, abWorkflowPath(id, "apply"), abTestAcks)
-	if response.Code != http.StatusOK {
-		t.Fatalf("apply = %d %s", response.Code, response.Body.String())
-	}
-	response = abPost(t, r, abWorkflowPath(id, "confirm"), `{"confirm_activation":true}`)
-	if response.Code != http.StatusOK {
-		t.Fatalf("confirm = %d %s", response.Code, response.Body.String())
-	}
-	journal, err := benchmark.NewABJournal(reportDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return r, reportDir, id, journal
+	return abTestWorkflowAtPhase(t, "confirmed")
 }
 
 func TestABWorkflowMeasureRejectsIncompatiblePair(t *testing.T) {
@@ -736,33 +767,7 @@ func TestABWorkflowMeasureRejectsIncompatiblePair(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			r, reportDir, id, journal := abTestConfirmedWorkflow(t)
-			baselineID := "bench-0123456789abcdef0123456789abcdef"
-			candidateID := "bench-abcdef0123456789abcdef0123456789"
-			baseline := abTestRunRecord(baselineID)
-			candidate := abTestRunRecord(candidateID)
-			test.mutate(&baseline, &candidate)
-			if _, err := benchmark.WriteRun(reportDir, baseline); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := benchmark.WriteRun(reportDir, candidate); err != nil {
-				t.Fatal(err)
-			}
-			response := abPost(t, r, abWorkflowPath(id, "measure"),
-				fmt.Sprintf(`{"baseline_run_id":%q,"candidate_run_id":%q}`, baselineID, candidateID))
-			if response.Code != http.StatusBadRequest {
-				t.Fatalf("measure = %d %s", response.Code, response.Body.String())
-			}
-			state, err := journal.Read(id)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if state.Phase != benchmark.ABPhaseConfirmed || state.Sequence != 5 {
-				t.Fatalf("rejected measure advanced the journal: %+v", state)
-			}
-			if state.Snapshot.BaselineRunID != "" || state.Snapshot.CandidateRunID != "" {
-				t.Fatalf("rejected measure recorded run IDs: %+v", state.Snapshot)
-			}
+			abTestExpectIncompatiblePair(t, test.mutate)
 		})
 	}
 }
@@ -770,51 +775,9 @@ func TestABWorkflowMeasureRejectsIncompatiblePair(t *testing.T) {
 func TestABWorkflowCancelFromAppliedConfirmedMeasured(t *testing.T) {
 	for _, phase := range []string{"applied", "confirmed", "measured"} {
 		t.Run(phase, func(t *testing.T) {
-			r, reportDir := abTestReloader(t)
-			abTestManagementTarget(t, r)
-			journal, err := benchmark.NewABJournal(reportDir)
-			if err != nil {
-				t.Fatal(err)
-			}
-			response := abPost(t, r, "/admin/api/v1/management/ab/workflows", `{"target_id":"target-a","model_id":"m"}`)
-			id := abDecode(t, response)["workflow_id"].(string)
-			abPost(t, r, abWorkflowPath(id, "propose"),
-				`{"target_id":"target-a","model_id":"m","settings":{"context_size":4096}}`)
-			response = abPost(t, r, abWorkflowPath(id, "apply"), abTestAcks)
-			if response.Code != http.StatusOK {
-				t.Fatalf("apply = %d %s", response.Code, response.Body.String())
-			}
-			if phase != "applied" {
-				response = abPost(t, r, abWorkflowPath(id, "confirm"), `{"confirm_activation":true}`)
-				if response.Code != http.StatusOK {
-					t.Fatalf("confirm = %d %s", response.Code, response.Body.String())
-				}
-			}
-			if phase == "measured" {
-				baselineID := "bench-0123456789abcdef0123456789abcdef"
-				candidateID := "bench-abcdef0123456789abcdef0123456789"
-				for _, runID := range []string{baselineID, candidateID} {
-					if _, err := benchmark.WriteRun(reportDir, abTestRunRecord(runID)); err != nil {
-						t.Fatal(err)
-					}
-				}
-				response = abPost(t, r, abWorkflowPath(id, "measure"),
-					fmt.Sprintf(`{"baseline_run_id":%q,"candidate_run_id":%q}`, baselineID, candidateID))
-				if response.Code != http.StatusOK {
-					t.Fatalf("measure = %d %s", response.Code, response.Body.String())
-				}
-			}
-			response = abPost(t, r, abWorkflowPath(id, "cancel"), `{}`)
-			if response.Code != http.StatusOK {
-				t.Fatalf("cancel from %s = %d %s", phase, response.Code, response.Body.String())
-			}
-			state, err := journal.Read(id)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if state.Phase != benchmark.ABPhaseCanceled {
-				t.Fatalf("cancel phase = %q", state.Phase)
-			}
+			r, _, id, journal := abTestWorkflowAtPhase(t, phase)
+			abTestExpectAction(t, r, id, "cancel", `{}`, http.StatusOK, "cancel from "+phase)
+			abTestExpectPhase(t, journal, id, "cancel phase", benchmark.ABPhaseCanceled)
 		})
 	}
 }
@@ -859,40 +822,25 @@ func auditEventForTest(action, targetID, modelID, correlationID string) auditlog
 func TestABApplyRoutingRoutesOutcomes(t *testing.T) {
 	valid := strings.Repeat("a", 32)
 	tests := []struct {
-		name     string
-		outcome  benchmark.ABOutcome
-		backupID string
-		want     benchmark.ABPhase
+		name        string
+		outcome     benchmark.ABOutcome
+		backupID    string
+		wantPhase   benchmark.ABPhase
+		wantOutcome benchmark.ABOutcome
+		wantBackup  string
 	}{
-		{"written with backup", benchmark.ABOutcomeWritten, valid, benchmark.ABPhaseApplied},
-		{"written without backup", benchmark.ABOutcomeWritten, "", benchmark.ABPhaseNeedsReview},
-		{"written with invalid backup", benchmark.ABOutcomeWritten, "zz", benchmark.ABPhaseNeedsReview},
-		{"not written", benchmark.ABOutcomeNotWritten, valid, benchmark.ABPhaseApplied},
-		{"unknown", benchmark.ABOutcomeUnknown, valid, benchmark.ABPhaseNeedsReview},
-		{"unknown without backup", benchmark.ABOutcomeUnknown, "", benchmark.ABPhaseNeedsReview},
+		{"written with backup", benchmark.ABOutcomeWritten, valid, benchmark.ABPhaseApplied, benchmark.ABOutcomeWritten, valid},
+		{"written without backup", benchmark.ABOutcomeWritten, "", benchmark.ABPhaseNeedsReview, benchmark.ABOutcomeUnknown, ""},
+		{"written with invalid backup", benchmark.ABOutcomeWritten, "zz", benchmark.ABPhaseNeedsReview, benchmark.ABOutcomeUnknown, ""},
+		{"not written", benchmark.ABOutcomeNotWritten, valid, benchmark.ABPhaseApplied, benchmark.ABOutcomeNotWritten, ""},
+		{"unknown", benchmark.ABOutcomeUnknown, valid, benchmark.ABPhaseNeedsReview, benchmark.ABOutcomeUnknown, valid},
+		{"unknown without backup", benchmark.ABOutcomeUnknown, "", benchmark.ABPhaseNeedsReview, benchmark.ABOutcomeUnknown, ""},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			route := abApplyRouting(test.outcome, test.backupID)
-			if route.Phase != test.want {
-				t.Fatalf("phase = %q, want %q", route.Phase, test.want)
-			}
-			if test.outcome == benchmark.ABOutcomeNotWritten {
-				if route.Outcome != benchmark.ABOutcomeNotWritten {
-					t.Fatalf("outcome = %q", route.Outcome)
-				}
-				if route.BackupID != "" {
-					t.Fatalf("not_written must drop the backup reference, got %q", route.BackupID)
-				}
-			}
-			if test.want == benchmark.ABPhaseNeedsReview {
-				if route.Outcome != benchmark.ABOutcomeUnknown {
-					t.Fatalf("needs_review outcome = %q, want unknown", route.Outcome)
-				}
-			} else if test.outcome == benchmark.ABOutcomeWritten {
-				if route.Outcome != benchmark.ABOutcomeWritten || route.BackupID != valid {
-					t.Fatalf("applied routing = %+v", route)
-				}
+			if route.Phase != test.wantPhase || route.Outcome != test.wantOutcome || route.BackupID != test.wantBackup {
+				t.Fatalf("routing = %+v, want %q/%q/%q", route, test.wantPhase, test.wantOutcome, test.wantBackup)
 			}
 		})
 	}
@@ -907,18 +855,11 @@ func TestABWorkflowNotWrittenApplyAllowsOnlyCancel(t *testing.T) {
 	if err := os.Chmod(management.BackupStore.Directory, 0o750); err != nil {
 		t.Fatal(err)
 	}
-	journal, err := benchmark.NewABJournal(r.benchmark.config.ReportDirectory)
-	if err != nil {
-		t.Fatal(err)
-	}
-	response := abPost(t, r, "/admin/api/v1/management/ab/workflows", `{"target_id":"target-a","model_id":"m"}`)
-	id := abDecode(t, response)["workflow_id"].(string)
-	abPost(t, r, abWorkflowPath(id, "propose"),
-		`{"target_id":"target-a","model_id":"m","settings":{"context_size":4096}}`)
-	response = abPost(t, r, abWorkflowPath(id, "apply"), abTestAcks)
-	if response.Code != http.StatusServiceUnavailable {
-		t.Fatalf("apply = %d %s", response.Code, response.Body.String())
-	}
+	journal := abTestOpenJournal(t, r)
+	id := abTestCreateWorkflow(t, r)
+	abTestPropose(t, r, id)
+	response := abPost(t, r, abWorkflowPath(id, "apply"), abTestAcks)
+	abTestExpectCode(t, "apply", response, http.StatusServiceUnavailable)
 	body := abDecode(t, response)
 	if body["outcome"] != string(benchmark.ABOutcomeNotWritten) {
 		t.Fatalf("apply outcome = %v", body["outcome"])
@@ -926,37 +867,13 @@ func TestABWorkflowNotWrittenApplyAllowsOnlyCancel(t *testing.T) {
 	if body["phase"] != string(benchmark.ABPhaseApplied) || body["backup_id"] != "" {
 		t.Fatalf("apply routing = %v", body)
 	}
-	state, err := journal.Read(id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if state.Phase != benchmark.ABPhaseApplied || state.Snapshot.Outcome != benchmark.ABOutcomeNotWritten {
-		t.Fatalf("state = %q/%q", state.Phase, state.Snapshot.Outcome)
-	}
+	abTestExpectJournalOutcome(t, journal, id, benchmark.ABPhaseApplied, benchmark.ABOutcomeNotWritten)
 	// Confirm and restore are rejected; cancel is the only continuation.
-	response = abPost(t, r, abWorkflowPath(id, "confirm"), `{"confirm_activation":true}`)
-	if response.Code != http.StatusConflict {
-		t.Fatalf("not_written confirm = %d %s", response.Code, response.Body.String())
-	}
-	response = abPost(t, r, abWorkflowPath(id, "restore"), abTestAcks)
-	if response.Code != http.StatusConflict {
-		t.Fatalf("not_written restore = %d %s", response.Code, response.Body.String())
-	}
-	response = abPost(t, r, abWorkflowPath(id, "measure"), abTestAcks)
-	if response.Code != http.StatusConflict {
-		t.Fatalf("not_written measure = %d %s", response.Code, response.Body.String())
-	}
-	response = abPost(t, r, abWorkflowPath(id, "cancel"), `{}`)
-	if response.Code != http.StatusOK {
-		t.Fatalf("cancel = %d %s", response.Code, response.Body.String())
-	}
-	state, err = journal.Read(id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if state.Phase != benchmark.ABPhaseCanceled {
-		t.Fatalf("cancel phase = %q", state.Phase)
-	}
+	abTestExpectAction(t, r, id, "confirm", `{"confirm_activation":true}`, http.StatusConflict, "not_written confirm")
+	abTestExpectAction(t, r, id, "restore", abTestAcks, http.StatusConflict, "not_written restore")
+	abTestExpectAction(t, r, id, "measure", abTestAcks, http.StatusConflict, "not_written measure")
+	abTestExpectAction(t, r, id, "cancel", `{}`, http.StatusOK, "cancel")
+	abTestExpectPhase(t, journal, id, "cancel phase", benchmark.ABPhaseCanceled)
 }
 
 // abTestAppliedWithoutBackup appends apply_intent and applied (written outcome,
@@ -996,24 +913,13 @@ func abTestAppliedWithoutBackup(t *testing.T, id string, journal *benchmark.ABJo
 func TestABWorkflowWrittenWithoutBackupRequiresReview(t *testing.T) {
 	r, _ := abTestReloader(t)
 	abTestManagementTarget(t, r)
-	journal, err := benchmark.NewABJournal(r.benchmark.config.ReportDirectory)
-	if err != nil {
-		t.Fatal(err)
-	}
-	response := abPost(t, r, "/admin/api/v1/management/ab/workflows", `{"target_id":"target-a","model_id":"m"}`)
-	id := abDecode(t, response)["workflow_id"].(string)
-	abPost(t, r, abWorkflowPath(id, "propose"),
-		`{"target_id":"target-a","model_id":"m","settings":{"context_size":4096}}`)
+	journal := abTestOpenJournal(t, r)
+	id := abTestCreateWorkflow(t, r)
+	abTestPropose(t, r, id)
 	abTestAppliedWithoutBackup(t, id, journal)
 	// Confirm and restore are rejected; the workflow stays applied.
-	response = abPost(t, r, abWorkflowPath(id, "confirm"), `{"confirm_activation":true}`)
-	if response.Code != http.StatusConflict {
-		t.Fatalf("confirm without backup = %d %s", response.Code, response.Body.String())
-	}
-	response = abPost(t, r, abWorkflowPath(id, "restore"), abTestAcks)
-	if response.Code != http.StatusConflict {
-		t.Fatalf("restore without backup = %d %s", response.Code, response.Body.String())
-	}
+	abTestExpectAction(t, r, id, "confirm", `{"confirm_activation":true}`, http.StatusConflict, "confirm without backup")
+	abTestExpectAction(t, r, id, "restore", abTestAcks, http.StatusConflict, "restore without backup")
 	state, err := journal.Read(id)
 	if err != nil {
 		t.Fatal(err)
@@ -1061,86 +967,26 @@ func abTestTamperBackupRecord(t *testing.T, backupDir, backupID string, mutate f
 func TestABWorkflowBackupRecordMissingRejectsProgression(t *testing.T) {
 	r, reportDir := abTestReloader(t)
 	abTestManagementTarget(t, r)
-	journal, err := benchmark.NewABJournal(reportDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	response := abPost(t, r, "/admin/api/v1/management/ab/workflows", `{"target_id":"target-a","model_id":"m"}`)
-	id := abDecode(t, response)["workflow_id"].(string)
-	abPost(t, r, abWorkflowPath(id, "propose"),
-		`{"target_id":"target-a","model_id":"m","settings":{"context_size":4096}}`)
-	response = abPost(t, r, abWorkflowPath(id, "apply"), abTestAcks)
-	if response.Code != http.StatusOK {
-		t.Fatalf("apply = %d %s", response.Code, response.Body.String())
-	}
-	state, err := journal.Read(id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	backupDir := r.state.Load().management.BackupStore.Directory
-	if err := os.Remove(abTestBackupRecordPath(backupDir, state.Snapshot.BackupID)); err != nil {
-		t.Fatal(err)
-	}
-	response = abPost(t, r, abWorkflowPath(id, "confirm"), `{"confirm_activation":true}`)
-	if response.Code != http.StatusNotFound {
-		t.Fatalf("missing-record confirm = %d %s", response.Code, response.Body.String())
-	}
-	response = abPost(t, r, abWorkflowPath(id, "restore"), abTestAcks)
-	if response.Code != http.StatusNotFound {
-		t.Fatalf("missing-record restore = %d %s", response.Code, response.Body.String())
-	}
-	state, err = journal.Read(id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if state.Phase != benchmark.ABPhaseApplied || state.Snapshot.Outcome != benchmark.ABOutcomeWritten {
-		t.Fatalf("state = %q/%q", state.Phase, state.Snapshot.Outcome)
-	}
+	journal := abTestOpenJournal(t, r)
+	id := abTestCreateWorkflow(t, r)
+	abTestPropose(t, r, id)
+	abTestApply(t, r, id)
+	abTestRemoveBackupRecord(t, r, journal, id)
+	abTestExpectAction(t, r, id, "confirm", `{"confirm_activation":true}`, http.StatusNotFound, "missing-record confirm")
+	abTestExpectAction(t, r, id, "restore", abTestAcks, http.StatusNotFound, "missing-record restore")
+	abTestExpectJournalOutcome(t, journal, id, benchmark.ABPhaseApplied, benchmark.ABOutcomeWritten)
 	// Confirm succeeded only when the record is present, so reach confirmed
 	// through a second workflow to prove measure also fails closed on a
 	// missing record. The first apply rewrote the target settings, so the
 	// second proposal must request a different value to remain a real diff.
-	response = abPost(t, r, "/admin/api/v1/management/ab/workflows", `{"target_id":"target-a","model_id":"m"}`)
-	id2 := abDecode(t, response)["workflow_id"].(string)
-	response = abPost(t, r, abWorkflowPath(id2, "propose"),
-		`{"target_id":"target-a","model_id":"m","settings":{"context_size":2048}}`)
-	if response.Code != http.StatusOK {
-		t.Fatalf("propose = %d %s", response.Code, response.Body.String())
-	}
-	response = abPost(t, r, abWorkflowPath(id2, "apply"), abTestAcks)
-	if response.Code != http.StatusOK {
-		t.Fatalf("apply = %d %s", response.Code, response.Body.String())
-	}
-	response = abPost(t, r, abWorkflowPath(id2, "confirm"), `{"confirm_activation":true}`)
-	if response.Code != http.StatusOK {
-		t.Fatalf("confirm = %d %s", response.Code, response.Body.String())
-	}
-	state2, err := journal.Read(id2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Remove(abTestBackupRecordPath(backupDir, state2.Snapshot.BackupID)); err != nil {
-		t.Fatal(err)
-	}
-	baselineID := "bench-0123456789abcdef0123456789abcdef"
-	candidateID := "bench-abcdef0123456789abcdef0123456789"
-	for _, runID := range []string{baselineID, candidateID} {
-		if _, err := benchmark.WriteRun(reportDir, abTestRunRecord(runID)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	response = abPost(t, r, abWorkflowPath(id2, "measure"),
-		fmt.Sprintf(`{"baseline_run_id":%q,"candidate_run_id":%q}`, baselineID, candidateID))
-	if response.Code != http.StatusNotFound {
-		t.Fatalf("missing-record measure = %d %s", response.Code, response.Body.String())
-	}
-	state2, err = journal.Read(id2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if state2.Phase != benchmark.ABPhaseConfirmed || state2.Snapshot.Outcome != benchmark.ABOutcomeWritten {
-		t.Fatalf("state = %q/%q", state2.Phase, state2.Snapshot.Outcome)
-	}
+	id2 := abTestCreateWorkflow(t, r)
+	abTestProposeSettings(t, r, id2, `{"context_size":2048}`)
+	abTestApply(t, r, id2)
+	abTestConfirm(t, r, id2)
+	abTestRemoveBackupRecord(t, r, journal, id2)
+	abTestWriteRunPair(t, reportDir)
+	abTestExpectAction(t, r, id2, "measure", abTestMeasureBody(abTestBaselineRunID, abTestCandidateRunID), http.StatusNotFound, "missing-record measure")
+	abTestExpectJournalOutcome(t, journal, id2, benchmark.ABPhaseConfirmed, benchmark.ABOutcomeWritten)
 }
 
 // TestABWorkflowBackupBindingMismatchRejected verifies that a stored backup
@@ -1158,58 +1004,7 @@ func TestABWorkflowBackupBindingMismatchRejected(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			r, _ := abTestReloader(t)
-			abTestManagementTarget(t, r)
-			// Register a second target so a misbound record could otherwise
-			// redirect the rollback to it.
-			targetBDir := t.TempDir()
-			sourceB := []byte("models: {m: {cmd: 'llama-server -m /models/b.gguf -c 8192'}}\n")
-			if err := os.WriteFile(filepath.Join(targetBDir, "config.yaml"), sourceB, 0o640); err != nil {
-				t.Fatal(err)
-			}
-			management := r.state.Load().management
-			management.Targets["target-b"] = config.ManagementTarget{Directory: targetBDir, Filename: "config.yaml"}
-			journal, err := benchmark.NewABJournal(r.benchmark.config.ReportDirectory)
-			if err != nil {
-				t.Fatal(err)
-			}
-			response := abPost(t, r, "/admin/api/v1/management/ab/workflows", `{"target_id":"target-a","model_id":"m"}`)
-			id := abDecode(t, response)["workflow_id"].(string)
-			abPost(t, r, abWorkflowPath(id, "propose"),
-				`{"target_id":"target-a","model_id":"m","settings":{"context_size":4096}}`)
-			response = abPost(t, r, abWorkflowPath(id, "apply"), abTestAcks)
-			if response.Code != http.StatusOK {
-				t.Fatalf("apply = %d %s", response.Code, response.Body.String())
-			}
-			state, err := journal.Read(id)
-			if err != nil {
-				t.Fatal(err)
-			}
-			backupDir := management.BackupStore.Directory
-			abTestTamperBackupRecord(t, backupDir, state.Snapshot.BackupID, test.mutate)
-			response = abPost(t, r, abWorkflowPath(id, "confirm"), `{"confirm_activation":true}`)
-			if response.Code != http.StatusConflict {
-				t.Fatalf("mismatch confirm = %d %s", response.Code, response.Body.String())
-			}
-			response = abPost(t, r, abWorkflowPath(id, "restore"), abTestAcks)
-			if response.Code != http.StatusConflict {
-				t.Fatalf("mismatch restore = %d %s", response.Code, response.Body.String())
-			}
-			state, err = journal.Read(id)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if state.Phase != benchmark.ABPhaseApplied || state.Snapshot.Outcome != benchmark.ABOutcomeWritten {
-				t.Fatalf("state = %q/%q", state.Phase, state.Snapshot.Outcome)
-			}
-			// Neither target's configuration may have changed.
-			restoredB, err := os.ReadFile(filepath.Join(targetBDir, "config.yaml"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if string(restoredB) != string(sourceB) {
-				t.Fatalf("misbound record redirected rollback: %s", restoredB)
-			}
+			abTestExpectBindingMismatch(t, test.mutate)
 		})
 	}
 }
@@ -1220,18 +1015,10 @@ func TestABWorkflowBackupBindingMismatchRejected(t *testing.T) {
 func TestABWorkflowBackupRecordCorruptRejectsProgression(t *testing.T) {
 	r, _ := abTestReloader(t)
 	abTestManagementTarget(t, r)
-	journal, err := benchmark.NewABJournal(r.benchmark.config.ReportDirectory)
-	if err != nil {
-		t.Fatal(err)
-	}
-	response := abPost(t, r, "/admin/api/v1/management/ab/workflows", `{"target_id":"target-a","model_id":"m"}`)
-	id := abDecode(t, response)["workflow_id"].(string)
-	abPost(t, r, abWorkflowPath(id, "propose"),
-		`{"target_id":"target-a","model_id":"m","settings":{"context_size":4096}}`)
-	response = abPost(t, r, abWorkflowPath(id, "apply"), abTestAcks)
-	if response.Code != http.StatusOK {
-		t.Fatalf("apply = %d %s", response.Code, response.Body.String())
-	}
+	journal := abTestOpenJournal(t, r)
+	id := abTestCreateWorkflow(t, r)
+	abTestPropose(t, r, id)
+	abTestApply(t, r, id)
 	state, err := journal.Read(id)
 	if err != nil {
 		t.Fatal(err)
@@ -1242,17 +1029,8 @@ func TestABWorkflowBackupRecordCorruptRejectsProgression(t *testing.T) {
 		state.Snapshot.BackupID, func(info map[string]any) {
 			info["source_revision"] = strings.Repeat("c", 64)
 		})
-	response = abPost(t, r, abWorkflowPath(id, "confirm"), `{"confirm_activation":true}`)
-	if response.Code != http.StatusServiceUnavailable {
-		t.Fatalf("corrupt confirm = %d %s", response.Code, response.Body.String())
-	}
-	state, err = journal.Read(id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if state.Phase != benchmark.ABPhaseApplied || state.Snapshot.Outcome != benchmark.ABOutcomeWritten {
-		t.Fatalf("state = %q/%q", state.Phase, state.Snapshot.Outcome)
-	}
+	abTestExpectAction(t, r, id, "confirm", `{"confirm_activation":true}`, http.StatusServiceUnavailable, "corrupt confirm")
+	abTestExpectJournalOutcome(t, journal, id, benchmark.ABPhaseApplied, benchmark.ABOutcomeWritten)
 }
 
 // TestABWorkflowMeasureRejectsIdenticalRunIDs verifies that a measure request
@@ -1261,37 +1039,17 @@ func TestABWorkflowBackupRecordCorruptRejectsProgression(t *testing.T) {
 func TestABWorkflowMeasureRejectsIdenticalRunIDs(t *testing.T) {
 	r, reportDir, id, journal := abTestConfirmedWorkflow(t)
 	runID := "bench-0123456789abcdef0123456789abcdef"
-	if _, err := benchmark.WriteRun(reportDir, abTestRunRecord(runID)); err != nil {
-		t.Fatal(err)
-	}
-	response := abPost(t, r, abWorkflowPath(id, "measure"),
-		fmt.Sprintf(`{"baseline_run_id":%q,"candidate_run_id":%q}`, runID, runID))
-	if response.Code != http.StatusBadRequest {
-		t.Fatalf("identical-ID measure = %d %s", response.Code, response.Body.String())
-	}
-	state, err := journal.Read(id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if state.Phase != benchmark.ABPhaseConfirmed || state.Sequence != 5 {
-		t.Fatalf("rejected measure advanced the journal: %+v", state)
-	}
-	if state.Snapshot.BaselineRunID != "" || state.Snapshot.CandidateRunID != "" {
-		t.Fatalf("rejected measure recorded run IDs: %+v", state.Snapshot)
-	}
+	abTestWriteRun(t, reportDir, abTestRunRecord(runID))
+	abTestExpectAction(t, r, id, "measure", abTestMeasureBody(runID, runID), http.StatusBadRequest, "identical-ID measure")
+	abTestExpectMeasureRejected(t, journal, id)
 }
 
 func TestABWorkflowNeedsReviewTakesNoActions(t *testing.T) {
 	r, _ := abTestReloader(t)
 	abTestManagementTarget(t, r)
-	journal, err := benchmark.NewABJournal(r.benchmark.config.ReportDirectory)
-	if err != nil {
-		t.Fatal(err)
-	}
-	response := abPost(t, r, "/admin/api/v1/management/ab/workflows", `{"target_id":"target-a","model_id":"m"}`)
-	id := abDecode(t, response)["workflow_id"].(string)
-	abPost(t, r, abWorkflowPath(id, "propose"),
-		`{"target_id":"target-a","model_id":"m","settings":{"context_size":4096}}`)
+	journal := abTestOpenJournal(t, r)
+	id := abTestCreateWorkflow(t, r)
+	abTestPropose(t, r, id)
 	state, err := journal.Read(id)
 	if err != nil {
 		t.Fatal(err)
@@ -1309,18 +1067,9 @@ func TestABWorkflowNeedsReviewTakesNoActions(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, action := range []string{"confirm", "measure", "restore", "cancel"} {
-		response = abPost(t, r, abWorkflowPath(id, action), abTestAcks)
-		if response.Code != http.StatusConflict {
-			t.Fatalf("needs_review %s = %d %s", action, response.Code, response.Body.String())
-		}
+		abTestExpectAction(t, r, id, action, abTestAcks, http.StatusConflict, "needs_review "+action)
 	}
-	state, err = journal.Read(id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if state.Phase != benchmark.ABPhaseNeedsReview || state.Snapshot.Outcome != benchmark.ABOutcomeUnknown {
-		t.Fatalf("state = %q/%q", state.Phase, state.Snapshot.Outcome)
-	}
+	abTestExpectJournalOutcome(t, journal, id, benchmark.ABPhaseNeedsReview, benchmark.ABOutcomeUnknown)
 }
 
 func TestABWorkflowStaleSequenceMapsToConflict(t *testing.T) {
@@ -1340,11 +1089,7 @@ func TestABWorkflowStaleSequenceMapsToConflict(t *testing.T) {
 func TestABWorkflowListShowsWorkflowStates(t *testing.T) {
 	r, _ := abTestReloader(t)
 	abTestManagementTarget(t, r)
-	response := abPost(t, r, "/admin/api/v1/management/ab/workflows", `{"target_id":"target-a","model_id":"m"}`)
-	if response.Code != http.StatusCreated {
-		t.Fatalf("create = %d %s", response.Code, response.Body.String())
-	}
-	id := abDecode(t, response)["workflow_id"].(string)
+	id := abTestCreateWorkflow(t, r)
 	request := httptest.NewRequest(http.MethodGet, "https://catalog.example/admin/api/v1/management/ab/workflows", nil)
 	request.AddCookie(&http.Cookie{Name: adminSessionCookie, Value: "operator"})
 	listResponse := httptest.NewRecorder()

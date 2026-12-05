@@ -293,41 +293,49 @@ func TestAdminIngestionJobStartErrorMapping(t *testing.T) {
 func TestAdminCreationDispatch(t *testing.T) {
 	r, _ := newAdminIngestionReloader(t, true)
 	const base = adminManagementPath + "/creation"
-	cases := []struct{ method, path, body string }{
-		{http.MethodPost, base + "/proposals/" + strings.Repeat("b", 32) + "/unknown", ""},
-		{http.MethodPost, base + "/proposals/bad-id/verify", ""},
-		{http.MethodGet, base + "/proposals/" + adminTestProposalID + "/verify", ""},
-		{http.MethodPost, base + "/proposals/" + adminTestProposalID + "/verify", `{"x":1}`},
-		{http.MethodPost, base + "/backups/" + strings.Repeat("b", 32) + "/unknown", ""},
-		{http.MethodPost, base + "/backups/bad-id/rollback", ""},
-		{http.MethodPost, base + "/proposals/" + adminTestProposalID + "/apply", `{"acknowledge_review":true}`},
+	cases := []struct {
+		method, path, body string
+		status             int
+		message            string
+	}{
+		{http.MethodPost, base + "/proposals/" + strings.Repeat("b", 32) + "/unknown", "", http.StatusNotFound, ""},
+		{http.MethodPost, base + "/proposals/bad-id/verify", "", http.StatusNotFound, ""},
+		{http.MethodGet, base + "/proposals/" + adminTestProposalID + "/verify", "", http.StatusNotFound, ""},
+		{http.MethodPost, base + "/proposals/" + adminTestProposalID + "/verify", `{"x":1}`, http.StatusBadRequest, "verification does not accept a request body"},
+		{http.MethodPost, base + "/backups/" + strings.Repeat("b", 32) + "/unknown", "", http.StatusNotFound, ""},
+		{http.MethodPost, base + "/backups/bad-id/rollback", "", http.StatusNotFound, ""},
+		{http.MethodPost, base + "/proposals/" + adminTestProposalID + "/apply", `{"acknowledge_review":true}`, http.StatusBadRequest, "review, disruption, and exclusive-window acknowledgements are required"},
 	}
 	for _, testCase := range cases {
 		response := adminIngestionRequest(t, r, "operator", testCase.method, testCase.path, testCase.body)
-		if testCase.path == base+"/proposals/"+adminTestProposalID+"/verify" && testCase.body != "" {
-			if response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), "verification does not accept a request body") {
-				t.Fatalf("verify body status = %d %s", response.Code, response.Body.String())
-			}
-			continue
-		}
-		if testCase.path == base+"/proposals/"+adminTestProposalID+"/apply" {
-			if response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), "review, disruption, and exclusive-window acknowledgements are required") {
-				t.Fatalf("apply ack status = %d %s", response.Code, response.Body.String())
-			}
-			continue
-		}
-		if response.Code != http.StatusNotFound {
+		if response.Code != testCase.status || (testCase.message != "" && !strings.Contains(response.Body.String(), testCase.message)) {
 			t.Fatalf("%s %s status = %d %s", testCase.method, testCase.path, response.Code, response.Body.String())
 		}
 	}
 	// Verify without a body fails closed on the unconfigured proposal store.
-	response := adminIngestionRequest(t, r, "operator", http.MethodPost, base+"/proposals/"+adminTestProposalID+"/verify", "")
+	adminAssertVerifyUnavailable(t, r)
+	// Apply with all acknowledgements but no proposal store fails closed with
+	// the mutation response shape.
+	adminAssertApplyUnavailable(t, r)
+}
+
+// adminAssertVerifyUnavailable requires the bodyless verify to fail closed
+// with the unconfigured proposal store message.
+func adminAssertVerifyUnavailable(t *testing.T, r *Reloader) {
+	t.Helper()
+	response := adminIngestionRequest(t, r, "operator", http.MethodPost,
+		adminManagementPath+"/creation/proposals/"+adminTestProposalID+"/verify", "")
 	if response.Code != http.StatusServiceUnavailable || !strings.Contains(response.Body.String(), "proposal store unavailable") {
 		t.Fatalf("verify unconfigured store = %d %s", response.Code, response.Body.String())
 	}
-	// Apply with all acknowledgements but no proposal store fails closed with
-	// the mutation response shape.
-	response = adminIngestionRequest(t, r, "operator", http.MethodPost, base+"/proposals/"+adminTestProposalID+"/apply",
+}
+
+// adminAssertApplyUnavailable requires the fully acknowledged apply to fail
+// closed with the not-written mutation response shape.
+func adminAssertApplyUnavailable(t *testing.T, r *Reloader) {
+	t.Helper()
+	response := adminIngestionRequest(t, r, "operator", http.MethodPost,
+		adminManagementPath+"/creation/proposals/"+adminTestProposalID+"/apply",
 		`{"acknowledge_review":true,"acknowledge_disruption":true,"acknowledge_exclusive_window":true}`)
 	var outcome mutationResponse
 	if response.Code != http.StatusServiceUnavailable || json.Unmarshal(response.Body.Bytes(), &outcome) != nil ||

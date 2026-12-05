@@ -152,25 +152,23 @@ type ABJournalSnapshot struct {
 }
 
 // Validate checks the snapshot's schema, identity, phase, outcome, references,
-// variant diff, and limitations.
+// variant diff, and limitations. Each rule group lives in a named helper so
+// the validation order and error vocabulary stay stable while individual rules
+// remain independently readable.
 func (s ABJournalSnapshot) Validate() error {
-	if s.SchemaVersion != ABJournalSchemaVersion || !abwIDPattern.MatchString(s.WorkflowID) ||
-		s.Sequence < 1 || s.Sequence > maxABWorkflowSnapshots || s.RecordedAt.IsZero() {
+	if !validABSnapshotMetadata(s) {
 		return errors.New("invalid A/B journal snapshot metadata")
 	}
-	// The workflow target/model binding is required on every snapshot. It is
-	// never inferred from later records: a snapshot without a valid binding is
-	// invalid and surfaces as corrupt/needs_review.
-	if !identity.ValidNodeID(s.TargetID) || s.TargetID == "." || s.TargetID == ".." {
+	if !validABTargetBinding(s.TargetID) {
 		return errors.New("invalid A/B journal target binding")
 	}
-	if s.ModelID == "" || !identity.ValidModelComponent(s.ModelID) {
+	if !validABModelBinding(s.ModelID) {
 		return errors.New("invalid A/B journal model binding")
 	}
 	if !validABPhase(s.Phase) {
 		return errors.New("invalid A/B journal phase")
 	}
-	if !validABOutcomeValue(s.Outcome) || !validABOutcomeValue(s.RestoreOutcome) {
+	if !validABOutcomeVocabulary(s.Outcome, s.RestoreOutcome) {
 		return errors.New("invalid A/B journal outcome")
 	}
 	if !validABVariantDiff(s.VariantDiff) {
@@ -179,12 +177,57 @@ func (s ABJournalSnapshot) Validate() error {
 	if !validABLimitations(s.Limitations) {
 		return errors.New("invalid A/B journal limitations")
 	}
-	if s.ComparisonID != "" && !abComparisonPattern.MatchString(s.ComparisonID) {
+	if !validABComparisonReference(s.ComparisonID) {
 		return errors.New("invalid A/B comparison reference")
 	}
 	if !validABActivationValue(s.Activation) {
 		return errors.New("invalid A/B activation state")
 	}
+	if err := validABRecordReferences(s); err != nil {
+		return err
+	}
+	return validABPhaseRequirements(s)
+}
+
+// validABSnapshotMetadata checks the schema version, workflow identifier,
+// sequence bound, and recording timestamp.
+func validABSnapshotMetadata(s ABJournalSnapshot) bool {
+	return s.SchemaVersion == ABJournalSchemaVersion &&
+		abwIDPattern.MatchString(s.WorkflowID) &&
+		s.Sequence >= 1 && s.Sequence <= maxABWorkflowSnapshots &&
+		!s.RecordedAt.IsZero()
+}
+
+// validABTargetBinding checks the workflow target binding. It is required on
+// every snapshot and is never inferred from later records: a snapshot without
+// a valid binding is invalid and surfaces as corrupt/needs_review.
+func validABTargetBinding(targetID string) bool {
+	return identity.ValidNodeID(targetID) && targetID != "." && targetID != ".."
+}
+
+// validABModelBinding checks the workflow model binding, required on every
+// snapshot.
+func validABModelBinding(modelID string) bool {
+	return modelID != "" && identity.ValidModelComponent(modelID)
+}
+
+// validABOutcomeVocabulary reports whether both the apply outcome and the
+// restore outcome are empty or a known outcome value.
+func validABOutcomeVocabulary(outcome, restoreOutcome ABOutcome) bool {
+	return validABOutcomeValue(outcome) && validABOutcomeValue(restoreOutcome)
+}
+
+// validABComparisonReference reports whether the comparison linkage is empty
+// or a valid comparison identifier.
+func validABComparisonReference(comparisonID string) bool {
+	return comparisonID == "" || abComparisonPattern.MatchString(comparisonID)
+}
+
+// validABRecordReferences checks the optional proposal, backup, revision, and
+// run references. Each reference must be empty or match its identifier
+// vocabulary; the check order and error messages are part of the journal
+// contract.
+func validABRecordReferences(s ABJournalSnapshot) error {
 	if s.ProposalID != "" && !validABHexID(s.ProposalID) {
 		return errors.New("invalid A/B proposal reference")
 	}
@@ -200,65 +243,119 @@ func (s ABJournalSnapshot) Validate() error {
 	if s.CandidateRunID != "" && !runIDPattern.MatchString(s.CandidateRunID) {
 		return errors.New("invalid A/B candidate run reference")
 	}
+	return nil
+}
+
+// validABPhaseRequirements enforces the phase-specific requirements. Each
+// phase rule lives in its own helper; phases without requirements return nil.
+func validABPhaseRequirements(s ABJournalSnapshot) error {
 	switch s.Phase {
 	case ABPhaseProposed:
-		if !validABHexID(s.ProposalID) || !validABDigest(s.Revision) {
-			return errors.New("proposed A/B phase requires a proposal ID and revision")
-		}
+		return validABProposedPhase(s)
 	case ABPhaseApplyIntent:
-		if s.RestoreOutcome != "" {
-			return errors.New("apply intent phase cannot record a restore outcome")
-		}
+		return validABApplyIntentPhase(s)
 	case ABPhaseApplied:
-		if s.Outcome != ABOutcomeWritten && s.Outcome != ABOutcomeNotWritten && s.Outcome != ABOutcomeUnknown {
-			return errors.New("applied A/B phase requires a recorded outcome")
-		}
+		return validABAppliedPhase(s)
 	case ABPhaseConfirmed:
-		// The confirmed phase records that an operator confirmed the variant
-		// configuration became active. It never claims the variant is verified
-		// or effective at runtime. Confirmation is only legal over a written
-		// apply outcome with a durably recorded backup reference.
-		if s.Activation != ABActivationOperatorConfirmed {
-			return errors.New("confirmed A/B phase requires operator_confirmed activation")
-		}
-		if s.OperatorConfirmedAt == nil || s.OperatorConfirmedAt.IsZero() || s.OperatorConfirmedAt.After(s.RecordedAt) {
-			return errors.New("confirmed A/B phase requires a non-future operator confirmation")
-		}
-		if s.Outcome != ABOutcomeWritten {
-			return errors.New("confirmed A/B phase requires a written apply outcome")
-		}
-		if !validABHexID(s.BackupID) {
-			return errors.New("confirmed A/B phase requires a recorded backup reference")
-		}
+		return validABConfirmedPhase(s)
 	case ABPhaseMeasured:
-		// Candidate measurement requires the operator-confirmed activation to
-		// have been recorded before measuring; an unconfirmed or unknown
-		// activation must not reach the measured phase. Both runs of the
-		// variant comparison must be referenced.
-		if s.Activation != ABActivationOperatorConfirmed || s.OperatorConfirmedAt == nil || s.OperatorConfirmedAt.IsZero() {
-			return errors.New("measured A/B phase requires a prior operator confirmation")
-		}
-		if !validABRunReference(s.BaselineRunID) || !validABRunReference(s.CandidateRunID) {
-			return errors.New("measured A/B phase requires baseline and candidate run references")
-		}
-		if s.Outcome != ABOutcomeWritten || !validABHexID(s.BackupID) {
-			return errors.New("measured A/B phase requires a written apply outcome and backup reference")
-		}
+		return validABMeasuredPhase(s)
 	case ABPhaseRestoreIntent:
-		if s.Outcome != "" && s.Outcome != ABOutcomeUnknown {
-			return errors.New("restore intent phase cannot record an apply outcome")
-		}
+		return validABRestoreIntentPhase(s)
 	case ABPhaseRestored:
-		if s.RestoreOutcome != ABOutcomeWritten && s.RestoreOutcome != ABOutcomeNotWritten && s.RestoreOutcome != ABOutcomeUnknown {
-			return errors.New("restored A/B phase requires a recorded restore outcome")
-		}
+		return validABRestoredPhase(s)
 	case ABPhaseCompleted:
-		// Completion is only valid when the restore demonstrably wrote the
-		// original configuration back; an unknown or not_written restore must
-		// route to needs_review instead.
-		if s.RestoreOutcome != ABOutcomeWritten {
-			return errors.New("completed A/B phase requires a written restore outcome")
-		}
+		return validABCompletedPhase(s)
+	}
+	return nil
+}
+
+// validABRecordedOutcome reports whether an outcome is one of the three
+// recorded configuration-action results. The applied and restored phases share
+// this vocabulary.
+func validABRecordedOutcome(outcome ABOutcome) bool {
+	return outcome == ABOutcomeWritten || outcome == ABOutcomeNotWritten || outcome == ABOutcomeUnknown
+}
+
+func validABProposedPhase(s ABJournalSnapshot) error {
+	if !validABHexID(s.ProposalID) || !validABDigest(s.Revision) {
+		return errors.New("proposed A/B phase requires a proposal ID and revision")
+	}
+	return nil
+}
+
+func validABApplyIntentPhase(s ABJournalSnapshot) error {
+	if s.RestoreOutcome != "" {
+		return errors.New("apply intent phase cannot record a restore outcome")
+	}
+	return nil
+}
+
+func validABAppliedPhase(s ABJournalSnapshot) error {
+	if !validABRecordedOutcome(s.Outcome) {
+		return errors.New("applied A/B phase requires a recorded outcome")
+	}
+	return nil
+}
+
+// validABConfirmedPhase checks the operator confirmation requirements. The
+// confirmed phase records that an operator confirmed the variant configuration
+// became active; it never claims the variant is verified or effective at
+// runtime. Confirmation is only legal over a written apply outcome with a
+// durably recorded backup reference.
+func validABConfirmedPhase(s ABJournalSnapshot) error {
+	if s.Activation != ABActivationOperatorConfirmed {
+		return errors.New("confirmed A/B phase requires operator_confirmed activation")
+	}
+	if s.OperatorConfirmedAt == nil || s.OperatorConfirmedAt.IsZero() || s.OperatorConfirmedAt.After(s.RecordedAt) {
+		return errors.New("confirmed A/B phase requires a non-future operator confirmation")
+	}
+	if s.Outcome != ABOutcomeWritten {
+		return errors.New("confirmed A/B phase requires a written apply outcome")
+	}
+	if !validABHexID(s.BackupID) {
+		return errors.New("confirmed A/B phase requires a recorded backup reference")
+	}
+	return nil
+}
+
+// validABMeasuredPhase checks the measurement requirements. Candidate
+// measurement requires the operator-confirmed activation to have been recorded
+// before measuring; an unconfirmed or unknown activation must not reach the
+// measured phase. Both runs of the variant comparison must be referenced.
+func validABMeasuredPhase(s ABJournalSnapshot) error {
+	if s.Activation != ABActivationOperatorConfirmed || s.OperatorConfirmedAt == nil || s.OperatorConfirmedAt.IsZero() {
+		return errors.New("measured A/B phase requires a prior operator confirmation")
+	}
+	if !validABRunReference(s.BaselineRunID) || !validABRunReference(s.CandidateRunID) {
+		return errors.New("measured A/B phase requires baseline and candidate run references")
+	}
+	if s.Outcome != ABOutcomeWritten || !validABHexID(s.BackupID) {
+		return errors.New("measured A/B phase requires a written apply outcome and backup reference")
+	}
+	return nil
+}
+
+func validABRestoreIntentPhase(s ABJournalSnapshot) error {
+	if s.Outcome != "" && s.Outcome != ABOutcomeUnknown {
+		return errors.New("restore intent phase cannot record an apply outcome")
+	}
+	return nil
+}
+
+func validABRestoredPhase(s ABJournalSnapshot) error {
+	if !validABRecordedOutcome(s.RestoreOutcome) {
+		return errors.New("restored A/B phase requires a recorded restore outcome")
+	}
+	return nil
+}
+
+// validABCompletedPhase checks the completion requirement. Completion is only
+// valid when the restore demonstrably wrote the original configuration back;
+// an unknown or not_written restore must route to needs_review instead.
+func validABCompletedPhase(s ABJournalSnapshot) error {
+	if s.RestoreOutcome != ABOutcomeWritten {
+		return errors.New("completed A/B phase requires a written restore outcome")
 	}
 	return nil
 }
@@ -550,24 +647,12 @@ func (j *ABJournal) List() ([]ABJournalState, error) {
 // collectABJournalEntries maps workflow ID to sequence-numbered snapshot paths.
 func (j *ABJournal) collectABJournalEntries() (map[string]map[int]string, error) {
 	directory := j.journalDirectory()
-	info, err := os.Lstat(directory)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return nil, errors.New("A/B journal directory must be a real directory")
-	}
-	file, err := os.Open(directory)
+	entries, missing, err := listABJournalDirectory(directory)
 	if err != nil {
-		return nil, errors.New("A/B journal directory could not be opened")
+		return nil, err
 	}
-	defer file.Close()
-	entries, err := file.ReadDir(maxABJournalEntries + 1)
-	if err != nil && err != io.EOF {
-		return nil, errors.New("A/B journal directory could not be listed")
-	}
-	if len(entries) > maxABJournalEntries {
-		return nil, errors.New("A/B journal directory exceeds the listing limit")
+	if missing {
+		return nil, nil
 	}
 	byWorkflow := make(map[string]map[int]string)
 	for _, entry := range entries {
@@ -575,71 +660,136 @@ func (j *ABJournal) collectABJournalEntries() (map[string]map[int]string, error)
 		if strings.HasPrefix(name, ".") {
 			continue
 		}
-		base := strings.TrimSuffix(name, ".json")
-		if base == name || !abwFilePattern.MatchString(base) {
-			return nil, errors.New("A/B journal directory contains an invalid entry")
+		workflowID, sequence, err := parseABJournalEntry(name)
+		if err != nil {
+			return nil, err
 		}
-		match := abwFilePattern.FindStringSubmatch(base)
-		sequence, err := strconv.Atoi(match[2])
-		if err != nil || sequence < 1 {
-			return nil, errors.New("A/B journal directory contains an invalid entry")
-		}
-		paths, exists := byWorkflow[match[1]]
+		paths, exists := byWorkflow[workflowID]
 		if !exists {
 			paths = make(map[int]string)
-			byWorkflow[match[1]] = paths
+			byWorkflow[workflowID] = paths
 		}
 		paths[sequence] = filepath.Join(directory, name)
 	}
 	return byWorkflow, nil
 }
 
+// listABJournalDirectory lists the journal directory contents, rejecting
+// non-real directories and listing overflows. A missing directory reports
+// missing=true so callers can distinguish "no journal yet" from "empty journal"
+// while preserving the same error vocabulary.
+func listABJournalDirectory(directory string) (entries []os.DirEntry, missing bool, err error) {
+	info, err := os.Lstat(directory)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, true, nil
+	}
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return nil, false, errors.New("A/B journal directory must be a real directory")
+	}
+	file, err := os.Open(directory)
+	if err != nil {
+		return nil, false, errors.New("A/B journal directory could not be opened")
+	}
+	defer file.Close()
+	entries, err = file.ReadDir(maxABJournalEntries + 1)
+	if err != nil && err != io.EOF {
+		return nil, false, errors.New("A/B journal directory could not be listed")
+	}
+	if len(entries) > maxABJournalEntries {
+		return nil, false, errors.New("A/B journal directory exceeds the listing limit")
+	}
+	return entries, false, nil
+}
+
+// parseABJournalEntry validates one journal entry name and extracts its
+// workflow ID and sequence number. The sequence must be a positive integer
+// carried in the file name; anything else is an invalid entry.
+func parseABJournalEntry(name string) (workflowID string, sequence int, err error) {
+	base := strings.TrimSuffix(name, ".json")
+	if base == name || !abwFilePattern.MatchString(base) {
+		return "", 0, errors.New("A/B journal directory contains an invalid entry")
+	}
+	match := abwFilePattern.FindStringSubmatch(base)
+	sequence, err = strconv.Atoi(match[2])
+	if err != nil || sequence < 1 {
+		return "", 0, errors.New("A/B journal directory contains an invalid entry")
+	}
+	return match[1], sequence, nil
+}
+
+// rebuildABWorkflow reconstructs one workflow's state from its
+// sequence-numbered snapshot paths: it replays the chain and classifies the
+// review status.
 func rebuildABWorkflow(id string, paths map[int]string) ABJournalState {
-	state := ABJournalState{WorkflowID: id, Review: ABReviewOK}
-	corrupt, gap := false, false
-	expected := 1
-	for {
+	snapshot, sequence, corrupt, gap := replayABChain(id, paths)
+	state := ABJournalState{WorkflowID: id, Review: ABReviewOK, Snapshot: snapshot, Sequence: sequence}
+	return rebuildABReview(state, corrupt, gap)
+}
+
+// replayABChain reads the snapshot chain in sequence order, stopping at the
+// first missing or invalid record. It returns the latest valid snapshot and
+// sequence and reports whether the chain is corrupt (an unreadable,
+// misbound, or over-cap record) or gapped (entries present beyond a missing
+// sequence).
+func replayABChain(id string, paths map[int]string) (snapshot ABJournalSnapshot, sequence int, corrupt, gap bool) {
+	for expected := 1; ; expected++ {
 		path, exists := paths[expected]
 		if !exists {
-			if len(paths) > expected-1 {
-				gap = true
-			}
+			gap = len(paths) > expected-1
 			break
 		}
-		snapshot, err := readABSnapshotFile(path)
-		if err != nil || snapshot.WorkflowID != id || snapshot.Sequence != expected {
+		record, err := readABSnapshotFile(path)
+		if err != nil || record.WorkflowID != id || record.Sequence != expected {
 			corrupt = true
 			break
 		}
-		state.Snapshot = snapshot
-		state.Sequence = expected
-		expected++
+		snapshot = record
+		sequence = expected
 	}
+	if abChainOverCap(paths) {
+		corrupt = true
+	}
+	return snapshot, sequence, corrupt, gap
+}
+
+// abChainOverCap reports whether any snapshot sequence in the chain exceeds
+// the per-workflow cap.
+func abChainOverCap(paths map[int]string) bool {
 	for sequence := range paths {
 		if sequence > maxABWorkflowSnapshots {
-			corrupt = true
+			return true
 		}
 	}
+	return false
+}
+
+// rebuildABReview classifies one reconstructed state. A corrupt or gapped
+// chain, or an unresolved intent phase, routes to needs_review with an
+// unknown outcome; otherwise the recorded phase and outcome are surfaced,
+// normalizing an empty outcome to unknown.
+func rebuildABReview(state ABJournalState, corrupt, gap bool) ABJournalState {
 	switch {
 	case corrupt:
-		state.Review = ABReviewCorrupt
-		state.Phase = ABPhaseNeedsReview
-		state.Outcome = ABOutcomeUnknown
+		return abNeedsReviewState(state, ABReviewCorrupt)
 	case gap:
-		state.Review = ABReviewGap
-		state.Phase = ABPhaseNeedsReview
-		state.Outcome = ABOutcomeUnknown
-	case state.Sequence > 0 && (latestIsABIntent(state.Snapshot.Phase)):
-		state.Review = ABReviewOpenIntent
-		state.Phase = ABPhaseNeedsReview
-		state.Outcome = ABOutcomeUnknown
-	default:
-		state.Phase = state.Snapshot.Phase
-		state.Outcome = state.Snapshot.Outcome
-		if state.Outcome == "" {
-			state.Outcome = ABOutcomeUnknown
-		}
+		return abNeedsReviewState(state, ABReviewGap)
+	case state.Sequence > 0 && latestIsABIntent(state.Snapshot.Phase):
+		return abNeedsReviewState(state, ABReviewOpenIntent)
 	}
+	state.Phase = state.Snapshot.Phase
+	state.Outcome = state.Snapshot.Outcome
+	if state.Outcome == "" {
+		state.Outcome = ABOutcomeUnknown
+	}
+	return state
+}
+
+// abNeedsReviewState routes one reconstructed state to needs_review with the
+// given review status and an unknown outcome.
+func abNeedsReviewState(state ABJournalState, review ABJournalReview) ABJournalState {
+	state.Review = review
+	state.Phase = ABPhaseNeedsReview
+	state.Outcome = ABOutcomeUnknown
 	return state
 }
 

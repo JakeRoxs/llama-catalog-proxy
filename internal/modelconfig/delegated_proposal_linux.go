@@ -200,24 +200,66 @@ func applyRecoveryToMatches(root *os.Root, dir *os.File, matches []DelegatedProp
 	return result, nil
 }
 
+// validRecoverySettings requires at least one setting to be present and each
+// present setting to satisfy the same bounds the preview path enforces. Fit is
+// a presence-only boolean with no value constraint.
 func validRecoverySettings(settings CommandSettings) bool {
-	if settings.ContextSize == nil && settings.Fit == nil && settings.FitContext == nil &&
-		settings.FitTarget == nil && settings.CacheRAM == nil && settings.Batch == nil &&
-		settings.Ubatch == nil && settings.Parallel == nil && settings.FlashAttn == nil &&
-		settings.CacheTypeK == nil && settings.CacheTypeV == nil && settings.GPUOffload == nil {
+	if !recoverySettingsPresent(settings) {
 		return false
 	}
-	return (settings.ContextSize == nil || *settings.ContextSize >= 0) &&
-		(settings.FitContext == nil || *settings.FitContext >= 0) &&
-		(settings.FitTarget == nil || *settings.FitTarget >= 0) &&
-		(settings.CacheRAM == nil || *settings.CacheRAM >= -1) &&
-		(settings.Batch == nil || *settings.Batch >= batchSettingMin && *settings.Batch <= batchSettingMax) &&
-		(settings.Ubatch == nil || *settings.Ubatch >= batchSettingMin && *settings.Ubatch <= batchSettingMax) &&
-		(settings.Parallel == nil || *settings.Parallel == -1 || *settings.Parallel >= 1) &&
-		(settings.FlashAttn == nil || validFlashAttnValue(*settings.FlashAttn)) &&
-		(settings.CacheTypeK == nil || validCacheTypeValue(*settings.CacheTypeK)) &&
-		(settings.CacheTypeV == nil || validCacheTypeValue(*settings.CacheTypeV)) &&
-		(settings.GPUOffload == nil || validGPUOffloadValue(*settings.GPUOffload))
+	return validRecoveryNumericSettings(settings) && validRecoveryEnumSettings(settings)
+}
+
+// recoverySettingsPresent reports whether any typed recovery setting was
+// specified. An empty settings value is rejected.
+func recoverySettingsPresent(settings CommandSettings) bool {
+	return settings.ContextSize != nil || settings.Fit != nil || settings.FitContext != nil ||
+		settings.FitTarget != nil || settings.CacheRAM != nil || settings.Batch != nil ||
+		settings.Ubatch != nil || settings.Parallel != nil || settings.FlashAttn != nil ||
+		settings.CacheTypeK != nil || settings.CacheTypeV != nil || settings.GPUOffload != nil
+}
+
+// validRecoveryNumericSettings validates each present numeric setting against
+// its catalog policy minimum or range.
+func validRecoveryNumericSettings(settings CommandSettings) bool {
+	return validOptionalIntSetting(settings.ContextSize, 0) &&
+		validOptionalIntSetting(settings.FitContext, 0) &&
+		validOptionalIntSetting(settings.FitTarget, 0) &&
+		validOptionalIntSetting(settings.CacheRAM, -1) &&
+		validOptionalBatchSetting(settings.Batch) &&
+		validOptionalBatchSetting(settings.Ubatch) &&
+		validOptionalParallelSetting(settings.Parallel)
+}
+
+// validRecoveryEnumSettings validates each present string setting against the
+// shared enum validators used by the preview path.
+func validRecoveryEnumSettings(settings CommandSettings) bool {
+	return validOptionalEnumSetting(settings.FlashAttn, validFlashAttnValue) &&
+		validOptionalEnumSetting(settings.CacheTypeK, validCacheTypeValue) &&
+		validOptionalEnumSetting(settings.CacheTypeV, validCacheTypeValue) &&
+		validOptionalEnumSetting(settings.GPUOffload, validGPUOffloadValue)
+}
+
+func validOptionalIntSetting(value *int32, minimum int32) bool {
+	return value == nil || *value >= minimum
+}
+
+func validOptionalBatchSetting(value *int32) bool {
+	if value == nil {
+		return true
+	}
+	return *value >= batchSettingMin && *value <= batchSettingMax
+}
+
+func validOptionalParallelSetting(value *int32) bool {
+	if value == nil {
+		return true
+	}
+	return *value == -1 || *value >= 1
+}
+
+func validOptionalEnumSetting(value *string, valid func(string) bool) bool {
+	return value == nil || valid(*value)
 }
 
 // DeleteDelegatedProposal removes a review, not any future replay or audit record.

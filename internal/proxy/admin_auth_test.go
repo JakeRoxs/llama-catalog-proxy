@@ -459,17 +459,12 @@ func TestAdminLogoutHTTPOriginPolicy(t *testing.T) {
 	}
 }
 
-func TestAdminOIDCHTTPOriginCookieFlow(t *testing.T) {
-	idp := newFakeOIDCProvider(t)
-	auth, err := newAdminAuth(&config.ManagementUIConfig{
-		IssuerURL: idp.server.URL, ClientID: "catalog-client", ClientSecret: strings.Repeat("c", 32),
-		RedirectURL: "https://catalog.example/admin/auth/callback", GroupsClaim: "groups",
-		RoleGroups:      map[string][]string{"configure_models": {"model-admins"}},
-		AllowHTTPOrigin: true,
-	}, discardLogger(), idp.server.Client())
-	if err != nil {
-		t.Fatal(err)
-	}
+// httpOIDCLoginStart performs the plaintext-mode login initiation and asserts
+// the redirect and state cookie: only the HTTP cookie variant may be issued
+// (never the Secure one), and it must be non-Secure, HttpOnly, and Lax.
+// It returns the authorize URL and the state cookie.
+func httpOIDCLoginStart(t *testing.T, auth *adminAuth) (*url.URL, *http.Cookie) {
+	t.Helper()
 	login := httptest.NewRequest(http.MethodGet, "http://catalog.example/admin/auth/login", nil)
 	loginResponse := httptest.NewRecorder()
 	auth.ServeHTTP(loginResponse, login)
@@ -480,10 +475,6 @@ func TestAdminOIDCHTTPOriginCookieFlow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	state, nonce := authorizeURL.Query().Get("state"), authorizeURL.Query().Get("nonce")
-	idp.mu.Lock()
-	idp.nonce, idp.challenge = nonce, authorizeURL.Query().Get("code_challenge")
-	idp.mu.Unlock()
 	var stateCookie *http.Cookie
 	for _, cookie := range loginResponse.Result().Cookies() {
 		if cookie.Name == adminStateCookie {
@@ -496,6 +487,14 @@ func TestAdminOIDCHTTPOriginCookieFlow(t *testing.T) {
 	if stateCookie == nil || stateCookie.Secure || !stateCookie.HttpOnly || stateCookie.SameSite != http.SameSiteLaxMode {
 		t.Fatalf("plaintext state cookie is not correctly shaped: %+v", stateCookie)
 	}
+	return authorizeURL, stateCookie
+}
+
+// httpOIDCCallback performs the plaintext-mode callback with the state cookie
+// and asserts the issued session cookie uses the HTTP variant (never the
+// Secure one) and is non-Secure, HttpOnly, and Lax.
+func httpOIDCCallback(t *testing.T, auth *adminAuth, stateCookie *http.Cookie, state string) *http.Cookie {
+	t.Helper()
 	callback := httptest.NewRequest(http.MethodGet, "http://catalog.example"+adminOIDCCallbackPath+"?state="+url.QueryEscape(state)+"&code=valid-code", nil)
 	callback.AddCookie(stateCookie)
 	callbackResponse := httptest.NewRecorder()
@@ -515,21 +514,45 @@ func TestAdminOIDCHTTPOriginCookieFlow(t *testing.T) {
 	if sessionCookie == nil || sessionCookie.Secure || !sessionCookie.HttpOnly || sessionCookie.SameSite != http.SameSiteLaxMode {
 		t.Fatalf("plaintext session cookie is not correctly shaped: %+v", sessionCookie)
 	}
-	csrf := auth.sessions[sessionCookie.Value].csrf
+	return sessionCookie
+}
+
+// httpOIDCLogout performs the plaintext same-origin logout with the session
+// CSRF token and asserts the session is invalidated afterward.
+func httpOIDCLogout(t *testing.T, auth *adminAuth, sessionCookie *http.Cookie) {
+	t.Helper()
 	logout := httptest.NewRequest(http.MethodPost, "http://catalog.example"+adminOIDCLogoutPath, nil)
 	logout.AddCookie(sessionCookie)
 	logout.Header.Set("Origin", "http://catalog.example")
-	logout.Header.Set(adminCSRFHeader, csrf)
+	logout.Header.Set(adminCSRFHeader, auth.sessions[sessionCookie.Value].csrf)
 	logoutResponse := httptest.NewRecorder()
 	auth.ServeHTTP(logoutResponse, logout)
 	if logoutResponse.Code != http.StatusNoContent {
 		t.Fatalf("plaintext logout = %d %s", logoutResponse.Code, logoutResponse.Body.String())
 	}
-	if _, ok := auth.sessionForRequest(func() *http.Request {
-		request := httptest.NewRequest(http.MethodGet, "http://catalog.example"+adminSessionPath, nil)
-		request.AddCookie(sessionCookie)
-		return request
-	}()); ok {
+	sessionRequest := httptest.NewRequest(http.MethodGet, "http://catalog.example"+adminSessionPath, nil)
+	sessionRequest.AddCookie(sessionCookie)
+	if _, ok := auth.sessionForRequest(sessionRequest); ok {
 		t.Fatal("logged-out plaintext session remained valid")
 	}
+}
+
+func TestAdminOIDCHTTPOriginCookieFlow(t *testing.T) {
+	idp := newFakeOIDCProvider(t)
+	auth, err := newAdminAuth(&config.ManagementUIConfig{
+		IssuerURL: idp.server.URL, ClientID: "catalog-client", ClientSecret: strings.Repeat("c", 32),
+		RedirectURL: "https://catalog.example/admin/auth/callback", GroupsClaim: "groups",
+		RoleGroups:      map[string][]string{"configure_models": {"model-admins"}},
+		AllowHTTPOrigin: true,
+	}, discardLogger(), idp.server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	authorizeURL, stateCookie := httpOIDCLoginStart(t, auth)
+	state, nonce := authorizeURL.Query().Get("state"), authorizeURL.Query().Get("nonce")
+	idp.mu.Lock()
+	idp.nonce, idp.challenge = nonce, authorizeURL.Query().Get("code_challenge")
+	idp.mu.Unlock()
+	sessionCookie := httpOIDCCallback(t, auth, stateCookie, state)
+	httpOIDCLogout(t, auth, sessionCookie)
 }

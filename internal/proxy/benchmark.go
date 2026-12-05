@@ -281,25 +281,55 @@ func decodeBenchmarkJobRequest(req *http.Request, client *benchmark.APIClient) (
 		AllowInterference: input.AllowInterference,
 		WorkloadMode:      mode,
 	}
-	retrievalFieldsPresent := input.PromptTargetTokens != nil || input.NeedlePosition != nil ||
-		input.CorpusStyle != "" || input.Seed != nil
-	if mode == benchmark.WorkloadStandard {
-		if retrievalFieldsPresent {
-			return benchmark.RunOptions{}, errors.New("retrieval settings require retrieval workload mode")
-		}
-	} else {
-		if input.PromptTargetTokens == nil || input.NeedlePosition == nil ||
-			input.CorpusStyle == "" || input.Seed == nil {
-			return benchmark.RunOptions{}, errors.New("retrieval settings are required")
-		}
-		options.Retrieval = &benchmark.RetrievalOptions{
-			Seed:            *input.Seed,
-			Corpus:          input.CorpusStyle,
-			TargetTokens:    *input.PromptTargetTokens,
-			Position:        *input.NeedlePosition,
-			MaxRequestBytes: benchmark.MaxRetrievalRequestBytes,
-		}
+	if err := applyBenchmarkWorkloadMode(&options, mode, &input); err != nil {
+		return benchmark.RunOptions{}, err
 	}
+	applyBenchmarkSamplingOverrides(&options, &input)
+	if err := applyBenchmarkTimeBudget(&options, input.TimeBudgetSeconds); err != nil {
+		return benchmark.RunOptions{}, err
+	}
+	if input.TokenBudget != nil {
+		options.TokenBudget = *input.TokenBudget
+	}
+	if err := validateBenchmarkLimits(options); err != nil {
+		return benchmark.RunOptions{}, err
+	}
+	return options, nil
+}
+
+// benchmarkRetrievalFieldsPresent reports whether any retrieval-specific
+// request field was supplied.
+func benchmarkRetrievalFieldsPresent(input *benchmarkJobRequest) bool {
+	return input.PromptTargetTokens != nil || input.NeedlePosition != nil ||
+		input.CorpusStyle != "" || input.Seed != nil
+}
+
+// applyBenchmarkWorkloadMode enforces the mode gate on retrieval settings and
+// populates options.Retrieval when retrieval mode is requested.
+func applyBenchmarkWorkloadMode(options *benchmark.RunOptions, mode benchmark.WorkloadMode, input *benchmarkJobRequest) error {
+	if mode == benchmark.WorkloadStandard {
+		if benchmarkRetrievalFieldsPresent(input) {
+			return errors.New("retrieval settings require retrieval workload mode")
+		}
+		return nil
+	}
+	if input.PromptTargetTokens == nil || input.NeedlePosition == nil ||
+		input.CorpusStyle == "" || input.Seed == nil {
+		return errors.New("retrieval settings are required")
+	}
+	options.Retrieval = &benchmark.RetrievalOptions{
+		Seed:            *input.Seed,
+		Corpus:          input.CorpusStyle,
+		TargetTokens:    *input.PromptTargetTokens,
+		Position:        *input.NeedlePosition,
+		MaxRequestBytes: benchmark.MaxRetrievalRequestBytes,
+	}
+	return nil
+}
+
+// applyBenchmarkSamplingOverrides applies each optional sampling, cache, and
+// repetition override that the client supplied.
+func applyBenchmarkSamplingOverrides(options *benchmark.RunOptions, input *benchmarkJobRequest) {
 	if input.Temperature != nil {
 		options.Temperature = *input.Temperature
 	}
@@ -315,22 +345,31 @@ func decodeBenchmarkJobRequest(req *http.Request, client *benchmark.APIClient) (
 	if input.CacheState != "" {
 		options.CacheState = input.CacheState
 	}
-	if input.TimeBudgetSeconds != nil {
-		if *input.TimeBudgetSeconds < 1 || *input.TimeBudgetSeconds > int(benchmark.MaxRunDuration/time.Second) {
-			return benchmark.RunOptions{}, errors.New("invalid time budget")
-		}
-		options.TimeBudget = time.Duration(*input.TimeBudgetSeconds) * time.Second
+}
+
+// applyBenchmarkTimeBudget validates an optional client time budget and sets
+// it on options when within bounds.
+func applyBenchmarkTimeBudget(options *benchmark.RunOptions, seconds *int) error {
+	if seconds == nil {
+		return nil
 	}
-	if input.TokenBudget != nil {
-		options.TokenBudget = *input.TokenBudget
+	if *seconds < 1 || *seconds > int(benchmark.MaxRunDuration/time.Second) {
+		return errors.New("invalid time budget")
 	}
+	options.TimeBudget = time.Duration(*seconds) * time.Second
+	return nil
+}
+
+// validateBenchmarkLimits enforces the positivity floor and repetition cap on
+// the assembled options.
+func validateBenchmarkLimits(options benchmark.RunOptions) error {
 	if options.MaxOutput < 1 || options.Repetitions < 1 || options.TokenBudget < 1 {
-		return benchmark.RunOptions{}, errors.New("benchmark limits must be positive")
+		return errors.New("benchmark limits must be positive")
 	}
 	if options.Repetitions > benchmark.MaxRepetitions {
-		return benchmark.RunOptions{}, errors.New("repetitions exceeds maximum allowed value")
+		return errors.New("repetitions exceeds maximum allowed value")
 	}
-	return options, nil
+	return nil
 }
 
 func normalizeBenchmarkWorkloadMode(mode benchmark.WorkloadMode) (benchmark.WorkloadMode, error) {

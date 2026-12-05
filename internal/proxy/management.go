@@ -23,8 +23,10 @@ import (
 const maxManagementRequest = 16 << 10
 
 const (
-	invalidRequestMsg = "invalid request"
-	previewPath       = "/management/v1/preview"
+	invalidRequestMsg        = "invalid request"
+	previewPath              = "/management/v1/preview"
+	managementBusyMsg        = "management service busy"
+	managementUnavailableMsg = "management unavailable"
 )
 
 func (r *Reloader) ManagementTLSConfig() *tls.Config {
@@ -345,7 +347,7 @@ func (r *Reloader) serveCreationPreview(w http.ResponseWriter, req *http.Request
 	case r.managementSlots <- struct{}{}:
 		defer func() { <-r.managementSlots }()
 	default:
-		http.Error(w, "management service busy", http.StatusServiceUnavailable)
+		http.Error(w, managementBusyMsg, http.StatusServiceUnavailable)
 		return false
 	}
 	r.serveCreation(w, req, state, false, false)
@@ -383,7 +385,7 @@ func (r *Reloader) servePreviewOrSettings(w http.ResponseWriter, req *http.Reque
 	case r.managementSlots <- struct{}{}:
 		defer func() { <-r.managementSlots }()
 	default:
-		http.Error(w, "management service busy", http.StatusServiceUnavailable)
+		http.Error(w, managementBusyMsg, http.StatusServiceUnavailable)
 		return false
 	}
 	if req.Body == nil {

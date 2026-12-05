@@ -12,6 +12,7 @@ import (
 
 	"github.com/JakeRoxs/llama-catalog-proxy/internal/auditlog"
 	"github.com/JakeRoxs/llama-catalog-proxy/internal/benchmark"
+	"github.com/JakeRoxs/llama-catalog-proxy/internal/config"
 	"github.com/JakeRoxs/llama-catalog-proxy/internal/identity"
 	"github.com/JakeRoxs/llama-catalog-proxy/internal/modelconfig"
 )
@@ -38,6 +39,14 @@ var abKnownActions = map[abWorkflowAction]bool{
 const abMaxVariantChanges = 12
 
 var abComparisonPattern = regexp.MustCompile(`^abc-[0-9a-f]{32}$`)
+
+// Shared A/B workflow response messages. Each constant is referenced wherever
+// the exact response body is written so the message lives in one place.
+const (
+	abJournalUnavailableMsg    = "A/B journal unavailable"
+	abJournalListingFailedMsg  = "A/B journal listing failed"
+	abProposalTargetChangedMsg = "proposal target changed"
+)
 
 var errABAck = errors.New("acknowledgements required")
 
@@ -80,51 +89,94 @@ type abMeasureRequest struct {
 func (r *Reloader) serveABWorkflowList(w http.ResponseWriter, req *http.Request, state *reloaderState) {
 	journal, err := abJournalFor(r)
 	if err != nil {
-		http.Error(w, "A/B journal unavailable", http.StatusServiceUnavailable)
+		http.Error(w, abJournalUnavailableMsg, http.StatusServiceUnavailable)
 		return
 	}
 	states, err := journal.List()
 	if err != nil {
-		r.logger.Warn("A/B journal listing failed", "error", err)
-		http.Error(w, "A/B journal listing failed", http.StatusInternalServerError)
+		r.logger.Warn(abJournalListingFailedMsg, "error", err)
+		http.Error(w, abJournalListingFailedMsg, http.StatusInternalServerError)
 		return
 	}
 	if r.state.Load() != state {
-		http.Error(w, "management configuration changed", http.StatusServiceUnavailable)
+		http.Error(w, managementConfigChangedMsg, http.StatusServiceUnavailable)
 		return
 	}
 	writeJSON(r.logger, w, http.StatusOK, map[string]any{"workflows": states})
 }
 
-// createABWorkflow registers a new workflow in the open phase and validates
-// the target/model binding against the current management configuration.
-func (r *Reloader) createABWorkflow(w http.ResponseWriter, req *http.Request, state *reloaderState) {
+// abDecodeStrictJSON reads the admin management JSON body and decodes it into
+// a value of T, rejecting unknown fields and trailing content. It writes the
+// shared invalid-request response and returns false when the body is invalid.
+func abDecodeStrictJSON[T any](w http.ResponseWriter, req *http.Request) (T, bool) {
 	data, err := readAdminManagementJSON(req)
 	if err != nil {
-		http.Error(w, "invalid request", http.StatusBadRequest)
-		return
+		http.Error(w, invalidRequestMsg, http.StatusBadRequest)
+		var zero T
+		return zero, false
 	}
-	var input abCreateRequest
+	var input T
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
 	if decoder.Decode(&input) != nil || decoder.Decode(new(any)) != io.EOF {
-		http.Error(w, "invalid request", http.StatusBadRequest)
-		return
+		http.Error(w, invalidRequestMsg, http.StatusBadRequest)
+		return input, false
 	}
+	return input, true
+}
+
+// abCreateBindingError reports the first binding validation failure for a
+// workflow create request — the exact message the route writes for a bad
+// target, model, or comparison id — or "" when the binding is valid.
+func abCreateBindingError(input abCreateRequest) string {
 	if !identity.ValidNodeID(input.TargetID) || input.TargetID == "." || input.TargetID == ".." {
-		http.Error(w, "invalid target id", http.StatusBadRequest)
-		return
+		return "invalid target id"
 	}
 	if input.ModelID == "" || !identity.ValidModelComponent(input.ModelID) {
-		http.Error(w, "invalid model id", http.StatusBadRequest)
-		return
+		return "invalid model id"
 	}
 	if input.ComparisonID != "" && !abComparisonPattern.MatchString(input.ComparisonID) {
-		http.Error(w, "invalid comparison id", http.StatusBadRequest)
+		return "invalid comparison id"
+	}
+	return ""
+}
+
+// abComparisonBinding verifies that every existing workflow of the comparison
+// carries the same target/model binding as the requested create. It writes the
+// listing-failed or binding-conflict response and returns false when the
+// binding cannot be confirmed, so the create fails closed.
+func abComparisonBinding(r *Reloader, w http.ResponseWriter, journal *benchmark.ABJournal, input abCreateRequest) bool {
+	states, err := journal.List()
+	if err != nil {
+		r.logger.Warn("A/B journal listing failed during create", "error", err)
+		http.Error(w, abJournalListingFailedMsg, http.StatusInternalServerError)
+		return false
+	}
+	for _, existing := range states {
+		if existing.Snapshot.ComparisonID != input.ComparisonID {
+			continue
+		}
+		if existing.Snapshot.TargetID != input.TargetID || existing.Snapshot.ModelID != input.ModelID {
+			http.Error(w, "comparison is bound to a different target or model", http.StatusConflict)
+			return false
+		}
+	}
+	return true
+}
+
+// createABWorkflow registers a new workflow in the open phase and validates
+// the target/model binding against the current management configuration.
+func (r *Reloader) createABWorkflow(w http.ResponseWriter, req *http.Request, state *reloaderState) {
+	input, ok := abDecodeStrictJSON[abCreateRequest](w, req)
+	if !ok {
+		return
+	}
+	if msg := abCreateBindingError(input); msg != "" {
+		http.Error(w, msg, http.StatusBadRequest)
 		return
 	}
 	if state.management == nil {
-		http.Error(w, "management unavailable", http.StatusServiceUnavailable)
+		http.Error(w, managementUnavailableMsg, http.StatusServiceUnavailable)
 		return
 	}
 	if _, ok := state.management.Targets[input.TargetID]; !ok {
@@ -133,28 +185,14 @@ func (r *Reloader) createABWorkflow(w http.ResponseWriter, req *http.Request, st
 	}
 	journal, err := abJournalFor(r)
 	if err != nil {
-		http.Error(w, "A/B journal unavailable", http.StatusServiceUnavailable)
+		http.Error(w, abJournalUnavailableMsg, http.StatusServiceUnavailable)
 		return
 	}
 	// A non-empty comparison ID binds every workflow of the comparison to one
 	// target/model. Fail closed when the journal cannot be listed or an
 	// existing comparison workflow carries a different binding.
-	if input.ComparisonID != "" {
-		states, listErr := journal.List()
-		if listErr != nil {
-			r.logger.Warn("A/B journal listing failed during create", "error", listErr)
-			http.Error(w, "A/B journal listing failed", http.StatusInternalServerError)
-			return
-		}
-		for _, existing := range states {
-			if existing.Snapshot.ComparisonID != input.ComparisonID {
-				continue
-			}
-			if existing.Snapshot.TargetID != input.TargetID || existing.Snapshot.ModelID != input.ModelID {
-				http.Error(w, "comparison is bound to a different target or model", http.StatusConflict)
-				return
-			}
-		}
+	if input.ComparisonID != "" && !abComparisonBinding(r, w, journal, input) {
+		return
 	}
 	workflowID, err := benchmark.NewABWorkflowID()
 	if err != nil {
@@ -200,7 +238,7 @@ func (r *Reloader) serveABWorkflowAction(w http.ResponseWriter, req *http.Reques
 	}
 	journal, err := abJournalFor(r)
 	if err != nil {
-		http.Error(w, "A/B journal unavailable", http.StatusServiceUnavailable)
+		http.Error(w, abJournalUnavailableMsg, http.StatusServiceUnavailable)
 		return
 	}
 	workflowState, err := journal.Read(id)
@@ -249,16 +287,8 @@ func abPhaseAllowed(workflowState benchmark.ABJournalState, phases ...benchmark.
 
 // abDecodeAcks decodes and validates the three required acknowledgements.
 func abDecodeAcks(w http.ResponseWriter, req *http.Request) (abAckRequest, bool) {
-	data, err := readAdminManagementJSON(req)
-	if err != nil {
-		http.Error(w, "invalid request", http.StatusBadRequest)
-		return abAckRequest{}, false
-	}
-	var input abAckRequest
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(&input) != nil || decoder.Decode(new(any)) != io.EOF {
-		http.Error(w, "invalid request", http.StatusBadRequest)
+	input, ok := abDecodeStrictJSON[abAckRequest](w, req)
+	if !ok {
 		return abAckRequest{}, false
 	}
 	if !input.AcknowledgeReview || !input.AcknowledgeDisruption || !input.AcknowledgeExclusiveWindow {
@@ -266,6 +296,41 @@ func abDecodeAcks(w http.ResponseWriter, req *http.Request) (abAckRequest, bool)
 		return abAckRequest{}, false
 	}
 	return input, true
+}
+
+// abFinalizeAudit records the audit outcome for a completed A/B mutation and
+// writes the shared audit-completion response when finalization fails, so an
+// unknown outcome is never reported as success.
+func abFinalizeAudit(r *Reloader, w http.ResponseWriter, tx *auditlog.Transaction, phase string,
+	outcome benchmark.ABOutcome, targetID, modelID, correlationID string) bool {
+	if err := abFinishAudit(tx, outcome, targetID, modelID, correlationID); err != nil {
+		r.logger.Error("A/B "+phase+" audit completion failed", "error", err)
+		http.Error(w, "audit completion unavailable; outcome unknown", http.StatusServiceUnavailable)
+		return false
+	}
+	return true
+}
+
+// abStoredProposal loads the workflow's stored proposal and confirms its
+// target is still configured in the current management configuration. It
+// writes the exact not-found, type-changed, and target-changed responses and
+// returns false when any check fails.
+func abStoredProposal(w http.ResponseWriter, management *config.ManagementConfig, proposalID string) (modelconfig.Proposal, bool) {
+	stored, err := modelconfig.LoadStoredProposal(management.ProposalStore.Directory, proposalID)
+	if err != nil {
+		http.Error(w, "proposal not found", http.StatusNotFound)
+		return modelconfig.Proposal{}, false
+	}
+	proposal, ok := stored.(modelconfig.Proposal)
+	if !ok {
+		http.Error(w, "proposal type changed", http.StatusConflict)
+		return modelconfig.Proposal{}, false
+	}
+	if _, ok := management.Targets[proposal.TargetID]; !ok {
+		http.Error(w, abProposalTargetChangedMsg, http.StatusConflict)
+		return modelconfig.Proposal{}, false
+	}
+	return proposal, true
 }
 
 // abFinishAudit finalizes an A/B audit transaction with the actual mutation
@@ -308,16 +373,8 @@ func (r *Reloader) abWorkflowPropose(w http.ResponseWriter, req *http.Request, s
 		http.Error(w, "workflow phase does not allow propose", http.StatusConflict)
 		return
 	}
-	data, err := readAdminManagementJSON(req)
-	if err != nil {
-		http.Error(w, "invalid request", http.StatusBadRequest)
-		return
-	}
-	var input abProposeRequest
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(&input) != nil || decoder.Decode(new(any)) != io.EOF {
-		http.Error(w, "invalid request", http.StatusBadRequest)
+	input, ok := abDecodeStrictJSON[abProposeRequest](w, req)
+	if !ok {
 		return
 	}
 	// The propose must bind to the workflow's persisted identity; a
@@ -333,7 +390,7 @@ func (r *Reloader) abWorkflowPropose(w http.ResponseWriter, req *http.Request, s
 	}
 	target, ok := state.management.Targets[input.TargetID]
 	if !ok {
-		http.Error(w, "proposal target changed", http.StatusConflict)
+		http.Error(w, abProposalTargetChangedMsg, http.StatusConflict)
 		return
 	}
 	preview, err := modelconfig.PreviewTarget(target.Directory, target.Filename, input.TargetID, input.ModelID, input.Settings)
@@ -355,13 +412,13 @@ func (r *Reloader) abWorkflowPropose(w http.ResponseWriter, req *http.Request, s
 	case r.managementSlots <- struct{}{}:
 		defer func() { <-r.managementSlots }()
 	default:
-		http.Error(w, "management service busy", http.StatusServiceUnavailable)
+		http.Error(w, managementBusyMsg, http.StatusServiceUnavailable)
 		return
 	}
 	r.lifecycleMu.Lock()
 	if r.stopped || r.state.Load() != state {
 		r.lifecycleMu.Unlock()
-		http.Error(w, "management configuration changed", http.StatusServiceUnavailable)
+		http.Error(w, managementConfigChangedMsg, http.StatusServiceUnavailable)
 		return
 	}
 	proposalDir := state.management.ProposalStore.Directory
@@ -416,47 +473,29 @@ func (r *Reloader) abWorkflowApply(w http.ResponseWriter, req *http.Request, sta
 	}
 	proposalDir := management.ProposalStore.Directory
 	backupDir := management.BackupStore.Directory
-	stored, err := modelconfig.LoadStoredProposal(proposalDir, proposalID)
-	if err != nil {
-		http.Error(w, "proposal not found", http.StatusNotFound)
-		return
-	}
-	proposal, ok := stored.(modelconfig.Proposal)
+	proposal, ok := abStoredProposal(w, management, proposalID)
 	if !ok {
-		http.Error(w, "proposal type changed", http.StatusConflict)
 		return
 	}
-	target, ok := management.Targets[proposal.TargetID]
-	if !ok {
-		http.Error(w, "proposal target changed", http.StatusConflict)
-		return
-	}
+	target := management.Targets[proposal.TargetID]
 	tx, err := r.beginAdminAudit(req, "ab.workflow.apply", proposal.TargetID, proposal.ModelID, proposalID)
 	if err != nil {
 		http.Error(w, auditStoreUnavailableMsg, http.StatusServiceUnavailable)
 		return
-	}
-	abAuditFinish := func(outcome benchmark.ABOutcome) bool {
-		if err := abFinishAudit(tx, outcome, proposal.TargetID, proposal.ModelID, proposalID); err != nil {
-			r.logger.Error("A/B apply audit completion failed", "error", err)
-			http.Error(w, "audit completion unavailable; outcome unknown", http.StatusServiceUnavailable)
-			return false
-		}
-		return true
 	}
 	select {
 	case r.managementSlots <- struct{}{}:
 		defer func() { <-r.managementSlots }()
 	default:
 		_ = abFinishAudit(tx, benchmark.ABOutcomeNotWritten, proposal.TargetID, proposal.ModelID, proposalID)
-		http.Error(w, "management service busy", http.StatusServiceUnavailable)
+		http.Error(w, managementBusyMsg, http.StatusServiceUnavailable)
 		return
 	}
 	r.lifecycleMu.Lock()
 	if r.stopped || r.state.Load() != state {
 		r.lifecycleMu.Unlock()
 		_ = abFinishAudit(tx, benchmark.ABOutcomeNotWritten, proposal.TargetID, proposal.ModelID, proposalID)
-		http.Error(w, "management configuration changed", http.StatusServiceUnavailable)
+		http.Error(w, managementConfigChangedMsg, http.StatusServiceUnavailable)
 		return
 	}
 	intent := benchmark.ABJournalSnapshot{
@@ -500,7 +539,7 @@ func (r *Reloader) abWorkflowApply(w http.ResponseWriter, req *http.Request, sta
 		r.writeABError(w, appendErr)
 		return
 	}
-	if !abAuditFinish(outcome) {
+	if !abFinalizeAudit(r, w, tx, "apply", outcome, proposal.TargetID, proposal.ModelID, proposalID) {
 		return
 	}
 	code := http.StatusOK
@@ -558,16 +597,8 @@ func (r *Reloader) abWorkflowConfirm(w http.ResponseWriter, req *http.Request, s
 		http.Error(w, "workflow phase does not allow confirm", http.StatusConflict)
 		return
 	}
-	data, err := readAdminManagementJSON(req)
-	if err != nil {
-		http.Error(w, "invalid request", http.StatusBadRequest)
-		return
-	}
-	var input abConfirmRequest
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(&input) != nil || decoder.Decode(new(any)) != io.EOF {
-		http.Error(w, "invalid request", http.StatusBadRequest)
+	input, ok := abDecodeStrictJSON[abConfirmRequest](w, req)
+	if !ok {
 		return
 	}
 	// Activation is recorded only on an explicit confirmation. An empty,
@@ -588,13 +619,13 @@ func (r *Reloader) abWorkflowConfirm(w http.ResponseWriter, req *http.Request, s
 	case r.managementSlots <- struct{}{}:
 		defer func() { <-r.managementSlots }()
 	default:
-		http.Error(w, "management service busy", http.StatusServiceUnavailable)
+		http.Error(w, managementBusyMsg, http.StatusServiceUnavailable)
 		return
 	}
 	r.lifecycleMu.Lock()
 	if r.stopped || r.state.Load() != state {
 		r.lifecycleMu.Unlock()
-		http.Error(w, "management configuration changed", http.StatusServiceUnavailable)
+		http.Error(w, managementConfigChangedMsg, http.StatusServiceUnavailable)
 		return
 	}
 	now := time.Now().UTC()
@@ -680,16 +711,8 @@ func (r *Reloader) abWorkflowMeasure(w http.ResponseWriter, req *http.Request, s
 		http.Error(w, "workflow phase does not allow measure", http.StatusConflict)
 		return
 	}
-	data, err := readAdminManagementJSON(req)
-	if err != nil {
-		http.Error(w, "invalid request", http.StatusBadRequest)
-		return
-	}
-	var input abMeasureRequest
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(&input) != nil || decoder.Decode(new(any)) != io.EOF {
-		http.Error(w, "invalid request", http.StatusBadRequest)
+	input, ok := abDecodeStrictJSON[abMeasureRequest](w, req)
+	if !ok {
 		return
 	}
 	// A baseline and candidate that are the same run record are not a
@@ -732,13 +755,13 @@ func (r *Reloader) abWorkflowMeasure(w http.ResponseWriter, req *http.Request, s
 	case r.managementSlots <- struct{}{}:
 		defer func() { <-r.managementSlots }()
 	default:
-		http.Error(w, "management service busy", http.StatusServiceUnavailable)
+		http.Error(w, managementBusyMsg, http.StatusServiceUnavailable)
 		return
 	}
 	r.lifecycleMu.Lock()
 	if r.stopped || r.state.Load() != state {
 		r.lifecycleMu.Unlock()
-		http.Error(w, "management configuration changed", http.StatusServiceUnavailable)
+		http.Error(w, managementConfigChangedMsg, http.StatusServiceUnavailable)
 		return
 	}
 	next := benchmark.ABJournalSnapshot{
@@ -790,7 +813,7 @@ func (r *Reloader) abWorkflowRestore(w http.ResponseWriter, req *http.Request, s
 	// bound target; select the target from the snapshot binding.
 	target, ok := management.Targets[workflowState.Snapshot.TargetID]
 	if !ok {
-		http.Error(w, "proposal target changed", http.StatusConflict)
+		http.Error(w, abProposalTargetChangedMsg, http.StatusConflict)
 		return
 	}
 	tx, err := r.beginAdminAudit(req, "ab.workflow.restore", backup.TargetID, "", backupID)
@@ -798,27 +821,19 @@ func (r *Reloader) abWorkflowRestore(w http.ResponseWriter, req *http.Request, s
 		http.Error(w, auditStoreUnavailableMsg, http.StatusServiceUnavailable)
 		return
 	}
-	abAuditFinish := func(outcome benchmark.ABOutcome) bool {
-		if err := abFinishAudit(tx, outcome, backup.TargetID, "", backupID); err != nil {
-			r.logger.Error("A/B restore audit completion failed", "error", err)
-			http.Error(w, "audit completion unavailable; outcome unknown", http.StatusServiceUnavailable)
-			return false
-		}
-		return true
-	}
 	select {
 	case r.managementSlots <- struct{}{}:
 		defer func() { <-r.managementSlots }()
 	default:
 		_ = abFinishAudit(tx, benchmark.ABOutcomeNotWritten, backup.TargetID, "", backupID)
-		http.Error(w, "management service busy", http.StatusServiceUnavailable)
+		http.Error(w, managementBusyMsg, http.StatusServiceUnavailable)
 		return
 	}
 	r.lifecycleMu.Lock()
 	if r.stopped || r.state.Load() != state {
 		r.lifecycleMu.Unlock()
 		_ = abFinishAudit(tx, benchmark.ABOutcomeNotWritten, backup.TargetID, "", backupID)
-		http.Error(w, "management configuration changed", http.StatusServiceUnavailable)
+		http.Error(w, managementConfigChangedMsg, http.StatusServiceUnavailable)
 		return
 	}
 	intent := benchmark.ABJournalSnapshot{
@@ -873,7 +888,7 @@ func (r *Reloader) abWorkflowRestore(w http.ResponseWriter, req *http.Request, s
 		r.writeABError(w, appendErr)
 		return
 	}
-	if !abAuditFinish(outcome) {
+	if !abFinalizeAudit(r, w, tx, "restore", outcome, backup.TargetID, "", backupID) {
 		return
 	}
 	code := http.StatusOK
@@ -899,13 +914,13 @@ func (r *Reloader) abWorkflowCancel(w http.ResponseWriter, req *http.Request, st
 	case r.managementSlots <- struct{}{}:
 		defer func() { <-r.managementSlots }()
 	default:
-		http.Error(w, "management service busy", http.StatusServiceUnavailable)
+		http.Error(w, managementBusyMsg, http.StatusServiceUnavailable)
 		return
 	}
 	r.lifecycleMu.Lock()
 	if r.stopped || r.state.Load() != state {
 		r.lifecycleMu.Unlock()
-		http.Error(w, "management configuration changed", http.StatusServiceUnavailable)
+		http.Error(w, managementConfigChangedMsg, http.StatusServiceUnavailable)
 		return
 	}
 	next := benchmark.ABJournalSnapshot{

@@ -465,31 +465,43 @@ func safeQuotedCommandValue(value string) bool {
 	return true
 }
 
+// validateExistingSetting reports whether value is acceptable for the named
+// existing setting. Recognized families dispatch to dedicated validators; all
+// other names take the shared numeric path.
 func validateExistingSetting(name, value string) error {
-	if name == "fit" {
-		if value == "on" || value == "off" {
-			return nil
-		}
-		return errors.New("unsupported existing fit setting")
+	switch name {
+	case "fit":
+		return validateExistingFitSetting(value)
+	case "flash_attn":
+		return validateExistingEnumSetting(value, validFlashAttnValue, "unsupported existing flash attention setting")
+	case "cache_type_k", "cache_type_v":
+		return validateExistingEnumSetting(value, validCacheTypeValue, "unsupported existing cache type setting")
+	case "gpu_layers":
+		return validateExistingEnumSetting(value, validGPUOffloadValue, "unsupported existing GPU offload setting")
 	}
-	if name == "flash_attn" {
-		if validFlashAttnValue(value) {
-			return nil
-		}
-		return errors.New("unsupported existing flash attention setting")
+	return validateExistingNumericSetting(name, value)
+}
+
+func validateExistingFitSetting(value string) error {
+	if value == "on" || value == "off" {
+		return nil
 	}
-	if name == "cache_type_k" || name == "cache_type_v" {
-		if validCacheTypeValue(value) {
-			return nil
-		}
-		return errors.New("unsupported existing cache type setting")
+	return errors.New("unsupported existing fit setting")
+}
+
+// validateExistingEnumSetting accepts a string setting whose value must match
+// one of the exact, case-sensitive members accepted by valid.
+func validateExistingEnumSetting(value string, valid func(string) bool, errMsg string) error {
+	if valid(value) {
+		return nil
 	}
-	if name == "gpu_layers" {
-		if validGPUOffloadValue(value) {
-			return nil
-		}
-		return errors.New("unsupported existing GPU offload setting")
-	}
+	return errors.New(errMsg)
+}
+
+// validateExistingNumericSetting parses and range-checks numeric settings.
+// cache_ram alone permits -1 (auto); parallel permits -1 or a positive slot
+// count; batch and ubatch satisfy the catalog policy range.
+func validateExistingNumericSetting(name, value string) error {
 	n, err := strconv.ParseInt(value, 10, 32)
 	if err != nil {
 		return errors.New("unsupported existing numeric setting")

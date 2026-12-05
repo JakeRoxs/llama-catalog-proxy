@@ -35,10 +35,21 @@ var (
 // rejected and a response was already written.
 func adminIngestionRequestGuard(w http.ResponseWriter, req *http.Request) bool {
 	if req.URL.RawQuery != "" || req.URL.ForceQuery || req.URL.RawPath != "" {
-		http.Error(w, "invalid request", http.StatusBadRequest)
+		http.Error(w, invalidRequestMsg, http.StatusBadRequest)
 		return true
 	}
 	return false
+}
+
+// adminManagementReady reports whether the management configuration is
+// available for an admin management request, writing the shared unavailable
+// response when it is not.
+func adminManagementReady(w http.ResponseWriter, state *reloaderState) bool {
+	if state.management == nil {
+		http.Error(w, managementUnavailableMsg, http.StatusServiceUnavailable)
+		return false
+	}
+	return true
 }
 
 // adminAuditTargetFields normalizes audit target/model fields so the audit
@@ -57,8 +68,7 @@ func (r *Reloader) adminServeIngestion(w http.ResponseWriter, req *http.Request,
 	if adminIngestionRequestGuard(w, req) {
 		return
 	}
-	if state.management == nil {
-		http.Error(w, "management unavailable", http.StatusServiceUnavailable)
+	if !adminManagementReady(w, state) {
 		return
 	}
 	if r.ingestion == nil || r.ingestion.jobs == nil {
@@ -93,34 +103,47 @@ func (r *Reloader) adminIngestionJobs(w http.ResponseWriter, req *http.Request, 
 		}
 		r.adminIngestionJobStart(w, req, state)
 	case 2:
-		if req.Method != http.MethodGet {
-			http.NotFound(w, req)
-			return
-		}
-		id := segs[1]
-		if id != "current" && !adminIngestionJobID.MatchString(id) {
-			http.NotFound(w, req)
-			return
-		}
-		r.adminIngestionJobStatus(w, req, state, id)
+		r.adminIngestionJobStatusRoute(w, req, state, segs)
 	case 3:
-		if segs[2] != "cancel" || req.Method != http.MethodPost {
-			http.NotFound(w, req)
-			return
-		}
-		if req.ContentLength != 0 || len(req.TransferEncoding) != 0 {
-			http.Error(w, "request body not allowed", http.StatusBadRequest)
-			return
-		}
-		id := segs[1]
-		if !adminIngestionJobID.MatchString(id) {
-			http.NotFound(w, req)
-			return
-		}
-		r.adminIngestionJobCancel(w, req, state, id)
+		r.adminIngestionJobCancelRoute(w, req, state, segs)
 	default:
 		http.NotFound(w, req)
 	}
+}
+
+// adminIngestionJobStatusRoute validates the job status route shape — a GET
+// with the literal "current" id or a valid job id — and delegates to the
+// locked status lookup.
+func (r *Reloader) adminIngestionJobStatusRoute(w http.ResponseWriter, req *http.Request, state *reloaderState, segs []string) {
+	if req.Method != http.MethodGet {
+		http.NotFound(w, req)
+		return
+	}
+	id := segs[1]
+	if id != "current" && !adminIngestionJobID.MatchString(id) {
+		http.NotFound(w, req)
+		return
+	}
+	r.adminIngestionJobStatus(w, req, state, id)
+}
+
+// adminIngestionJobCancelRoute validates the cancel route shape — POST, no
+// request body, valid job id — and delegates to the locked cancel.
+func (r *Reloader) adminIngestionJobCancelRoute(w http.ResponseWriter, req *http.Request, state *reloaderState, segs []string) {
+	if segs[2] != "cancel" || req.Method != http.MethodPost {
+		http.NotFound(w, req)
+		return
+	}
+	if req.ContentLength != 0 || len(req.TransferEncoding) != 0 {
+		http.Error(w, "request body not allowed", http.StatusBadRequest)
+		return
+	}
+	id := segs[1]
+	if !adminIngestionJobID.MatchString(id) {
+		http.NotFound(w, req)
+		return
+	}
+	r.adminIngestionJobCancel(w, req, state, id)
 }
 
 // adminIngestionJobStart audits and starts an ingestion job. The policy and
@@ -247,15 +270,14 @@ func (r *Reloader) adminServeCreationPreview(w http.ResponseWriter, req *http.Re
 	if adminIngestionRequestGuard(w, req) {
 		return
 	}
-	if state.management == nil {
-		http.Error(w, "management unavailable", http.StatusServiceUnavailable)
+	if !adminManagementReady(w, state) {
 		return
 	}
 	select {
 	case r.managementSlots <- struct{}{}:
 		defer func() { <-r.managementSlots }()
 	default:
-		http.Error(w, "management service busy", http.StatusServiceUnavailable)
+		http.Error(w, managementBusyMsg, http.StatusServiceUnavailable)
 		return
 	}
 	r.serveCreation(w, req, state, false, r.adminAuth.config.AllowHTTPOrigin)
@@ -269,15 +291,14 @@ func (r *Reloader) adminServeCreationProposal(w http.ResponseWriter, req *http.R
 	if adminIngestionRequestGuard(w, req) {
 		return
 	}
-	if state.management == nil {
-		http.Error(w, "management unavailable", http.StatusServiceUnavailable)
+	if !adminManagementReady(w, state) {
 		return
 	}
 	select {
 	case r.managementSlots <- struct{}{}:
 		defer func() { <-r.managementSlots }()
 	default:
-		http.Error(w, "management service busy", http.StatusServiceUnavailable)
+		http.Error(w, managementBusyMsg, http.StatusServiceUnavailable)
 		return
 	}
 	data, handled := serveCreationGuards(w, req, r.adminAuth.config.AllowHTTPOrigin)
@@ -353,7 +374,7 @@ func (r *Reloader) adminServeCreationProposalAction(w http.ResponseWriter, req *
 		case r.managementSlots <- struct{}{}:
 			defer func() { <-r.managementSlots }()
 		default:
-			http.Error(w, "management service busy", http.StatusServiceUnavailable)
+			http.Error(w, managementBusyMsg, http.StatusServiceUnavailable)
 			return
 		}
 		r.verifyProposal(w, state, directory, id)
@@ -366,7 +387,7 @@ func (r *Reloader) adminServeCreationProposalAction(w http.ResponseWriter, req *
 		case r.managementSlots <- struct{}{}:
 			defer func() { <-r.managementSlots }()
 		default:
-			http.Error(w, "management service busy", http.StatusServiceUnavailable)
+			http.Error(w, managementBusyMsg, http.StatusServiceUnavailable)
 			return
 		}
 		r.serveCreationCatalog(w, req, state, directory, id, r.adminAuth.config.AllowHTTPOrigin)
@@ -428,7 +449,7 @@ func (r *Reloader) adminCreationMutation(w http.ResponseWriter, req *http.Reques
 	case r.managementSlots <- struct{}{}:
 		defer func() { <-r.managementSlots }()
 	default:
-		http.Error(w, "management service busy", http.StatusServiceUnavailable)
+		http.Error(w, managementBusyMsg, http.StatusServiceUnavailable)
 		return
 	}
 	if req.Body == nil {

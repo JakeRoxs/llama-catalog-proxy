@@ -320,7 +320,7 @@ func runRetrievalWorkloads(runCtx context.Context, client *APIClient, config Req
 		Name:     retrievalWorkloadName,
 		Category: retrievalWorkloadCategory,
 		Version:  RetrievalWorkloadVersion,
-		Samples:  make([]SampleResult, 0, config.Repetitions),
+		Samples:  make([]SampleResult, 0, MaxRepetitions),
 	}
 	partial := false
 	for iteration := 1; iteration <= config.Repetitions; iteration++ {

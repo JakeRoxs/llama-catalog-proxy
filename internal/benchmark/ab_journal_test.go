@@ -122,6 +122,64 @@ func abFullLifecycle(workflowID string) []ABJournalSnapshot {
 	return []ABJournalSnapshot{open, proposed, applyIntent, applied, confirmed, measured, restoreIntent, restored, completed}
 }
 
+// abRecordLifecycle records snapshots in order: the first is created, the
+// rest are appended with the preceding sequence as the expected value.
+func abRecordLifecycle(t *testing.T, journal *ABJournal, workflowID string, snapshots []ABJournalSnapshot) {
+	t.Helper()
+	for i, snapshot := range snapshots {
+		if i == 0 {
+			if err := journal.Create(snapshot); err != nil {
+				t.Fatalf("Create(%d): %v", snapshot.Sequence, err)
+			}
+			continue
+		}
+		if err := journal.Append(workflowID, snapshot.Sequence-1, snapshot); err != nil {
+			t.Fatalf("Append(%d): %v", snapshot.Sequence, err)
+		}
+	}
+}
+
+// abLinkComparison stamps the shared comparison ID on every snapshot of one
+// variant lifecycle.
+func abLinkComparison(lifecycle []ABJournalSnapshot, comparisonID string) {
+	for i := range lifecycle {
+		lifecycle[i].ComparisonID = comparisonID
+	}
+}
+
+// abSetConfirmation stamps the variant's own operator confirmation timestamp
+// on every snapshot so later phases carry the variant's confirmation, not
+// the fixture default.
+func abSetConfirmation(lifecycle []ABJournalSnapshot, confirmedAt time.Time) {
+	for i := range lifecycle {
+		lifecycle[i].OperatorConfirmedAt = &confirmedAt
+	}
+}
+
+// abVerifyVariantWorkflow reads one variant workflow back and asserts its
+// review state, comparison linkage, confirmation timestamp, and activation.
+func abVerifyVariantWorkflow(t *testing.T, journal *ABJournal, lifecycle []ABJournalSnapshot, comparisonID string) {
+	t.Helper()
+	id := lifecycle[0].WorkflowID
+	state, err := journal.Read(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.Review != ABReviewOK || state.Phase != ABPhaseCompleted {
+		t.Fatalf("%s: review=%q phase=%q, want ok/completed", id, state.Review, state.Phase)
+	}
+	if state.Snapshot.ComparisonID != comparisonID {
+		t.Fatalf("%s: comparison ID = %q, want %q", id, state.Snapshot.ComparisonID, comparisonID)
+	}
+	want := lifecycle[4].OperatorConfirmedAt
+	if state.Snapshot.OperatorConfirmedAt == nil || !state.Snapshot.OperatorConfirmedAt.Equal(*want) {
+		t.Fatalf("%s: confirmation = %v, want %v", id, state.Snapshot.OperatorConfirmedAt, want)
+	}
+	if state.Snapshot.Activation != ABActivationOperatorConfirmed {
+		t.Fatalf("%s: activation = %q, want operator_confirmed", id, state.Snapshot.Activation)
+	}
+}
+
 func TestABJournalRoundTripPersistsFullLifecycle(t *testing.T) {
 	dir := t.TempDir()
 	journal, err := NewABJournal(dir)
@@ -136,17 +194,7 @@ func TestABJournalRoundTripPersistsFullLifecycle(t *testing.T) {
 		t.Fatalf("workflow ID %q does not match pattern", workflowID)
 	}
 	lifecycle := abFullLifecycle(workflowID)
-	for i, snapshot := range lifecycle {
-		if i == 0 {
-			if err := journal.Create(snapshot); err != nil {
-				t.Fatalf("Create(%d): %v", snapshot.Sequence, err)
-			}
-			continue
-		}
-		if err := journal.Append(workflowID, snapshot.Sequence-1, snapshot); err != nil {
-			t.Fatalf("Append(%d): %v", snapshot.Sequence, err)
-		}
-	}
+	abRecordLifecycle(t, journal, workflowID, lifecycle)
 	state, err := journal.Read(workflowID)
 	if err != nil {
 		t.Fatal(err)
@@ -573,57 +621,22 @@ func TestABJournalTwoVariantComparisonLinkage(t *testing.T) {
 	variantB, _ := NewABWorkflowID()
 	lifecycleA := abFullLifecycle(variantA)
 	lifecycleB := abFullLifecycle(variantB)
-	for i := range lifecycleA {
-		lifecycleA[i].ComparisonID = comparisonID
-	}
-	for i := range lifecycleB {
-		lifecycleB[i].ComparisonID = comparisonID
-	}
+	abLinkComparison(lifecycleA, comparisonID)
+	abLinkComparison(lifecycleB, comparisonID)
 	// Give each variant a distinct confirmation timestamp so a carried
 	// confirmation from one workflow cannot masquerade as the other's.
-	// Rewrite every snapshot of a lifecycle so later phases carry the
-	// variant's own confirmation, not the fixture default.
 	confirmA := lifecycleA[4].RecordedAt
 	confirmB := lifecycleB[4].RecordedAt.Add(-time.Minute)
-	for i := range lifecycleA {
-		lifecycleA[i].OperatorConfirmedAt = &confirmA
-	}
-	for i := range lifecycleB {
-		lifecycleB[i].OperatorConfirmedAt = &confirmB
-	}
+	abSetConfirmation(lifecycleA, confirmA)
+	abSetConfirmation(lifecycleB, confirmB)
 
 	for _, lifecycle := range [][]ABJournalSnapshot{lifecycleA, lifecycleB} {
-		id := lifecycle[0].WorkflowID
-		if err := journal.Create(lifecycle[0]); err != nil {
-			t.Fatal(err)
-		}
-		for _, snapshot := range lifecycle[1:] {
-			if err := journal.Append(id, snapshot.Sequence-1, snapshot); err != nil {
-				t.Fatalf("append %s seq %d: %v", id, snapshot.Sequence, err)
-			}
-		}
+		abRecordLifecycle(t, journal, lifecycle[0].WorkflowID, lifecycle)
 	}
 
 	// Each workflow reconstructs independently with its own confirmation.
 	for _, lifecycle := range [][]ABJournalSnapshot{lifecycleA, lifecycleB} {
-		id := lifecycle[0].WorkflowID
-		state, err := journal.Read(id)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if state.Review != ABReviewOK || state.Phase != ABPhaseCompleted {
-			t.Fatalf("%s: review=%q phase=%q, want ok/completed", id, state.Review, state.Phase)
-		}
-		if state.Snapshot.ComparisonID != comparisonID {
-			t.Fatalf("%s: comparison ID = %q, want %q", id, state.Snapshot.ComparisonID, comparisonID)
-		}
-		want := lifecycle[4].OperatorConfirmedAt
-		if state.Snapshot.OperatorConfirmedAt == nil || !state.Snapshot.OperatorConfirmedAt.Equal(*want) {
-			t.Fatalf("%s: confirmation = %v, want %v", id, state.Snapshot.OperatorConfirmedAt, want)
-		}
-		if state.Snapshot.Activation != ABActivationOperatorConfirmed {
-			t.Fatalf("%s: activation = %q, want operator_confirmed", id, state.Snapshot.Activation)
-		}
+		abVerifyVariantWorkflow(t, journal, lifecycle, comparisonID)
 	}
 	states, err := journal.List()
 	if err != nil {
@@ -640,17 +653,7 @@ func TestABJournalMeasurementRequiresPriorConfirmation(t *testing.T) {
 	workflowID, _ := NewABWorkflowID()
 	lifecycle := abFullLifecycle(workflowID)
 	// open → proposed → apply_intent → applied
-	for _, snapshot := range lifecycle[:4] {
-		if snapshot.Sequence == 1 {
-			if err := journal.Create(snapshot); err != nil {
-				t.Fatal(err)
-			}
-			continue
-		}
-		if err := journal.Append(workflowID, snapshot.Sequence-1, snapshot); err != nil {
-			t.Fatal(err)
-		}
-	}
+	abRecordLifecycle(t, journal, workflowID, lifecycle[:4])
 	// Attempting to jump straight from applied to measured (skipping the
 	// operator confirmation) must be rejected. Strip the confirmation from
 	// the confirmed-phase snapshot to simulate measuring first.
@@ -686,17 +689,7 @@ func TestABJournalCompletionRequiresWrittenRestore(t *testing.T) {
 		workflowID, _ := NewABWorkflowID()
 		lifecycle := abFullLifecycle(workflowID)
 		lifecycle[7].RestoreOutcome = ABOutcomeUnknown
-		for _, snapshot := range lifecycle[:8] {
-			if snapshot.Sequence == 1 {
-				if err := journal.Create(snapshot); err != nil {
-					t.Fatal(err)
-				}
-				continue
-			}
-			if err := journal.Append(workflowID, snapshot.Sequence-1, snapshot); err != nil {
-				t.Fatal(err)
-			}
-		}
+		abRecordLifecycle(t, journal, workflowID, lifecycle[:8])
 		bad := abCarry(lifecycle[7], stampedAB(lifecycle[7], ABPhaseCompleted))
 		bad.Sequence = 9
 		if err := journal.Append(workflowID, 8, bad); err == nil {
@@ -710,17 +703,7 @@ func TestABJournalCompletionRequiresWrittenRestore(t *testing.T) {
 		workflowID, _ := NewABWorkflowID()
 		lifecycle := abFullLifecycle(workflowID)
 		lifecycle[7].RestoreOutcome = ABOutcomeNotWritten
-		for _, snapshot := range lifecycle[:8] {
-			if snapshot.Sequence == 1 {
-				if err := journal.Create(snapshot); err != nil {
-					t.Fatal(err)
-				}
-				continue
-			}
-			if err := journal.Append(workflowID, snapshot.Sequence-1, snapshot); err != nil {
-				t.Fatal(err)
-			}
-		}
+		abRecordLifecycle(t, journal, workflowID, lifecycle[:8])
 		bad := abCarry(lifecycle[7], stampedAB(lifecycle[7], ABPhaseCompleted))
 		bad.Sequence = 9
 		if err := journal.Append(workflowID, 8, bad); err == nil {
@@ -771,15 +754,15 @@ func TestABJournalPathAndSizeConstraints(t *testing.T) {
 	// Symlinked journal directory is rejected.
 	t.Run("symlink directory", func(t *testing.T) {
 		base := t.TempDir()
-		real := filepath.Join(base, "real-journal")
-		if err := os.MkdirAll(real, 0700); err != nil {
+		journalTarget := filepath.Join(base, "real-journal")
+		if err := os.MkdirAll(journalTarget, 0700); err != nil {
 			t.Fatal(err)
 		}
 		report := filepath.Join(base, "report")
 		if err := os.MkdirAll(report, 0700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.Symlink(real, filepath.Join(report, ABJournalDirName)); err != nil {
+		if err := os.Symlink(journalTarget, filepath.Join(report, ABJournalDirName)); err != nil {
 			t.Fatal(err)
 		}
 		journal, err := NewABJournal(report)

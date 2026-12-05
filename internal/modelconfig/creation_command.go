@@ -70,99 +70,157 @@ func BuildCreationCommand(input CreationCommandInput) (CreationCommandReview, er
 	return CreationCommandReview{Options: options, DeviceEnvironment: env, command: command}, nil
 }
 
-// applyExplicitSettings appends supported numeric and fit settings to the
-// command and options. It returns the updated command, options, and any error.
-func applyExplicitSettings(command string, options []CreationOption, input CreationCommandInput) (string, []CreationOption, error) {
-	addNumber := func(name, flag string, value *int32, minimum int32) error {
-		if value == nil {
-			return nil
-		}
-		if *value < minimum {
-			return errors.New("invalid explicit command setting")
-		}
-		v := strconv.FormatInt(int64(*value), 10)
-		command += " " + flag + " " + v
-		options = append(options, CreationOption{Name: name, Value: v})
-		return nil
-	}
-	for _, setting := range []struct {
-		name, flag string
-		value      *int32
-		minimum    int32
-	}{
+// errInvalidCreationSetting is the single fail-closed error for explicit
+// settings that fall outside catalog policy. Values are never disclosed.
+var errInvalidCreationSetting = errors.New("invalid explicit command setting")
+
+// creationNumericSetting pairs one explicit numeric option with its flag,
+// pointer value, and inclusive minimum.
+type creationNumericSetting struct {
+	name, flag string
+	value      *int32
+	minimum    int32
+}
+
+// creationNumericTable lists the explicit numeric settings in flag order.
+func creationNumericTable(input CreationCommandInput) []creationNumericSetting {
+	return []creationNumericSetting{
 		{"context", "--ctx-size", input.Settings.ContextSize, 0},
 		{"fit_context", "--fit-ctx", input.Settings.FitContext, 0},
 		{"fit_target", "--fit-target", input.Settings.FitTarget, 0},
 		{"cache_ram", "--cache-ram", input.Settings.CacheRAM, -1},
 		{"gpu_layers", "--gpu-layers", input.GPULayers, -1},
+	}
+}
+
+// addCreationNumbers appends each numeric setting at or above its minimum.
+func addCreationNumbers(command string, options []CreationOption, input CreationCommandInput) (string, []CreationOption, error) {
+	for _, setting := range creationNumericTable(input) {
+		if setting.value == nil {
+			continue
+		}
+		if *setting.value < setting.minimum {
+			return "", nil, errInvalidCreationSetting
+		}
+		v := strconv.FormatInt(int64(*setting.value), 10)
+		command += " " + setting.flag + " " + v
+		options = append(options, CreationOption{Name: setting.name, Value: v})
+	}
+	return command, options, nil
+}
+
+// addCreationBatch appends batch and ubatch values within catalog policy
+// bounds (batchSettingMin..batchSettingMax).
+func addCreationBatch(command string, options []CreationOption, input CreationCommandInput) (string, []CreationOption, error) {
+	for _, setting := range []struct {
+		name, flag string
+		value      *int32
+	}{
+		{"batch", "--batch-size", input.Settings.Batch},
+		{"ubatch", "--ubatch-size", input.Settings.Ubatch},
 	} {
-		if err := addNumber(setting.name, setting.flag, setting.value, setting.minimum); err != nil {
+		if setting.value == nil {
+			continue
+		}
+		if *setting.value < batchSettingMin || *setting.value > batchSettingMax {
+			return "", nil, errInvalidCreationSetting
+		}
+		v := strconv.FormatInt(int64(*setting.value), 10)
+		command += " " + setting.flag + " " + v
+		options = append(options, CreationOption{Name: setting.name, Value: v})
+	}
+	return command, options, nil
+}
+
+// addCreationParallel appends a parallel slot count of -1 (auto) or a
+// positive count; 0 and values below -1 fail closed.
+func addCreationParallel(command string, options []CreationOption, value *int32) (string, []CreationOption, error) {
+	if value == nil {
+		return command, options, nil
+	}
+	if *value != -1 && *value < 1 {
+		return "", nil, errInvalidCreationSetting
+	}
+	v := strconv.FormatInt(int64(*value), 10)
+	return command + " --parallel " + v, append(options, CreationOption{Name: "parallel", Value: v}), nil
+}
+
+// addCreationEnum appends one string-valued setting when its validator
+// accepts the exact value.
+func addCreationEnum(command string, options []CreationOption, name, flag string, value *string, valid func(string) bool) (string, []CreationOption, error) {
+	if value == nil {
+		return command, options, nil
+	}
+	if !valid(*value) {
+		return "", nil, errInvalidCreationSetting
+	}
+	return command + " " + flag + " " + *value, append(options, CreationOption{Name: name, Value: *value}), nil
+}
+
+// addCreationGPUOffload appends the typed GPU offload setting, which is
+// mutually exclusive with the legacy integer GPULayers field.
+func addCreationGPUOffload(command string, options []CreationOption, input CreationCommandInput) (string, []CreationOption, error) {
+	if input.Settings.GPUOffload == nil {
+		return command, options, nil
+	}
+	if input.GPULayers != nil || !validGPUOffloadValue(*input.Settings.GPUOffload) {
+		return "", nil, errInvalidCreationSetting
+	}
+	value := *input.Settings.GPUOffload
+	return command + " --gpu-layers " + value, append(options, CreationOption{Name: "gpu_layers", Value: value}), nil
+}
+
+// addCreationFit appends the fit toggle as on/off without coercing other
+// representations.
+func addCreationFit(command string, options []CreationOption, value *bool) (string, []CreationOption, error) {
+	if value == nil {
+		return command, options, nil
+	}
+	symbol := "off"
+	if *value {
+		symbol = "on"
+	}
+	return command + " --fit " + symbol, append(options, CreationOption{Name: "fit", Value: symbol}), nil
+}
+
+// applyExplicitSettings appends supported numeric and fit settings to the
+// command and options in a fixed order. Each helper validates one cohesive
+// group; any invalid setting fails closed without leaking a partial command.
+func applyExplicitSettings(command string, options []CreationOption, input CreationCommandInput) (string, []CreationOption, error) {
+	var err error
+	command, options, err = addCreationNumbers(command, options, input)
+	if err != nil {
+		return "", nil, err
+	}
+	command, options, err = addCreationBatch(command, options, input)
+	if err != nil {
+		return "", nil, err
+	}
+	command, options, err = addCreationParallel(command, options, input.Settings.Parallel)
+	if err != nil {
+		return "", nil, err
+	}
+	for _, setting := range []struct {
+		name, flag string
+		value      *string
+		valid      func(string) bool
+	}{
+		{"flash_attn", "--flash-attn", input.Settings.FlashAttn, validFlashAttnValue},
+		{"cache_type_k", "--cache-type-k", input.Settings.CacheTypeK, validCacheTypeValue},
+		{"cache_type_v", "--cache-type-v", input.Settings.CacheTypeV, validCacheTypeValue},
+	} {
+		command, options, err = addCreationEnum(command, options, setting.name, setting.flag, setting.value, setting.valid)
+		if err != nil {
 			return "", nil, err
 		}
 	}
-	addBatch := func(name, flag string, value *int32) error {
-		if value == nil {
-			return nil
-		}
-		if *value < batchSettingMin || *value > batchSettingMax {
-			return errors.New("invalid explicit command setting")
-		}
-		v := strconv.FormatInt(int64(*value), 10)
-		command += " " + flag + " " + v
-		options = append(options, CreationOption{Name: name, Value: v})
-		return nil
-	}
-	if err := addBatch("batch", "--batch-size", input.Settings.Batch); err != nil {
+	command, options, err = addCreationGPUOffload(command, options, input)
+	if err != nil {
 		return "", nil, err
 	}
-	if err := addBatch("ubatch", "--ubatch-size", input.Settings.Ubatch); err != nil {
+	command, options, err = addCreationFit(command, options, input.Settings.Fit)
+	if err != nil {
 		return "", nil, err
-	}
-	if input.Settings.Parallel != nil {
-		if *input.Settings.Parallel != -1 && *input.Settings.Parallel < 1 {
-			return "", nil, errors.New("invalid explicit command setting")
-		}
-		v := strconv.FormatInt(int64(*input.Settings.Parallel), 10)
-		command += " --parallel " + v
-		options = append(options, CreationOption{Name: "parallel", Value: v})
-	}
-	addEnum := func(name, flag string, value *string, valid func(string) bool) error {
-		if value == nil {
-			return nil
-		}
-		if !valid(*value) {
-			return errors.New("invalid explicit command setting")
-		}
-		command += " " + flag + " " + *value
-		options = append(options, CreationOption{Name: name, Value: *value})
-		return nil
-	}
-	if err := addEnum("flash_attn", "--flash-attn", input.Settings.FlashAttn, validFlashAttnValue); err != nil {
-		return "", nil, err
-	}
-	if err := addEnum("cache_type_k", "--cache-type-k", input.Settings.CacheTypeK, validCacheTypeValue); err != nil {
-		return "", nil, err
-	}
-	if err := addEnum("cache_type_v", "--cache-type-v", input.Settings.CacheTypeV, validCacheTypeValue); err != nil {
-		return "", nil, err
-	}
-	if input.Settings.GPUOffload != nil {
-		if input.GPULayers != nil {
-			return "", nil, errors.New("invalid explicit command setting")
-		}
-		if !validGPUOffloadValue(*input.Settings.GPUOffload) {
-			return "", nil, errors.New("invalid explicit command setting")
-		}
-		command += " --gpu-layers " + *input.Settings.GPUOffload
-		options = append(options, CreationOption{Name: "gpu_layers", Value: *input.Settings.GPUOffload})
-	}
-	if input.Settings.Fit != nil {
-		value := "off"
-		if *input.Settings.Fit {
-			value = "on"
-		}
-		command += " --fit " + value
-		options = append(options, CreationOption{Name: "fit", Value: value})
 	}
 	return command, options, nil
 }

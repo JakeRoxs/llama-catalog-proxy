@@ -123,6 +123,14 @@ func TestRetrievalRunExecutesBoundedCorrectWorkload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	assertRetrievalRunRecord(t, record)
+	assertRetrievalReportRedacted(t, record)
+	assertRetrievalRunRoundTrip(t, record)
+}
+
+// assertRetrievalRunRecord validates status, workload identity, correctness,
+// request bounds, and reported limitations for a completed retrieval run.
+func assertRetrievalRunRecord(t *testing.T, record RunRecord) {
 	if record.Status != RunCompleted || len(record.Workloads) != 1 {
 		t.Fatalf("status/workloads = %s/%d", record.Status, len(record.Workloads))
 	}
@@ -139,16 +147,21 @@ func TestRetrievalRunExecutesBoundedCorrectWorkload(t *testing.T) {
 	if record.OutputTokensReserved != 64 {
 		t.Fatalf("reserved tokens = %d", record.OutputTokensReserved)
 	}
-	found := false
+	assertTokenizerLimitationReported(t, record)
+}
+
+func assertTokenizerLimitationReported(t *testing.T, record RunRecord) {
 	for _, limitation := range record.Limitations {
 		if strings.Contains(limitation, "no tokenizer route") {
-			found = true
+			return
 		}
 	}
-	if !found {
-		t.Fatalf("tokenizer limitation missing: %v", record.Limitations)
-	}
-	// The generated prompt, archive, needle, and answer must not be persisted.
+	t.Fatalf("tokenizer limitation missing: %v", record.Limitations)
+}
+
+// assertRetrievalReportRedacted ensures prompt content is not persisted.
+// The generated prompt, archive, needle, and answer must not be persisted.
+func assertRetrievalReportRedacted(t *testing.T, record RunRecord) {
 	report, err := json.Marshal(record)
 	if err != nil {
 		t.Fatal(err)
@@ -156,12 +169,18 @@ func TestRetrievalRunExecutesBoundedCorrectWorkload(t *testing.T) {
 	if strings.Contains(string(report), "SYNTH-") || strings.Contains(string(report), "<ARCHIVE>") {
 		t.Fatal("retrieval report persisted prompt content")
 	}
+}
+
+func assertRetrievalRunRoundTrip(t *testing.T, record RunRecord) {
 	directory := filepath.Join(t.TempDir(), "runs")
 	if _, err := WriteRun(directory, record); err != nil {
 		t.Fatal(err)
 	}
 	loaded, err := ReadRun(directory, record.RunID)
-	if err != nil || loaded.RunID != record.RunID {
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.RunID != record.RunID {
 		t.Fatalf("ReadRun = %q, %v", loaded.RunID, err)
 	}
 }

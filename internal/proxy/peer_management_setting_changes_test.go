@@ -62,15 +62,15 @@ func TestValidDelegatedSettingChangesRetainsAllowlistAndCountBounds(t *testing.T
 }
 
 func TestValidDelegatedSettingChangesValueLengthBounds(t *testing.T) {
-	max := strings.Repeat("a", 256)
+	maxValue := strings.Repeat("a", 256)
 	atLimit := []modelconfig.SettingChange{
-		{Setting: "context", Before: max, After: max},
+		{Setting: "context", Before: maxValue, After: maxValue},
 	}
 	if !validDelegatedSettingChanges(atLimit) {
 		t.Fatal("exactly 256-byte setting values should be accepted")
 	}
 	overLimit := []modelconfig.SettingChange{
-		{Setting: "context", Before: max + "b", After: "4096"},
+		{Setting: "context", Before: maxValue + "b", After: "4096"},
 	}
 	if validDelegatedSettingChanges(overLimit) {
 		t.Fatal("257-byte Before value should be rejected")
