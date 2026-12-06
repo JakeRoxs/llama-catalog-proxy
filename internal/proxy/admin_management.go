@@ -37,6 +37,10 @@ func (r *Reloader) serveAdminManagement(w http.ResponseWriter, req *http.Request
 		http.Error(w, "management unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	r.dispatchAdminManagement(w, req, state)
+}
+
+func (r *Reloader) dispatchAdminManagement(w http.ResponseWriter, req *http.Request, state *reloaderState) {
 	switch {
 	case req.URL.Path == adminManagementPath+"/grants" && req.Method == http.MethodGet:
 		r.adminForwardSettingsGrants(w, req, state)

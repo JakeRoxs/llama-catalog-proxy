@@ -304,8 +304,8 @@ func macroMetadataDefinitions(declarations []macroMetadataDeclaration, scope Mac
 }
 
 func macroMetadataType(tag string) bool {
-	switch tag {
-	case "!!str", "!!int", "!!float", "!!bool":
+	switch MacroMetadataType(tag) {
+	case MacroTypeString, MacroTypeInt, MacroTypeFloat, MacroTypeBool:
 		return true
 	}
 	return false
@@ -325,11 +325,7 @@ func macroMetadataEvenPairs(node *yaml.Node) bool {
 // unsupported node can never be silently skipped while the snapshot still
 // claims use-site coverage.
 func macroMetadataUseSiteScalarTag(tag string) bool {
-	switch tag {
-	case "!!str", "!!int", "!!float", "!!bool", "!!null":
-		return true
-	}
-	return false
+	return tag == "!!null" || macroMetadataType(tag)
 }
 
 // macroMetadataReferences extracts marker names from a declaration value
@@ -357,44 +353,50 @@ func macroMetadataReferences(value string, knownNames map[string]bool) (referenc
 		if rel < 0 {
 			break
 		}
-		start := offset + rel
-		offset = start + 2
+		body := offset + rel + len("${")
 		// Walk the marker body to the first closing brace or nested opener.
 		// A nested opener leaves the outer marker malformed: re-enter at the
 		// inner "${" so its body is validated on the next pass.
-		stop := -1
-		for ; offset < len(value); offset++ {
-			if value[offset] == '}' {
-				stop = offset
-				break
-			}
-			if value[offset] == '$' && offset+1 < len(value) && value[offset+1] == '{' {
-				stop = offset
-				break
-			}
-		}
-		if stop < 0 {
+		offset = macroMetadataMarkerEnd(value, body)
+		if offset == len(value) {
 			// Unclosed body with no nested opener: no later marker exists.
 			break
 		}
-		if value[stop] == '$' {
+		if value[offset] == '$' {
 			continue
 		}
-		name := value[start+2 : stop]
-		offset = stop + 1
+		name := value[body:offset]
+		offset++
 		if envName, ok := strings.CutPrefix(name, "env."); ok {
-			if validEnvReferenceName(envName) && !seenEnv[envName] {
-				seenEnv[envName] = true
-				envReferences = append(envReferences, envName)
+			if validEnvReferenceName(envName) {
+				envReferences = appendMacroMetadataReference(envReferences, seenEnv, envName)
 			}
 			continue
 		}
-		if knownNames[name] && !seenMacro[name] {
-			seenMacro[name] = true
-			references = append(references, name)
+		if knownNames[name] {
+			references = appendMacroMetadataReference(references, seenMacro, name)
 		}
 	}
 	return references, envReferences
+}
+
+func appendMacroMetadataReference(references []string, seen map[string]bool, name string) []string {
+	if seen[name] {
+		return references
+	}
+	seen[name] = true
+	return append(references, name)
+}
+
+// macroMetadataMarkerEnd finds a closing brace or a nested opener, or returns
+// len(value) if the rest of the value contains neither.
+func macroMetadataMarkerEnd(value string, offset int) int {
+	for ; offset < len(value); offset++ {
+		if value[offset] == '}' || strings.HasPrefix(value[offset:], "${") {
+			break
+		}
+	}
+	return offset
 }
 
 // validEnvReferenceName reports whether name fully matches the environment
@@ -403,15 +405,17 @@ func validEnvReferenceName(name string) bool {
 	if name == "" {
 		return false
 	}
-	for i := 0; i < len(name); i++ {
+	for i := range len(name) {
 		c := name[i]
-		valid := i == 0 && (c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z') ||
-			i > 0 && (c == '_' || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z')
-		if !valid {
+		if !validEnvReferenceStart(c) && (i == 0 || c < '0' || c > '9') {
 			return false
 		}
 	}
 	return true
+}
+
+func validEnvReferenceStart(c byte) bool {
+	return c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
 }
 
 // macroMetadataPathFields is the fixed allowlist of configuration schema field
@@ -461,6 +465,8 @@ type macroMetadataScanState struct {
 	refCount int
 }
 
+var errUnsupportedUseSiteNode = errors.New("unsupported use-site node")
+
 func (s *macroMetadataScanState) addUseSite(scope, path string, references, envReferences []string) error {
 	if len(path) > macroMetadataMaxPathBytes {
 		return errors.New("use-site path limit exceeded")
@@ -491,64 +497,78 @@ func macroMetadataScanValue(node *yaml.Node, scope string, knownNames map[string
 		return errors.New("use-site scan depth limit exceeded")
 	}
 	if node.Anchor != "" {
-		return errors.New("unsupported use-site node")
+		return errUnsupportedUseSiteNode
 	}
 	switch node.Kind {
 	case yaml.ScalarNode:
-		if !macroMetadataUseSiteScalarTag(node.Tag) {
-			return errors.New("unsupported use-site node")
-		}
-		if node.Tag != "!!str" {
-			return nil
-		}
-		references, envReferences := macroMetadataReferences(node.Value, knownNames)
-		if len(references) == 0 && len(envReferences) == 0 {
-			return nil
-		}
-		return state.addUseSite(scope, path, references, envReferences)
+		return macroMetadataScanScalar(node, scope, knownNames, path, state)
 	case yaml.SequenceNode:
-		if node.Tag != "!!seq" {
-			return errors.New("unsupported use-site node")
-		}
-		for i, child := range node.Content {
-			childPath := path + "[" + strconv.Itoa(i) + "]"
-			if err := macroMetadataScanValue(child, scope, knownNames, childPath, depth+1, state); err != nil {
-				return err
-			}
-		}
-		return nil
+		return macroMetadataScanSequence(node, scope, knownNames, path, depth, state)
 	case yaml.MappingNode:
-		if node.Tag != "!!map" {
-			return errors.New("unsupported use-site node")
-		}
-		if !macroMetadataEvenPairs(node) {
-			return errors.New("ambiguous use-site mapping")
-		}
-		if err := validateMapping(node); err != nil {
+		return macroMetadataScanMapping(node, scope, knownNames, path, depth, state)
+	default:
+		return errUnsupportedUseSiteNode
+	}
+}
+
+func macroMetadataScanScalar(node *yaml.Node, scope string, knownNames map[string]bool, path string, state *macroMetadataScanState) error {
+	if !macroMetadataUseSiteScalarTag(node.Tag) {
+		return errUnsupportedUseSiteNode
+	}
+	if node.Tag != string(MacroTypeString) {
+		return nil
+	}
+	references, envReferences := macroMetadataReferences(node.Value, knownNames)
+	if len(references) == 0 && len(envReferences) == 0 {
+		return nil
+	}
+	return state.addUseSite(scope, path, references, envReferences)
+}
+
+func macroMetadataScanSequence(node *yaml.Node, scope string, knownNames map[string]bool, path string, depth int, state *macroMetadataScanState) error {
+	if node.Tag != "!!seq" {
+		return errUnsupportedUseSiteNode
+	}
+	for i, child := range node.Content {
+		childPath := path + "[" + strconv.Itoa(i) + "]"
+		if err := macroMetadataScanValue(child, scope, knownNames, childPath, depth+1, state); err != nil {
 			return err
 		}
-		for i := 0; i+1 < len(node.Content); i += 2 {
-			key, value := node.Content[i], node.Content[i+1]
-			if key.Kind != yaml.ScalarNode || key.Tag != "!!str" {
-				return errors.New("unsupported use-site mapping key")
-			}
-			childPath := path
-			if macroMetadataPathFields[key.Value] {
-				if childPath != "" {
-					childPath += "."
-				}
-				childPath += key.Value
-			} else {
-				childPath += "[" + strconv.Itoa(i/2) + "]"
-			}
-			if err := macroMetadataScanValue(value, scope, knownNames, childPath, depth+1, state); err != nil {
-				return err
-			}
-		}
-		return nil
-	default:
-		return errors.New("unsupported use-site node")
 	}
+	return nil
+}
+
+func macroMetadataScanMapping(node *yaml.Node, scope string, knownNames map[string]bool, path string, depth int, state *macroMetadataScanState) error {
+	if node.Tag != "!!map" {
+		return errUnsupportedUseSiteNode
+	}
+	if !macroMetadataEvenPairs(node) {
+		return errors.New("ambiguous use-site mapping")
+	}
+	if err := validateMapping(node); err != nil {
+		return err
+	}
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		key, value := node.Content[i], node.Content[i+1]
+		if key.Kind != yaml.ScalarNode || key.Tag != "!!str" {
+			return errors.New("unsupported use-site mapping key")
+		}
+		childPath := macroMetadataChildPath(path, key.Value, i/2)
+		if err := macroMetadataScanValue(value, scope, knownNames, childPath, depth+1, state); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func macroMetadataChildPath(path, key string, index int) string {
+	if !macroMetadataPathFields[key] {
+		return path + "[" + strconv.Itoa(index) + "]"
+	}
+	if path == "" {
+		return key
+	}
+	return path + "." + key
 }
 
 // macroMetadataScanRoot walks the shared root configuration, skipping the
@@ -570,10 +590,7 @@ func macroMetadataScanRoot(root *yaml.Node, knownNames map[string]bool, state *m
 		if key.Value == "models" || key.Value == "macros" {
 			continue
 		}
-		childPath := key.Value
-		if !macroMetadataPathFields[key.Value] {
-			childPath = "[" + strconv.Itoa(i/2) + "]"
-		}
+		childPath := macroMetadataChildPath("", key.Value, i/2)
 		if err := macroMetadataScanValue(value, "global", knownNames, childPath, 1, state); err != nil {
 			return err
 		}
@@ -599,10 +616,7 @@ func macroMetadataScanModel(model *yaml.Node, knownNames map[string]bool, state 
 		if key.Value == "macros" {
 			continue
 		}
-		childPath := key.Value
-		if !macroMetadataPathFields[key.Value] {
-			childPath = "[" + strconv.Itoa(i/2) + "]"
-		}
+		childPath := macroMetadataChildPath("", key.Value, i/2)
 		if err := macroMetadataScanValue(value, "model", knownNames, childPath, 1, state); err != nil {
 			return err
 		}
@@ -625,7 +639,7 @@ func macroMetadataScanSetParamsByID(model *yaml.Node, knownNames map[string]bool
 		return nil
 	}
 	if paramsByID.Kind != yaml.MappingNode || paramsByID.Tag != "!!map" || paramsByID.Anchor != "" {
-		return errors.New("unsupported use-site node")
+		return errUnsupportedUseSiteNode
 	}
 	if !macroMetadataEvenPairs(paramsByID) {
 		return errors.New("ambiguous use-site mapping")
@@ -664,6 +678,30 @@ func macroMetadataScanSetParamsByID(model *yaml.Node, knownNames map[string]bool
 // Exceeding it fails the whole snapshot with a static error; nothing is
 // truncated and no partial DTO is returned.
 func macroMetadataAttachUseSites(definitions []MacroMetadataDefinition, useSites []MacroMetadataUseSite) error {
+	indexByScope := macroMetadataDefinitionIndexes(definitions)
+	attached := 0
+	for _, site := range useSites {
+		index, ok := indexByScope[MacroMetadataScope(site.Scope)]
+		if !ok {
+			continue
+		}
+		siteRefs := len(site.References) + len(site.EnvReferences)
+		for _, reference := range site.References {
+			i, ok := index[reference]
+			if !ok {
+				continue
+			}
+			attached += siteRefs
+			if attached > macroMetadataMaxRefs {
+				return errors.New("use-site reference limit exceeded")
+			}
+			definitions[i].UseSites = append(definitions[i].UseSites, site)
+		}
+	}
+	return nil
+}
+
+func macroMetadataDefinitionIndexes(definitions []MacroMetadataDefinition) map[MacroMetadataScope]map[string]int {
 	globalIndex := make(map[string]int, len(definitions))
 	effectiveIndex := make(map[string]int, len(definitions))
 	for i, definition := range definitions {
@@ -674,26 +712,8 @@ func macroMetadataAttachUseSites(definitions []MacroMetadataDefinition, useSites
 			effectiveIndex[definition.Name] = i
 		}
 	}
-	attached := 0
-	for _, site := range useSites {
-		var index map[string]int
-		switch site.Scope {
-		case string(MacroScopeGlobal):
-			index = globalIndex
-		case string(MacroScopeModel):
-			index = effectiveIndex
-		default:
-			continue
-		}
-		for _, reference := range site.References {
-			if i, ok := index[reference]; ok {
-				attached += len(site.References) + len(site.EnvReferences)
-				if attached > macroMetadataMaxRefs {
-					return errors.New("use-site reference limit exceeded")
-				}
-				definitions[i].UseSites = append(definitions[i].UseSites, site)
-			}
-		}
+	return map[MacroMetadataScope]map[string]int{
+		MacroScopeGlobal: globalIndex,
+		MacroScopeModel:  effectiveIndex,
 	}
-	return nil
 }

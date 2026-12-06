@@ -474,7 +474,7 @@ function abEnumSetting(inputID, allowedValues, message) {
   return value;
 }
 
-function abIntSetting(inputID, property, min, max, label) {
+function abIntSetting(inputID, min, max, label) {
   const text = byId(inputID).value.trim();
   if (!text) return null;
   if (!/^-?\d+$/.test(text)) throw new Error(`${label} must be an integer.`);
@@ -496,7 +496,7 @@ function abSettingsFromForm() {
     ["ab-setting-batch", "batch", 1, 4096, "Batch size"],
     ["ab-setting-ubatch", "ubatch", 1, 4096, "Ubatch size"],
   ]) {
-    const value = abIntSetting(inputID, property, min, max, label);
+    const value = abIntSetting(inputID, min, max, label);
     if (value !== null) settings[property] = value;
   }
   abParallelSetting(settings);
@@ -513,7 +513,7 @@ function abSettingsFromForm() {
 }
 
 function abParallelSetting(settings) {
-  const parallel = abIntSetting("ab-setting-parallel", "parallel", -1, 2147483647, "Parallel slots");
+  const parallel = abIntSetting("ab-setting-parallel", -1, 2147483647, "Parallel slots");
   if (parallel === null) return;
   if (parallel !== -1 && parallel < 1) throw new Error("Parallel slots must be -1 (auto) or at least 1.");
   settings.parallel = parallel;
@@ -1126,6 +1126,46 @@ function macroOverrideNames(definitions) {
   return names;
 }
 
+function macroText(value) {
+  return typeof value === "string" ? value : "unknown";
+}
+
+function macroOrder(value) {
+  return typeof value === "number" ? String(value) : "unknown";
+}
+
+function macroYesNo(value) {
+  if (value === undefined) return "unknown";
+  return value ? "yes" : "no";
+}
+
+function appendMacroRow(rows, cells) {
+  const row = document.createElement("tr");
+  for (const value of cells) {
+    const cell = document.createElement("td");
+    cell.textContent = value;
+    row.append(cell);
+  }
+  rows.append(row);
+}
+
+function macroDefinitionCells(definition, overrideNames) {
+  const shadowed = typeof definition.name === "string" && definition.scope === "global" && overrideNames.has(definition.name);
+  const selfReference = typeof definition.self_reference === "boolean" ? definition.self_reference : undefined;
+  return [
+    macroText(definition.name),
+    macroText(definition.scope),
+    macroText(definition.type),
+    macroOrder(definition.order),
+    shadowed ? "overridden by model" : macroOrder(definition.effective_order),
+    macroYesNo(definition.overrides_global),
+    shadowed ? "not effective" : macroYesNo(selfReference),
+    shadowed ? "not effective" : macroNameList(definition.forward_references),
+    macroNameList(definition.env_references),
+    macroNameList(definition.references),
+  ];
+}
+
 function renderMacroDefinitions(result) {
   const definitions = Array.isArray(result.definitions) ? result.definitions : [];
   const fullCoverage = result.coverage === "dependencies_and_use_sites";
@@ -1138,28 +1178,7 @@ function renderMacroDefinitions(result) {
   rows.replaceChildren();
   for (const definition of definitions) {
     if (!definition || typeof definition !== "object") continue;
-    const shadowed = typeof definition.name === "string" && definition.scope === "global" && overrideNames.has(definition.name);
-    const row = document.createElement("tr");
-    const selfHint = shadowed ? "not effective" : typeof definition.self_reference === "boolean" ? (definition.self_reference ? "yes" : "no") : "unknown";
-    const forward = shadowed ? "not effective" : macroNameList(definition.forward_references);
-    const cells = [
-      typeof definition.name === "string" ? definition.name : "unknown",
-      typeof definition.scope === "string" ? definition.scope : "unknown",
-      typeof definition.type === "string" ? definition.type : "unknown",
-      typeof definition.order === "number" ? String(definition.order) : "unknown",
-      shadowed ? "overridden by model" : typeof definition.effective_order === "number" ? String(definition.effective_order) : "unknown",
-      definition.overrides_global === undefined ? "unknown" : definition.overrides_global ? "yes" : "no",
-      selfHint,
-      forward,
-      macroNameList(definition.env_references),
-      macroNameList(definition.references),
-    ];
-    for (const value of cells) {
-      const cell = document.createElement("td");
-      cell.textContent = value;
-      row.append(cell);
-    }
-    rows.append(row);
+    appendMacroRow(rows, macroDefinitionCells(definition, overrideNames));
   }
   renderMacroUseSites(definitions, fullCoverage);
   macroNotice(`${definitions.length} macro definition(s) loaded. Read-only; metadata only.`, false);
@@ -1176,29 +1195,26 @@ function renderMacroUseSites(definitions, fullCoverage) {
   rows.replaceChildren();
   let siteCount = 0;
   for (const definition of definitions) {
-    if (!definition || typeof definition !== "object") continue;
-    const useSites = Array.isArray(definition.use_sites) ? definition.use_sites : [];
-    for (const site of useSites) {
-      if (!site || typeof site !== "object") continue;
-      const envNames = macroNameList(site.env_references);
-      const row = document.createElement("tr");
-      const cells = [
-        typeof definition.name === "string" ? definition.name : "unknown",
-        typeof site.scope === "string" ? site.scope : "unknown",
-        typeof site.path === "string" ? site.path : "unknown",
-        macroNameList(site.references),
-        envNames,
-      ];
-      for (const value of cells) {
-        const cell = document.createElement("td");
-        cell.textContent = value;
-        row.append(cell);
-      }
-      rows.append(row);
-      siteCount += 1;
-    }
+    siteCount += appendMacroUseSites(rows, definition);
   }
   byId("macros-use-sites-empty").hidden = siteCount !== 0;
+}
+
+function appendMacroUseSites(rows, definition) {
+  if (!definition || typeof definition !== "object" || !Array.isArray(definition.use_sites)) return 0;
+  let count = 0;
+  for (const site of definition.use_sites) {
+    if (!site || typeof site !== "object") continue;
+    appendMacroRow(rows, [
+      macroText(definition.name),
+      macroText(site.scope),
+      macroText(site.path),
+      macroNameList(site.references),
+      macroNameList(site.env_references),
+    ]);
+    count += 1;
+  }
+  return count;
 }
 
 function remoteSettingsNotice(message, isError = false) {

@@ -99,10 +99,24 @@ func TestReadMacroMetadataClassifiesEffectiveReferenceOrder(t *testing.T) {
 	if len(snapshot.Definitions) != 5 {
 		t.Fatalf("definitions = %+v", snapshot.Definitions)
 	}
+	assertEffectiveMacroReferenceOrder(t, snapshot.Definitions)
+	public, err := json.Marshal(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"MODEL_ID", "PORT", "PID"} {
+		if !strings.Contains(string(public), name) {
+			t.Fatalf("reserved runtime reference %q missing: %s", name, public)
+		}
+	}
+}
+
+func assertEffectiveMacroReferenceOrder(t *testing.T, definitions []MacroMetadataDefinition) {
+	t.Helper()
 	// first: global order 0 -> effective 1. References: second (effective 2,
 	// forward), MODEL_ID (effective 0, not forward), PORT/PID (no effective
 	// position, never forward).
-	first := snapshot.Definitions[0]
+	first := definitions[0]
 	if first.EffectiveOrder == nil || *first.EffectiveOrder != 1 || first.SelfReference {
 		t.Fatalf("first definition = %+v", first)
 	}
@@ -112,37 +126,28 @@ func TestReadMacroMetadataClassifiesEffectiveReferenceOrder(t *testing.T) {
 	}
 	// second: global order 1, effective slot 2, but shadowed by the model
 	// override: effective_order omitted and no self/forward diagnostics.
-	second := snapshot.Definitions[1]
+	second := definitions[1]
 	if second.EffectiveOrder != nil || len(second.ForwardReferences) != 0 || second.SelfReference {
 		t.Fatalf("shadowed second definition = %+v", second)
 	}
 	// self: effective 3; self-reference is reported, never forward.
-	self := snapshot.Definitions[2]
+	self := definitions[2]
 	if self.EffectiveOrder == nil || *self.EffectiveOrder != 3 || !self.SelfReference ||
 		len(self.ForwardReferences) != 0 || !slices.Equal(self.References, []string{"self"}) {
 		t.Fatalf("self definition = %+v", self)
 	}
 	// Model override of second keeps the global effective slot 2; its
 	// reference to first (effective 1) is not forward.
-	override := snapshot.Definitions[3]
+	override := definitions[3]
 	if !override.OverridesGlobal || override.EffectiveOrder == nil || *override.EffectiveOrder != 2 ||
 		len(override.ForwardReferences) != 0 {
 		t.Fatalf("override definition = %+v", override)
 	}
 	// Model-only appended after globals: effective 4. References to first and
 	// second are both earlier, not forward.
-	added := snapshot.Definitions[4]
+	added := definitions[4]
 	if added.EffectiveOrder == nil || *added.EffectiveOrder != 4 || len(added.ForwardReferences) != 0 {
 		t.Fatalf("appended definition = %+v", added)
-	}
-	public, err := json.Marshal(snapshot)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, suppressed := range []string{"MODEL_ID", "PORT", "PID"} {
-		if !strings.Contains(string(public), suppressed) {
-			t.Fatalf("reserved runtime reference %q missing: %s", suppressed, public)
-		}
 	}
 }
 
@@ -436,10 +441,7 @@ func TestReadMacroMetadataNestedMarkersContextFree(t *testing.T) {
 			"models:\n" +
 			"  model:\n" +
 			"    cmd: '${${dep}}'\n"
-		snapshot, err := ReadMacroMetadataDocument("local", "model", []byte(input))
-		if err != nil {
-			t.Fatal(err)
-		}
+		snapshot := readNestedMarkerMetadata(t, input)
 		def := snapshot.Definitions[0]
 		if len(def.UseSites) != 1 {
 			t.Fatalf("use sites = %+v", def.UseSites)
@@ -458,10 +460,7 @@ func TestReadMacroMetadataNestedMarkersContextFree(t *testing.T) {
 			"  model:\n" +
 			"    cmd: 'x'\n"
 		t.Setenv("FOO", "nested-leak-value")
-		snapshot, err := ReadMacroMetadataDocument("local", "model", []byte(input))
-		if err != nil {
-			t.Fatal(err)
-		}
+		snapshot := readNestedMarkerMetadata(t, input)
 		def := snapshot.Definitions[0]
 		if len(def.References) != 0 || !slices.Equal(def.EnvReferences, []string{"FOO"}) {
 			t.Fatalf("nested env declaration = %+v", def)
@@ -474,10 +473,7 @@ func TestReadMacroMetadataNestedMarkersContextFree(t *testing.T) {
 			"models:\n" +
 			"  model:\n" +
 			"    cmd: 'x'\n"
-		snapshot, err := ReadMacroMetadataDocument("local", "model", []byte(input))
-		if err != nil {
-			t.Fatal(err)
-		}
+		snapshot := readNestedMarkerMetadata(t, input)
 		def := snapshot.Definitions[0]
 		if !def.SelfReference || !slices.Equal(def.References, []string{"self"}) {
 			t.Fatalf("declaration = %+v", def)
@@ -490,16 +486,22 @@ func TestReadMacroMetadataNestedMarkersContextFree(t *testing.T) {
 			"  model:\n" +
 			"    cmd: 'x'\n"
 		t.Setenv("FOO", "outer-leak-value")
-		snapshot, err := ReadMacroMetadataDocument("local", "model", []byte(input))
-		if err != nil {
-			t.Fatal(err)
-		}
+		snapshot := readNestedMarkerMetadata(t, input)
 		def := snapshot.Definitions[0]
 		if len(def.References) != 0 || !slices.Equal(def.EnvReferences, []string{"FOO"}) {
 			t.Fatalf("malformed outer declaration = %+v", def)
 		}
 		assertNoSecretLeak(t, "malformed outer marker", snapshot, "outer-leak-value")
 	})
+}
+
+func readNestedMarkerMetadata(t *testing.T, input string) MacroMetadataSnapshot {
+	t.Helper()
+	snapshot, err := ReadMacroMetadataDocument("local", "model", []byte(input))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return snapshot
 }
 
 func TestReadMacroMetadataAttachesUseSitesToEffectiveDefinitionOnly(t *testing.T) {
@@ -733,46 +735,19 @@ func TestMacroMetadataOddMappingFailsClosed(t *testing.T) {
 	t.Run("root scan", func(t *testing.T) {
 		state := &macroMetadataScanState{}
 		err := macroMetadataScanRoot(odd, known, state)
-		if err == nil {
-			t.Fatal("accepted odd-length root mapping")
-		}
-		if err.Error() != "ambiguous configuration mapping" {
-			t.Fatalf("error = %q, want static message", err.Error())
-		}
-		if strings.Contains(err.Error(), "ORPHAN-SENTINEL-7q2") {
-			t.Fatalf("error leaked trailing key: %v", err)
-		}
-		if len(state.useSites) != 0 {
-			t.Fatalf("partial results retained: %+v", state.useSites)
-		}
+		assertOddMacroMappingRejected(t, err, "ambiguous configuration mapping", state)
 	})
 
 	t.Run("model scan", func(t *testing.T) {
 		state := &macroMetadataScanState{}
 		err := macroMetadataScanModel(odd, known, state)
-		if err == nil {
-			t.Fatal("accepted odd-length model mapping")
-		}
-		if err.Error() != "ambiguous configuration mapping" {
-			t.Fatalf("error = %q, want static message", err.Error())
-		}
-		if len(state.useSites) != 0 {
-			t.Fatalf("partial results retained: %+v", state.useSites)
-		}
+		assertOddMacroMappingRejected(t, err, "ambiguous configuration mapping", state)
 	})
 
 	t.Run("nested value scan", func(t *testing.T) {
 		state := &macroMetadataScanState{}
 		err := macroMetadataScanValue(odd, "model", known, "metadata", 1, state)
-		if err == nil {
-			t.Fatal("accepted odd-length nested mapping")
-		}
-		if err.Error() != "ambiguous use-site mapping" {
-			t.Fatalf("error = %q, want static message", err.Error())
-		}
-		if len(state.useSites) != 0 {
-			t.Fatalf("partial results retained: %+v", state.useSites)
-		}
+		assertOddMacroMappingRejected(t, err, "ambiguous use-site mapping", state)
 	})
 
 	t.Run("setParamsByID keys", func(t *testing.T) {
@@ -794,18 +769,7 @@ func TestMacroMetadataOddMappingFailsClosed(t *testing.T) {
 		}}
 		state := &macroMetadataScanState{}
 		err := macroMetadataScanSetParamsByID(model, known, state)
-		if err == nil {
-			t.Fatal("accepted odd-length setParamsByID mapping")
-		}
-		if err.Error() != "ambiguous use-site mapping" {
-			t.Fatalf("error = %q, want static message", err.Error())
-		}
-		if strings.Contains(err.Error(), "ORPHAN-SENTINEL-7q2") {
-			t.Fatalf("error leaked trailing key: %v", err)
-		}
-		if len(state.useSites) != 0 {
-			t.Fatalf("partial results retained: %+v", state.useSites)
-		}
+		assertOddMacroMappingRejected(t, err, "ambiguous use-site mapping", state)
 	})
 
 	t.Run("macro declarations", func(t *testing.T) {
@@ -814,15 +778,7 @@ func TestMacroMetadataOddMappingFailsClosed(t *testing.T) {
 			oddMappingNode(),
 		}}
 		_, err := macroMetadataDeclarations(parent, MacroScopeGlobal)
-		if err == nil {
-			t.Fatal("accepted odd-length macro declaration mapping")
-		}
-		if err.Error() != "ambiguous macro declaration mapping" {
-			t.Fatalf("error = %q, want static message", err.Error())
-		}
-		if strings.Contains(err.Error(), "ORPHAN-SENTINEL-7q2") {
-			t.Fatalf("error leaked trailing key: %v", err)
-		}
+		assertOddMacroMappingRejected(t, err, "ambiguous macro declaration mapping", nil)
 	})
 
 	t.Run("even mapping accepted", func(t *testing.T) {
@@ -834,4 +790,15 @@ func TestMacroMetadataOddMappingFailsClosed(t *testing.T) {
 			t.Fatalf("unexpected use sites: %+v", state.useSites)
 		}
 	})
+}
+
+func assertOddMacroMappingRejected(t *testing.T, err error, want string, state *macroMetadataScanState) {
+	t.Helper()
+	// The exact static error also guarantees that the trailing key is not exposed.
+	if err == nil || err.Error() != want {
+		t.Fatalf("error = %v, want %q", err, want)
+	}
+	if state != nil && len(state.useSites) != 0 {
+		t.Fatalf("partial results retained: %+v", state.useSites)
+	}
 }

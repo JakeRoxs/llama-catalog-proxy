@@ -15,6 +15,8 @@ import (
 // (including report, catalog, and token pass-throughs) is a 404.
 const adminBenchmarkPath = "/admin/api/v1/benchmark"
 
+const adminBenchmarkCancelSuffix = "/cancel"
+
 // serveAdminBenchmark is the local admin-session BFF for benchmark job
 // control. It requires an existing OIDC admin session holding the operate
 // role, a same-origin CSRF-validated request, and a strict route allowlist
@@ -50,8 +52,8 @@ func (r *Reloader) serveAdminBenchmark(w http.ResponseWriter, req *http.Request)
 	case req.URL.Path == adminBenchmarkPath+"/jobs" && req.Method == http.MethodPost:
 		r.adminBenchmarkStartJob(w, req)
 	case req.Method == http.MethodPost && strings.HasPrefix(req.URL.Path, adminBenchmarkPath+"/jobs/") &&
-		strings.HasSuffix(req.URL.Path, "/cancel"):
-		id := strings.TrimSuffix(strings.TrimPrefix(req.URL.Path, adminBenchmarkPath+"/jobs/"), "/cancel")
+		strings.HasSuffix(req.URL.Path, adminBenchmarkCancelSuffix):
+		id := strings.TrimSuffix(strings.TrimPrefix(req.URL.Path, adminBenchmarkPath+"/jobs/"), adminBenchmarkCancelSuffix)
 		if !validAdminBenchmarkJobID(id) {
 			http.NotFound(w, req)
 			return
@@ -95,7 +97,7 @@ func (r *Reloader) adminBenchmarkCancelJob(w http.ResponseWriter, req *http.Requ
 		http.Error(w, "cancel request must not carry a body", http.StatusBadRequest)
 		return
 	}
-	r.adminBenchmarkForward(w, req, "/benchmark/v1/jobs/"+id+"/cancel", nil)
+	r.adminBenchmarkForward(w, req, "/benchmark/v1/jobs/"+id+adminBenchmarkCancelSuffix, nil)
 }
 
 // readAdminBenchmarkBody bounds and shape-validates a job-start JSON body
@@ -107,7 +109,7 @@ func readAdminBenchmarkBody(req *http.Request) ([]byte, error) {
 		len(req.TransferEncoding) != 0 {
 		return nil, errors.New("invalid benchmark request")
 	}
-	contentType, _, err := mime.ParseMediaType(req.Header.Get("Content-Type"))
+	contentType, _, err := mime.ParseMediaType(req.Header.Get(contentTypeHeader))
 	if err != nil || contentType != "application/json" {
 		return nil, errors.New("JSON request required")
 	}
@@ -125,11 +127,11 @@ func readAdminBenchmarkBody(req *http.Request) ([]byte, error) {
 func (r *Reloader) adminBenchmarkForward(w http.ResponseWriter, req *http.Request, path string, body []byte) {
 	internal := httptest.NewRequest(http.MethodPost, "http://internal"+path, bytes.NewReader(body))
 	internal.Header.Set("Authorization", "Bearer "+r.benchmark.config.Token)
-	internal.Header.Set("Content-Type", "application/json")
+	internal.Header.Set(contentTypeHeader, "application/json")
 	recorder := httptest.NewRecorder()
 	r.serveBenchmark(recorder, internal)
-	if contentType := recorder.Header().Get("Content-Type"); contentType != "" {
-		w.Header().Set("Content-Type", contentType)
+	if contentType := recorder.Header().Get(contentTypeHeader); contentType != "" {
+		w.Header().Set(contentTypeHeader, contentType)
 	}
 	w.WriteHeader(recorder.Code)
 	if _, err := w.Write(recorder.Body.Bytes()); err != nil {
