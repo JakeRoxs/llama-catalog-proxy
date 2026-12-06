@@ -207,6 +207,9 @@ func (h *managementHTTPSHarness) requestMethod(method, path, credential, body st
 	if resp.Header.Get("Cache-Control") != "no-store" {
 		h.t.Fatal("missing no-store header")
 	}
+	if resp.Header.Get("X-Content-Type-Options") != "nosniff" {
+		h.t.Fatal("missing nosniff header")
+	}
 	return resp.StatusCode, string(data)
 }
 

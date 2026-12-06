@@ -391,6 +391,48 @@ func assertBenchmarkConfigRestartRequired(t *testing.T, fixture *benchmarkAPIFix
 	}
 }
 
+// TestBenchmarkCancelDoesNotReflectRequestPathSegment verifies that a hostile
+// path segment in the cancel URL is never echoed into the response body. The
+// cancel response must carry the server-generated job ID, not the
+// request-derived value, so reflected markup cannot execute.
+func TestBenchmarkCancelDoesNotReflectRequestPathSegment(t *testing.T) {
+	fixture := newBenchmarkAPIFixture(t)
+	jobID := startBenchmarkJob(t, fixture)
+	// A hostile segment that does not match the active job must not appear
+	// in the response body; the conflict response uses a fixed message.
+	hostile := "<script>alert(1)</script>"
+	got := fixture.request(http.MethodPost, "/benchmark/v1/jobs/"+hostile+"/cancel", fixture.token, "", "")
+	if got.Code != http.StatusConflict {
+		t.Fatalf("hostile cancel = %d %s", got.Code, got.Body.String())
+	}
+	if strings.Contains(got.Body.String(), "<script>") {
+		t.Fatalf("hostile path segment reflected in cancel response: %s", got.Body.String())
+	}
+	// The conflict response is text/plain, never HTML-parseable, so even a
+	// reflected segment could not execute as markup.
+	if ct := got.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/plain") {
+		t.Fatalf("hostile cancel content type = %q, want text/plain", ct)
+	}
+	// The valid cancel echoes the server-generated job ID.
+	got = fixture.request(http.MethodPost, "/benchmark/v1/jobs/"+jobID+"/cancel", fixture.token, "", "")
+	if got.Code != http.StatusAccepted {
+		t.Fatalf("cancel = %d %s", got.Code, got.Body.String())
+	}
+	if ct := got.Header().Get("Content-Type"); ct != "application/json" {
+		t.Fatalf("cancel content type = %q, want application/json", ct)
+	}
+	var response struct {
+		JobID string `json:"job_id"`
+		State string `json:"state"`
+	}
+	if err := json.Unmarshal(got.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if response.JobID != jobID || response.State != "cancel_requested" {
+		t.Fatalf("cancel response = %+v, want job_id=%q state=cancel_requested", response, jobID)
+	}
+}
+
 func TestBenchmarkPublicReadOnlyDefaultsOff(t *testing.T) {
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { calls.Add(1) }))

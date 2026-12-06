@@ -518,7 +518,18 @@ func (r *Reloader) benchmarkJob(w http.ResponseWriter, req *http.Request) {
 			http.Error(w, "benchmark job unavailable or finished", http.StatusConflict)
 			return
 		}
-		writeJSON(r.logger, w, http.StatusAccepted, map[string]string{"job_id": id, "state": "cancel_requested"})
+		// Status re-verifies the request ID against the manager-held job.
+		// If cancellation completed and a different job became active in
+		// the interim, the ID no longer matches and the fixed conflict
+		// response is returned instead of echoing a stale or foreign ID.
+		// The echoed value comes from the manager's JobStatus, not the
+		// request path.
+		job, err := r.benchmark.jobs.Status(id)
+		if err != nil {
+			http.Error(w, "benchmark job unavailable or finished", http.StatusConflict)
+			return
+		}
+		writeJSON(r.logger, w, http.StatusAccepted, map[string]string{"job_id": job.ID, "state": "cancel_requested"})
 		return
 	}
 	if req.Method != http.MethodGet {

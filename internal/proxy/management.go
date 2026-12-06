@@ -459,6 +459,7 @@ func (r *Reloader) decodeAndExecutePreviewOrSettings(w http.ResponseWriter, req 
 
 func (r *Reloader) serveManagement(w http.ResponseWriter, req *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	if req.TLS == nil {
 		http.Error(w, "TLS required", http.StatusForbidden)
 		return
