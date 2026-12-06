@@ -44,6 +44,8 @@ func (r *Reloader) serveAdminManagement(w http.ResponseWriter, req *http.Request
 		r.adminForwardSettingsSnapshot(w, req, state)
 	case req.URL.Path == adminManagementPath+"/settings/preview" && req.Method == http.MethodPost:
 		r.adminForwardSettingsPreview(w, req, state)
+	case req.URL.Path == adminManagementPath+"/settings/macros" && req.Method == http.MethodPost:
+		r.adminServeMacroMetadata(w, req, state)
 	case req.URL.Path == adminManagementPath+"/proposals" && req.Method == http.MethodPost:
 		r.adminForwardProposal(w, req, state, false)
 	case req.URL.Path == adminManagementPath+"/proposals/recover" && req.Method == http.MethodPost:
@@ -152,6 +154,49 @@ func (r *Reloader) adminForwardSettingsPreview(w http.ResponseWriter, req *http.
 		return
 	}
 	writeJSON(r.logger, w, http.StatusOK, map[string]any{"owner": owner, "preview": preview})
+}
+
+func (r *Reloader) adminServeMacroMetadata(w http.ResponseWriter, req *http.Request, state *reloaderState) {
+	var input struct {
+		TargetID string `json:"target_id"`
+		ModelID  string `json:"model_id"`
+	}
+	if err := decodeAdminManagementRequest(w, req, &input); err != nil {
+		http.Error(w, "invalid macro metadata request", http.StatusBadRequest)
+		return
+	}
+	if input.TargetID == "" || input.ModelID == "" {
+		http.Error(w, "invalid macro metadata request", http.StatusBadRequest)
+		return
+	}
+	if state.management == nil {
+		http.Error(w, "management unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	target, ok := state.management.Targets[input.TargetID]
+	if !ok {
+		http.NotFound(w, req)
+		return
+	}
+	tx, err := r.beginAdminAudit(req, "settings.macro.read", input.TargetID, input.ModelID, "")
+	if err != nil {
+		http.Error(w, auditStoreUnavailableMsg, http.StatusServiceUnavailable)
+		return
+	}
+	snapshot, err := modelconfig.ReadMacroMetadataTarget(target.Directory, target.Filename, input.TargetID, input.ModelID)
+	if !r.finishAdminMutation(w, tx, err, input.TargetID, input.ModelID, "") {
+		return
+	}
+	if err != nil {
+		// Fixed message only: parser errors must never surface paths or source values.
+		http.Error(w, "macro metadata read failed", http.StatusBadRequest)
+		return
+	}
+	if r.state.Load() != state {
+		http.Error(w, "management configuration changed", http.StatusServiceUnavailable)
+		return
+	}
+	writeJSON(r.logger, w, http.StatusOK, snapshot)
 }
 
 func (r *Reloader) adminForwardProposal(w http.ResponseWriter, req *http.Request, state *reloaderState, recoverProposal bool) {

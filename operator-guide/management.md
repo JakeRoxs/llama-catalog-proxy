@@ -312,6 +312,8 @@ management_ui:
   groups_claim: groups
   role_groups:
     view: ["catalog-viewers"]
+    # Optional: grants benchmark job start/cancel through the OIDC BFF.
+    operate: ["benchmark-operators"]
     administer_federation: ["federation-admins"]
     configure_models: ["model-configurators"]
 ```
@@ -323,7 +325,26 @@ that should have local UI access. Supported local roles are `view`, `operate`, `
 `administer_federation`. The latter enables local pairing and grant administration but does not grant
 peer operation scopes. `configure_models` authorizes same-origin typed BFF proposal/recovery/apply and
 operation-status APIs; every remote mutation still requires an owner grant. The admin page exposes
-typed settings only, never raw YAML. `operate` has no UI actions yet. The default OIDC scopes are
+typed settings only, never raw YAML. Its explicitly invoked macro metadata panel calls
+`POST /admin/api/v1/management/settings/macros` under the same `configure_models` session and CSRF
+boundary and records `settings.macro.read` audit events. It reports declaration names, scope,
+scalar type, per-scope declaration index, effective order, global overrides, self/forward-reference
+hints, and path-only use sites for shared root configuration plus the selected model. It reports
+recognized references to declared/reserved macros and environment variable names, but never macro
+values, raw YAML, raw mapping keys, or resolved environment values. It is not an all-model impact
+analysis and does not claim effective runtime behavior. The `operate` role authorizes
+exactly two benchmark job actions through the same-origin admin BFF:
+`POST /admin/api/v1/benchmark/jobs` (start) and
+`POST /admin/api/v1/benchmark/jobs/{id}/cancel` (cancel). Each requires an authenticated OIDC
+session holding `operate`, a valid per-session CSRF token, and same-origin enforcement; the proxy
+injects the benchmark bearer server-side, so in these mutation requests the token never appears in
+browser-visible request or response data, and every other BFF subpath is a 404. Benchmark catalog
+discovery, job status, saved history, report inspection, and comparisons remain on the token-gated
+`/benchmark/v1` API and do not go through the BFF. Role and CSRF denials are audited when an audit
+store is configured; successful starts and cancellations are not audited, so job status and the
+report directory remain the record of outcome. If `management_ui` is unconfigured or no group maps
+to `operate`, these actions fail closed. See [benchmarks](benchmarks.md#experimental-benchmark-web-ui)
+for the full boundary. The default OIDC scopes are
 `openid profile email`; configure `groups_claim` when the provider uses a different claim name.
 
 The default session lifetime is eight hours absolute and 30 minutes idle; configured absolute lifetime

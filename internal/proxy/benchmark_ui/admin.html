@@ -358,6 +358,27 @@
           <button id="ingestion-rollback" class="button primary" type="button">Roll back once</button>
         </div>
       </section>
+      <section id="macros-panel" class="panel outcomes-panel" hidden>
+        <div class="panel-heading"><div><p class="eyebrow">MACROS</p><h2>Macro dependencies and use sites</h2></div></div>
+        <p class="small-note">Read-only viewer for macro dependencies and path-only use sites covering the shared root and the selected model: names, scopes, declared types, declaration and effective order, global overrides, self and forward reference hints, macro reference names, and use-site paths. Macro values, raw YAML, raw mapping keys, and resolved env values are not displayed. This is not an all-model impact analysis. Nothing is fetched until you explicitly load.</p>
+        <output id="macros-notice" class="notice" hidden></output>
+        <form id="macros-load-form" class="grant-form">
+          <h3>Request macro metadata</h3>
+          <label for="macros-target">Target ID</label><input id="macros-target" required autocomplete="off">
+          <label for="macros-model">Model ID</label><input id="macros-model" required autocomplete="off">
+          <button class="button primary" type="submit">Load macro metadata</button>
+        </form>
+        <div id="macros-result" hidden>
+          <span id="macros-meta" class="small-note"></span>
+          <div class="table-wrap"><table><thead><tr><th>Name</th><th>Scope</th><th>Type</th><th>Declaration order (scope)</th><th>Effective order</th><th>Overrides global</th><th>Self reference</th><th>Forward references</th><th>Env references</th><th>References</th></tr></thead><tbody id="macros-definitions"></tbody></table></div>
+          <p id="macros-empty" class="empty" hidden>No macro definitions declared for this target and model.</p>
+          <div id="macros-use-sites-section" hidden>
+            <h3>Use-site paths (shared root and selected model only)</h3>
+            <div class="table-wrap"><table><thead><tr><th>Macro</th><th>Scope</th><th>Path</th><th>References</th><th>Env references</th></tr></thead><tbody id="macros-use-sites"></tbody></table></div>
+            <p id="macros-use-sites-empty" class="empty" hidden>No use-site paths were returned for these definitions.</p>
+          </div>
+        </div>
+      </section>
       <footer>Catalog-read and named model-settings grants are explicit local approvals; pairing never grants them implicitly. Inference and path-service access remain separately scoped.</footer>
     </section>
   </main>

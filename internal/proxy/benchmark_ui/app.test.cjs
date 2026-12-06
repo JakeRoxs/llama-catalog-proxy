@@ -55,6 +55,22 @@ function createUI(publicReadOnly = false, fragmentHash = undefined, uiOptions = 
       if (url.endsWith("/jobs/current")) {
         return { ok: false, status: 404, json: async () => ({}) };
       }
+      if (url === "/admin/api/v1/session") {
+        if (uiOptions.sessionFailure) {
+          return { ok: false, status: uiOptions.sessionFailure, json: async () => ({}) };
+        }
+        return { ok: true, json: async () => uiOptions.session ?? { subject: "operator", roles: ["operate"], csrf_token: "csrf-token" } };
+      }
+      if (url === "/admin/api/v1/benchmark/jobs") {
+        if (uiOptions.benchmarkNetworkFailure) throw new Error("network disconnected");
+        if (uiOptions.benchmarkFailure) return { ok: false, status: uiOptions.benchmarkFailure, json: async () => ({}) };
+        return { ok: true, json: async () => ({ id: "job-0123456789abcdef0123456789abcdef" }) };
+      }
+      if (url.startsWith("/admin/api/v1/benchmark/jobs/") && url.endsWith("/cancel")) {
+        if (uiOptions.benchmarkNetworkFailure) throw new Error("network disconnected");
+        if (uiOptions.benchmarkFailure) return { ok: false, status: uiOptions.benchmarkFailure, json: async () => ({}) };
+        return { ok: true, json: async () => ({}) };
+      }
       if (url.endsWith("/catalog")) {
         if (uiOptions.catalogFailure) return { ok: false, status: 503, json: async () => ({}) };
         return { ok: true, json: async () => uiOptions.catalogFixture ?? catalogFixture };
@@ -69,6 +85,7 @@ function createUI(publicReadOnly = false, fragmentHash = undefined, uiOptions = 
     globalThis.displayComparison = displayComparison;
     globalThis.loadCatalog = loadCatalog;
     globalThis.getFragmentModel = () => fragmentModel;
+    globalThis.setJobForTest = (id) => { currentJob = id; };
     ${source}
   })()`, context, { filename: join(__dirname, "app.js") });
   return { context, content: document.getElementById("evidence-content"), requests, ready };
@@ -189,7 +206,171 @@ test("benchmark fragment is retained without requests and pre-selected only afte
   assert.equal(context.document.getElementById("model").value, "repo/model-a");
   assert.ok(!context.document.getElementById("consent").checked);
   assert.equal(requests.find((r) => r.url === "/benchmark/v1/jobs"), undefined);
+  assert.equal(requests.find((r) => r.url === "/admin/api/v1/benchmark/jobs"), undefined);
   assert.match(context.document.getElementById("message").textContent, /not readiness or effective activation/);
+});
+
+function fillRunForm(context, overrides = {}) {
+  const document = context.document;
+  document.getElementById("consent").checked = true;
+  document.getElementById("backend").value = overrides.backend ?? "backend-a";
+  document.getElementById("model").value = overrides.model ?? "repo/model-a";
+  document.getElementById("repetitions").value = "1";
+  document.getElementById("max-output").value = "64";
+  document.getElementById("temperature").value = "0";
+  document.getElementById("top-p").value = "1";
+  document.getElementById("time-budget").value = "300";
+  document.getElementById("token-budget").value = "4096";
+  document.getElementById("cache-state").value = "unknown";
+}
+
+async function submitRunForm(context) {
+  const submit = context.document.getElementById("run-form").listeners.find((l) => l.type === "submit").fn;
+  assert.ok(submit, "run-form submit handler registered");
+  await submit({ preventDefault() {} });
+}
+
+test("job start requires explicit consent and sends nothing without it", async () => {
+  const { context, requests, ready } = createUI();
+  await ready;
+  await unlock(context);
+  fillRunForm(context);
+  context.document.getElementById("consent").checked = false;
+  await submitRunForm(context);
+  assert.equal(requests.find((r) => r.url === "/admin/api/v1/benchmark/jobs"), undefined);
+  assert.equal(requests.find((r) => r.url === "/benchmark/v1/jobs"), undefined);
+  assert.equal(requests.find((r) => r.url === "/admin/api/v1/session"), undefined, "session is not fetched without consent");
+});
+
+test("unlock and page load never fetch the admin session", async () => {
+  const { context, requests, ready } = createUI();
+  await ready;
+  await unlock(context);
+  assert.equal(requests.filter((r) => r.url === "/admin/api/v1/session").length, 0, "no session fetch outside explicit mutation");
+  assert.equal(requests.filter((r) => r.url.startsWith("/admin/api/v1/benchmark")).length, 0);
+  assert.ok(context, "context available");
+});
+
+test("job start routes through the admin BFF with CSRF and never the bearer route", async () => {
+  const { context, requests, ready } = createUI();
+  await ready;
+  await unlock(context);
+  fillRunForm(context);
+  await submitRunForm(context);
+  const start = requests.find((r) => r.url === "/admin/api/v1/benchmark/jobs");
+  assert.ok(start, "start request sent to the admin BFF");
+  assert.equal(start.options.method, "POST");
+  assert.equal(start.options.headers.Authorization, undefined, "benchmark bearer never reaches the mutation");
+  assert.equal(start.options.headers["X-Llama-Catalog-CSRF"], "csrf-token");
+  assert.equal(start.options.headers["Content-Type"], "application/json");
+  assert.equal(start.options.credentials, "same-origin");
+  assert.equal(requests.find((r) => r.url === "/benchmark/v1/jobs"), undefined, "no direct token-protected mutation");
+  const sessionCalls = requests.filter((r) => r.url === "/admin/api/v1/session");
+  assert.equal(sessionCalls.length, 1);
+  assert.equal(sessionCalls[0].options.headers?.Authorization, undefined);
+});
+
+test("start fails closed when the admin session lacks the operate role", async () => {
+  const { context, requests, ready } = createUI(false, undefined, {
+    session: { subject: "viewer", roles: ["view"], csrf_token: "csrf-token" },
+  });
+  await ready;
+  await unlock(context);
+  fillRunForm(context);
+  await submitRunForm(context);
+  assert.equal(requests.find((r) => r.url === "/admin/api/v1/benchmark/jobs"), undefined, "no mutation without operate role");
+  assert.equal(requests.find((r) => r.url === "/benchmark/v1/jobs"), undefined, "no bearer fallback");
+  assert.match(context.document.getElementById("message").textContent, /operate role/);
+});
+
+test("start fails closed when the admin session has no CSRF token", async () => {
+  const { context, requests, ready } = createUI(false, undefined, {
+    session: { subject: "operator", roles: ["operate"], csrf_token: "" },
+  });
+  await ready;
+  await unlock(context);
+  fillRunForm(context);
+  await submitRunForm(context);
+  assert.equal(requests.find((r) => r.url === "/admin/api/v1/benchmark/jobs"), undefined);
+  assert.equal(requests.find((r) => r.url === "/benchmark/v1/jobs"), undefined, "no bearer fallback");
+  assert.match(context.document.getElementById("message").textContent, /no CSRF token/);
+});
+
+test("start fails closed when no authenticated admin session exists", async () => {
+  const { context, requests, ready } = createUI(false, undefined, { sessionFailure: 401 });
+  await ready;
+  await unlock(context);
+  fillRunForm(context);
+  await submitRunForm(context);
+  assert.equal(requests.find((r) => r.url === "/admin/api/v1/benchmark/jobs"), undefined);
+  assert.equal(requests.find((r) => r.url === "/benchmark/v1/jobs"), undefined);
+  assert.match(context.document.getElementById("message").textContent, /Admin sign-in is required/);
+});
+
+test("start server failure stops with an unknown outcome and no bearer fallback", async () => {
+  const { context, requests, ready } = createUI(false, undefined, { benchmarkFailure: 502 });
+  await ready;
+  await unlock(context);
+  fillRunForm(context);
+  await submitRunForm(context);
+  const bff = requests.filter((r) => r.url === "/admin/api/v1/benchmark/jobs");
+  assert.equal(bff.length, 1, "the mutation is attempted exactly once");
+  assert.equal(requests.find((r) => r.url === "/benchmark/v1/jobs"), undefined, "no bearer fallback after failure");
+  assert.match(context.document.getElementById("message").textContent, /outcome may be unknown/);
+});
+
+test("start rejection reports a known failure without an unknown-outcome warning", async () => {
+  const { context, requests, ready } = createUI(false, undefined, { benchmarkFailure: 403 });
+  await ready;
+  await unlock(context);
+  fillRunForm(context);
+  await submitRunForm(context);
+  assert.equal(requests.filter((r) => r.url === "/admin/api/v1/benchmark/jobs").length, 1);
+  assert.equal(requests.find((r) => r.url === "/benchmark/v1/jobs"), undefined, "no bearer fallback after rejection");
+  assert.doesNotMatch(context.document.getElementById("message").textContent, /outcome may be unknown/);
+});
+
+test("start network failure warns about uncertain outcome and never retries via bearer", async () => {
+  const { context, requests, ready } = createUI(false, undefined, { benchmarkNetworkFailure: true });
+  await ready;
+  await unlock(context);
+  fillRunForm(context);
+  await submitRunForm(context);
+  assert.equal(requests.filter((r) => r.url === "/admin/api/v1/benchmark/jobs").length, 1);
+  assert.equal(requests.find((r) => r.url === "/benchmark/v1/jobs"), undefined);
+  assert.match(context.document.getElementById("message").textContent, /outcome may be unknown/);
+});
+
+test("cancel posts the exact job ID through the BFF with CSRF and no body", async () => {
+  const { context, requests, ready } = createUI();
+  await ready;
+  await unlock(context);
+  const jobId = "job-0123456789abcdef0123456789abcdef";
+  context.setJobForTest(jobId);
+  const cancel = context.document.getElementById("cancel").listeners.find((l) => l.type === "click").fn;
+  assert.ok(cancel, "cancel handler registered");
+  await cancel();
+  const cancelRequest = requests.find((r) => r.url === `/admin/api/v1/benchmark/jobs/${encodeURIComponent(jobId)}/cancel`);
+  assert.ok(cancelRequest, "cancel sent through the admin BFF");
+  assert.equal(cancelRequest.options.method, "POST");
+  assert.equal(cancelRequest.options.body, undefined, "cancel carries no body");
+  assert.equal(cancelRequest.options.headers.Authorization, undefined);
+  assert.equal(cancelRequest.options.headers["X-Llama-Catalog-CSRF"], "csrf-token");
+  assert.equal(requests.find((r) => r.url.startsWith("/benchmark/v1/jobs/") && !r.url.endsWith("/current")), undefined, "no direct bearer cancel");
+  assert.match(context.document.getElementById("message").textContent, /Cancellation requested/);
+});
+
+test("cancel failure stops with an unknown-outcome notice and no fallback", async () => {
+  const { context, requests, ready } = createUI(false, undefined, { benchmarkFailure: 502 });
+  await ready;
+  await unlock(context);
+  const jobId = "job-0123456789abcdef0123456789abcdef";
+  context.setJobForTest(jobId);
+  const cancel = context.document.getElementById("cancel").listeners.find((l) => l.type === "click").fn;
+  await cancel();
+  assert.equal(requests.filter((r) => r.url === `/admin/api/v1/benchmark/jobs/${jobId}/cancel`).length, 1);
+  assert.equal(requests.find((r) => r.url.startsWith("/benchmark/v1/jobs/") && !r.url.endsWith("/current")), undefined);
+  assert.match(context.document.getElementById("message").textContent, /outcome may be unknown/);
 });
 
 test("fragment model absent from the cached catalog is explained, not silently selected", async () => {
@@ -200,6 +381,7 @@ test("fragment model absent from the cached catalog is explained, not silently s
   assert.ok(!context.document.getElementById("model").value);
   assert.match(context.document.getElementById("message").textContent, /not in the cached catalog/);
   assert.equal(requests.find((r) => r.url === "/benchmark/v1/jobs"), undefined);
+  assert.equal(requests.find((r) => r.url === "/admin/api/v1/benchmark/jobs"), undefined);
 });
 
 test("benchmark fragment ignores unknown keys and rejects malformed or duplicate model keys", async () => {
@@ -266,6 +448,7 @@ test("catalog discovery failure disables the form and reports the error", async 
   const submit = context.document.getElementById("run-form").listeners.find((l) => l.type === "submit").fn;
   await submit({ preventDefault() {} });
   assert.equal(requests.find((r) => r.url === "/benchmark/v1/jobs"), undefined, "no job is sent while discovery is unavailable");
+  assert.equal(requests.find((r) => r.url === "/admin/api/v1/benchmark/jobs"), undefined);
 });
 
 test("manual refresh re-fetches the cached catalog without starting anything", async () => {
@@ -284,6 +467,8 @@ test("manual refresh re-fetches the cached catalog without starting anything", a
   assert.equal(backend.value, "backend-a", "refresh preserves the selected backend when still present");
   assert.equal(model.value, "repo/model-b", "refresh preserves the selected model when still present");
   assert.equal(requests.find((r) => r.url === "/benchmark/v1/jobs"), undefined);
+  assert.equal(requests.find((r) => r.url === "/admin/api/v1/benchmark/jobs"), undefined);
+  assert.equal(requests.find((r) => r.url === "/admin/api/v1/session"), undefined, "refresh never fetches the admin session");
   assert.match(context.document.getElementById("message").textContent, /Cached catalog refreshed/);
 });
 
@@ -329,8 +514,12 @@ test("standard mode is the default and is sent in the job request without retrie
   const submit = form.listeners.find((l) => l.type === "submit")?.fn;
   assert.ok(submit, "run-form submit handler registered");
   await submit({ preventDefault() {} });
-  const jobRequest = requests.find((r) => r.url === "/benchmark/v1/jobs");
-  assert.ok(jobRequest, "job request sent");
+  const jobRequest = requests.find((r) => r.url === "/admin/api/v1/benchmark/jobs");
+  assert.ok(jobRequest, "job request sent through the admin BFF");
+  assert.equal(requests.find((r) => r.url === "/benchmark/v1/jobs"), undefined, "no direct bearer mutation route");
+  assert.equal(jobRequest.options.headers.Authorization, undefined);
+  assert.equal(jobRequest.options.headers["X-Llama-Catalog-CSRF"], "csrf-token");
+  assert.equal(jobRequest.options.credentials, "same-origin");
   const body = JSON.parse(jobRequest.options.body);
   assert.equal(body.workload_mode, "standard");
   assert.equal(body.prompt_target_tokens, undefined);
@@ -363,8 +552,11 @@ test("retrieval mode sends explicit bounded controls", async () => {
   const submit = form.listeners.find((l) => l.type === "submit")?.fn;
   assert.ok(submit, "run-form submit handler registered");
   await submit({ preventDefault() {} });
-  const jobRequest = requests.find((r) => r.url === "/benchmark/v1/jobs");
-  assert.ok(jobRequest, "job request sent");
+  const jobRequest = requests.find((r) => r.url === "/admin/api/v1/benchmark/jobs");
+  assert.ok(jobRequest, "job request sent through the admin BFF");
+  assert.equal(requests.find((r) => r.url === "/benchmark/v1/jobs"), undefined);
+  assert.equal(jobRequest.options.headers.Authorization, undefined);
+  assert.equal(jobRequest.options.headers["X-Llama-Catalog-CSRF"], "csrf-token");
   const body = JSON.parse(jobRequest.options.body);
   assert.equal(body.workload_mode, "retrieval");
   assert.equal(body.prompt_target_tokens, 8192);
@@ -397,6 +589,7 @@ test("retrieval mode rejects out-of-bounds controls without sending a job", asyn
   const submit = form.listeners.find((l) => l.type === "submit")?.fn;
   await submit({ preventDefault() {} });
   assert.equal(requests.find((r) => r.url === "/benchmark/v1/jobs"), undefined);
+  assert.equal(requests.find((r) => r.url === "/admin/api/v1/benchmark/jobs"), undefined);
   assert.match(document.getElementById("message").textContent, /256 and 32768/);
 });
 

@@ -43,6 +43,17 @@ func ReadSettingsTarget(directory, filename, targetID, modelID string) (Settings
 	return ReadSettingsDocument(targetID, modelID, data)
 }
 
+// ReadMacroMetadataTarget reads an explicitly configured target without
+// modifying it and returns the metadata-only macro snapshot. The target
+// identifier is a caller-provided identity, never a client path.
+func ReadMacroMetadataTarget(directory, filename, targetID, modelID string) (MacroMetadataSnapshot, error) {
+	data, err := readTarget(directory, filename)
+	if err != nil {
+		return MacroMetadataSnapshot{}, err
+	}
+	return ReadMacroMetadataDocument(targetID, modelID, data)
+}
+
 func readTarget(directory, filename string) ([]byte, error) {
 	if !validTargetPath(directory, filename) {
 		return nil, errors.New("invalid configured management target")

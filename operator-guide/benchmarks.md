@@ -85,9 +85,12 @@ untrusted plaintext connection; do not rely on forwarded headers as proof of TLS
 token must differ from diagnostics, management, peer, and backend credentials. The UI keeps it
 only in page memory, not browser storage or URLs. The UI assets contain no credentials; the API
 requires the dedicated bearer token by default. Setting `benchmark.public_read_only: true`
-exposes the saved-run summary listing (`GET /benchmark/v1/runs`) without authentication; run
-details, job actions, and comparisons still require the token. Leave it off unless those summaries
-are safe to share. Changes to benchmark configuration or its diagnostics key,
+exposes only the saved-run summary listing (`GET /benchmark/v1/runs`) without authentication;
+other API reads and direct API job actions require the token. Browser UI start/cancel always use
+the OIDC BFF described below and fail closed unless `management_ui` is configured; there is no
+token-based UI fallback. Report details, catalog, status, and comparisons still use the benchmark
+token. Leave public summaries off unless they are safe to share. Changes to benchmark configuration
+or its diagnostics key,
 including disablement and token rotation, require a proxy restart.
 
 Opening or unlocking the UI does not start inference. The backend and model selectors are populated
@@ -111,6 +114,23 @@ model IDs; no readiness guarantee), `POST /benchmark/v1/jobs`, `GET /benchmark/v
 Comparisons preserve missing sample counts and label unsupported evidence. Catalog discovery does
 not explicitly load models or change proxy configuration. If model
 readiness changes after preflight, an inference request may nevertheless cause backend-side loading.
+
+The browser UI controls benchmark jobs through a separate same-origin OIDC BFF instead of sending
+the benchmark bearer for mutations. This requires `management_ui` OIDC to be configured:
+`POST /admin/api/v1/benchmark/jobs` (start) and `POST /admin/api/v1/benchmark/jobs/{id}/cancel`
+(cancel) require an admin session holding the `operate` role plus a valid CSRF token and
+same-origin check. The proxy injects the benchmark bearer server-side into the in-process call; in
+these mutation requests the bearer never appears in browser-visible request or response data, and
+every other BFF subpath is rejected. Role and CSRF denials are audited when an audit store is
+configured; successful starts and cancellations are not audited, so job status and the report
+directory remain the record of outcome. Without an admin session or `operate` role these UI actions
+fail closed.
+Reads are unaffected: catalog discovery, current job status, saved history, report inspection,
+and comparisons still use the token-gated `/benchmark/v1` API (or the `public_read_only`
+summary listing), and direct API clients keep using the benchmark bearer for all protected
+endpoints, including `POST /benchmark/v1/jobs`. Either mutation path requires the same explicit
+operator consent:
+the operator reviews the workload, acknowledges possible interference, and starts the run.
 
 The UI defaults to the unchanged **Standard** workload suite. **Retrieval** is a separate,
 user-selected mode that generates deterministic synthetic archives with a selected corpus style,

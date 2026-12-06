@@ -1222,3 +1222,195 @@ test("ingestion catalog check is framed as a post-apply point-in-time observatio
   assert.match(elements.get("ingestion-notice").textContent, /Post-apply catalog exposure checked.*point-in-time/);
   assert.match(textOf(elements.get("ingestion-catalog-state")), /listed_when_checked/);
 });
+
+// Macro viewer test harness: reuses the strict ingestion route table so any
+// unexpected request throws. Dependency metadata responses may carry a stray
+// "value" field to prove the UI never renders macro values.
+const macroRoute = "/admin/api/v1/management/settings/macros";
+
+const macroSession = { subject: "operator", roles: ["view", "configure_models"], csrf_token: "csrf-macro" };
+
+function macroDefinitionsResponse(targetID, modelID) {
+  return {
+    target_id: targetID, model_id: modelID, revision: "1".repeat(64), coverage: "dependencies_and_use_sites",
+    definitions: [
+      { name: "MODEL_DIR", scope: "global", type: "string", order: 0, effective_order: 0, overrides_global: false, self_reference: false, forward_references: [], env_references: ["HF_TOKEN"], references: [],
+        use_sites: [{ scope: "global", path: "cmd[0].args[1]", references: [], env_references: [] }] },
+      { name: "CTX", scope: "model", type: "number", order: 1, effective_order: 0, overrides_global: true, self_reference: true, forward_references: ["<img src=x onerror=alert(1)>"], references: ["MODEL_DIR"],
+        use_sites: [{ scope: "model", path: "metadata.note", references: ["MODEL_DIR"], env_references: ["HF_TOKEN"] }] },
+    ],
+  };
+}
+
+async function loadMacroMetadata(session, routes) {
+  const calls = [];
+  const fetchImpl = ingestionFetch(calls, session, routes);
+  const dashboard = await createDashboard(fetchImpl);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => setImmediate(resolve));
+  const elements = dashboard.elements;
+  elements.set("macros-target", new Element("input"));
+  elements.set("macros-model", new Element("input"));
+  elements.get("macros-target").value = "target-a";
+  elements.get("macros-model").value = "repo/model-a";
+  await elements.get("macros-load-form").listeners.submit({ preventDefault() {} });
+  return { calls, elements };
+}
+
+test("macro panel is gated on configure_models and never loads automatically", async () => {
+  const routes = { [macroRoute]: { status: 200, body: macroDefinitionsResponse("target-a", "repo/model-a") } };
+  const viewerRoutes = { ...routes };
+  const viewerCalls = [];
+  const viewerUI = await createDashboard(ingestionFetch(viewerCalls, { subject: "viewer", roles: ["view"], csrf_token: "csrf" }, viewerRoutes));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(viewerUI.elements.get("macros-panel").hidden, true);
+  assert.equal(viewerCalls.filter((call) => call.url === macroRoute).length, 0, "a view-only user sends no macro requests");
+  const modelsCalls = [];
+  const modelsUI = await createDashboard(ingestionFetch(modelsCalls, macroSession, routes));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(modelsUI.elements.get("macros-panel").hidden, false);
+  assert.equal(modelsCalls.filter((call) => call.url === macroRoute).length, 0, "loading the dashboard sends no macro requests");
+  // Missing target/model fails closed with no request.
+  modelsUI.elements.set("macros-target", new Element("input"));
+  modelsUI.elements.set("macros-model", new Element("input"));
+  await modelsUI.elements.get("macros-load-form").listeners.submit({ preventDefault() {} });
+  assert.equal(modelsCalls.filter((call) => call.url === macroRoute).length, 0, "an empty request fails closed");
+  assert.match(modelsUI.elements.get("macros-notice").textContent, /target ID and model ID are required/i);
+});
+
+test("macro viewer posts through CSRF-protected pairingRequest and renders dependency metadata", async () => {
+  const { calls, elements } = await loadMacroMetadata(macroSession, { [macroRoute]: { status: 200, body: macroDefinitionsResponse("target-a", "repo/model-a") } });
+  const macroCall = calls.find((call) => call.url === macroRoute);
+  assert.ok(macroCall, "an explicit load sends exactly one request");
+  assert.equal(macroCall.options.method, "POST");
+  assert.equal(macroCall.options.headers["X-Llama-Catalog-CSRF"], "csrf-macro");
+  assert.deepEqual(JSON.parse(macroCall.options.body), { target_id: "target-a", model_id: "repo/model-a" });
+  assert.equal(calls.filter((call) => call.url === macroRoute).length, 1);
+  assert.equal(elements.get("macros-result").hidden, false);
+  const rows = elements.get("macros-definitions");
+  assert.equal(rows.children.length, 2);
+  const text = textOf(rows);
+  assert.match(text, /MODEL_DIR/);
+  assert.match(text, /CTX/);
+  assert.match(text, /overrides_global|yes/);
+  // New dependency columns render: effective order, self-reference, forward refs.
+  assert.match(text, /yes/);
+  assert.match(text, /<img src=x onerror=alert\(1\)>/, "forward references render as inert text");
+  // Declaration-level env reference NAMES render as inert text; values never do.
+  assert.match(text, /HF_TOKEN/, "declaration env reference names render");
+  // Path-only use-site section renders scopes, paths, and env reference names.
+  const useSites = elements.get("macros-use-sites");
+  assert.equal(elements.get("macros-use-sites-section").hidden, false);
+  assert.equal(useSites.children.length, 2);
+  const useSiteText = textOf(useSites);
+  assert.match(useSiteText, /cmd\[0\]\.args\[1\]/);
+  assert.match(useSiteText, /metadata\.note/);
+  assert.match(useSiteText, /HF_TOKEN/, "env reference names render when returned");
+  assert.equal(elements.get("macros-use-sites-empty").hidden, true);
+  const walk = (node) => {
+    assert.equal(node.innerHTML, undefined, "no innerHTML is ever set for macro results");
+    for (const child of node.children) walk(child);
+  };
+  walk(rows);
+  walk(useSites);
+  assert.match(textOf(elements.get("macros-meta")), /coverage: dependencies and use sites/);
+  assert.match(textOf(elements.get("macros-meta")), /shared root and selected model only.*not an all-model impact/i);
+  assert.match(textOf(elements.get("macros-meta")), /Values, raw YAML, raw mapping keys, and resolved env values are not shown/);
+  assert.match(textOf(elements.get("macros-notice")), /metadata only/);
+});
+
+test("macro viewer never renders stray value fields, missing refs, or malformed data", async () => {
+  // A stray value field in the response must never be rendered anywhere,
+  // including inside an env reference name slot.
+  const strayBody = {
+    target_id: "target-a", model_id: "repo/model-a", revision: "1".repeat(64), coverage: "dependencies_and_use_sites",
+    definitions: [{
+      name: "SECRET", scope: "global", type: "string", order: 0, effective_order: 0,
+      overrides_global: false, self_reference: false, references: [], value: "super-secret-value",
+      env_references: ["HF_TOKEN", "super-secret-value"],
+      use_sites: [{ scope: "global", path: "cmd[0]", references: [], env_references: [], value: "super-secret-value" }],
+    }],
+  };
+  const stray = await loadMacroMetadata(macroSession, { [macroRoute]: { status: 200, body: strayBody } });
+  const allText = textOf(stray.elements.get("macros-result")) + textOf(stray.elements.get("macros-notice")) + textOf(stray.elements.get("macros-meta"));
+  assert.ok(!allText.includes("super-secret-value"), "no macro value is rendered anywhere");
+  assert.match(textOf(stray.elements.get("macros-definitions")), /HF_TOKEN/, "valid env reference names still render alongside the hidden value");
+  // Malformed entries: non-array refs fail closed to "unknown", non-string
+  // entries are dropped, malformed use-site entries are skipped.
+  const malformedBody = {
+    target_id: "target-a", model_id: "repo/model-a", revision: "2".repeat(64), coverage: "dependencies_and_use_sites",
+    definitions: [
+      { name: "A", scope: "global", type: "string", order: 0, effective_order: 0, overrides_global: false, forward_references: "not-an-array", references: 42, use_sites: "not-an-array" },
+      { name: "B", scope: "model", type: "number", order: 1, effective_order: 1, overrides_global: false, references: ["ok", 7, null], use_sites: [null, { scope: "model", path: 99, references: [], env_references: "bad" }] },
+      null,
+    ],
+  };
+  const malformed = await loadMacroMetadata(macroSession, { [macroRoute]: { status: 200, body: malformedBody } });
+  const rows = malformed.elements.get("macros-definitions");
+  assert.equal(rows.children.length, 2, "null definitions are skipped");
+  const malformedText = textOf(rows);
+  assert.match(malformedText, /unknown/);
+  assert.ok(!malformedText.includes("bad"), "malformed env reference strings never render");
+  const malformedSites = malformed.elements.get("macros-use-sites");
+  assert.equal(malformedSites.children.length, 1, "malformed use-site entries are skipped");
+  assert.match(textOf(malformedSites), /unknown/, "malformed path/scope fail closed to unknown");
+});
+
+test("macro viewer marks a shadowed global override as not effective, not unknown", async () => {
+  // Global CTX is a real declaration but is replaced by the model-local
+  // override for the selected model: its effective diagnostics are omitted by
+  // the API. The UI must distinguish "overridden by model"/"not effective"
+  // from "unknown" (reserved for missing/malformed metadata) and never render
+  // values.
+  const body = {
+    target_id: "target-a", model_id: "repo/model-a", revision: "3".repeat(64), coverage: "dependencies_and_use_sites",
+    definitions: [
+      { name: "CTX", scope: "global", type: "number", order: 0, overrides_global: false, references: ["BASE"], env_references: [], use_sites: [{ scope: "global", path: "cmd[0]", references: ["BASE"], env_references: [] }] },
+      { name: "BASE", scope: "global", type: "string", order: 1, effective_order: 0, overrides_global: false, references: [], use_sites: [] },
+      { name: "CTX", scope: "model", type: "number", order: 1, effective_order: 1, overrides_global: true, self_reference: false, references: ["BASE"], value: "shadowed-secret", use_sites: [{ scope: "model", path: "cmd[0]", references: ["BASE"], env_references: [] }] },
+    ],
+  };
+  const { elements } = await loadMacroMetadata(macroSession, { [macroRoute]: { status: 200, body } });
+  const rows = elements.get("macros-definitions");
+  assert.equal(rows.children.length, 3);
+  const shadowedRow = textOf(rows.children[0]);
+  const overrideRow = textOf(rows.children[2]);
+  assert.match(shadowedRow, /CTX/);
+  assert.match(shadowedRow, /global/);
+  // Column-precise assertions: effective order / self / forward are clearly
+  // marked as overridden, while honest "unknown" stays available for the
+  // metadata the API actually omits (e.g. env references).
+  const shadowCells = rows.children[0].children.map((cell) => cell.textContent);
+  assert.equal(shadowCells[4], "overridden by model");
+  assert.equal(shadowCells[6], "not effective");
+  assert.equal(shadowCells[7], "not effective");
+  assert.ok(!shadowCells.includes("unknown"), "overridden diagnostics never degrade to unknown");
+  assert.ok(!shadowedRow.includes("shadowed-secret"), "no macro value renders on any row");
+  // The effective model row keeps its real effective order and self hint.
+  assert.match(overrideRow, /overrides|yes/);
+  assert.ok(!overrideRow.includes("overridden by model"), "the effective row is not labeled shadowed");
+  assert.ok(!overrideRow.includes("shadowed-secret"));
+  // Non-shadowed global rows still render unknown diagnostics honestly.
+  assert.match(textOf(rows.children[1]), /unknown/, "missing effective_order on a non-shadowed row stays unknown");
+  const walk = (node) => {
+    assert.equal(node.innerHTML, undefined, "no innerHTML is ever set for macro results");
+    for (const child of node.children) walk(child);
+  };
+  walk(rows);
+});
+
+test("macro viewer handles empty results and failures without breaking the panel", async () => {
+  const emptyRoutes = { [macroRoute]: { status: 200, body: { target_id: "target-a", model_id: "repo/model-a", revision: "2".repeat(64), coverage: "dependencies_and_use_sites", definitions: [] } } };
+  const empty = await loadMacroMetadata(macroSession, emptyRoutes);
+  assert.equal(empty.elements.get("macros-empty").hidden, false, "an empty result set states so explicitly");
+  assert.equal(empty.elements.get("macros-definitions").children.length, 0);
+  assert.equal(empty.elements.get("macros-use-sites-section").hidden, true, "no use-site section for an empty result");
+  assert.match(empty.elements.get("macros-notice").textContent, /0 macro definition\(s\) loaded/);
+  const fail = await loadMacroMetadata(macroSession, { [macroRoute]: { status: 403, body: { error: "denied" } } });
+  assert.match(fail.elements.get("macros-notice").textContent, /unavailable/i);
+  assert.equal(fail.elements.get("macros-result").hidden, true, "a failed load leaves no stale results visible");
+  assert.equal(fail.elements.get("macros-definitions").children.length, 0);
+  assert.equal(fail.elements.get("macros-use-sites-section").hidden, true, "a failed load clears stale use-sites");
+});

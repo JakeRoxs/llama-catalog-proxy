@@ -39,6 +39,69 @@ async function api(path, options = {}) {
   return response.json();
 }
 
+// Admin-session BFF for explicit job mutations only (start, cancel). Reads
+// (catalog, history, status) stay on the token-protected /benchmark/v1 helper
+// above. The benchmark bearer is injected server-side by the BFF and must
+// never appear in these requests; authentication rides on the same-origin
+// OIDC session cookie plus the per-session CSRF token.
+async function loadAdminOperateSession() {
+  const response = await fetch("/admin/api/v1/session", {
+    credentials: "same-origin",
+    cache: "no-store",
+    redirect: "error",
+  });
+  if (!response.ok) {
+    const error = new Error(response.status === 401
+      ? "Admin sign-in is required to control benchmark jobs."
+      : `Admin session check failed (${response.status}).`);
+    error.status = response.status;
+    throw error;
+  }
+  const session = await response.json();
+  const roles = Array.isArray(session.roles) ? session.roles : [];
+  if (!roles.includes("operate")) {
+    const error = new Error("An admin session with the operate role is required to control benchmark jobs.");
+    error.status = 403;
+    throw error;
+  }
+  if (typeof session.csrf_token !== "string" || !session.csrf_token) {
+    const error = new Error("The admin session has no CSRF token; sign in again before controlling benchmark jobs.");
+    error.status = 403;
+    throw error;
+  }
+  return session;
+}
+
+async function adminBenchmarkRequest(path, body) {
+  const session = await loadAdminOperateSession();
+  const headers = { "X-Llama-Catalog-CSRF": session.csrf_token };
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  let response;
+  try {
+    response = await fetch(`/admin/api/v1/benchmark${path}`, {
+      method: "POST",
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      credentials: "same-origin",
+      cache: "no-store",
+      redirect: "error",
+    });
+  } catch (error) {
+    // A transport failure can happen after the server accepted the request.
+    error.sent = true;
+    throw error;
+  }
+  if (!response.ok) {
+    const error = new Error(`Benchmark control request failed (${response.status}).`);
+    error.status = response.status;
+    // Explicit client/auth/validation errors mean the BFF rejected the
+    // operation; server failures may have occurred after it was accepted.
+    error.sent = response.status >= 500;
+    throw error;
+  }
+  return response.json();
+}
+
 function cell(row, value) {
   const td = document.createElement("td");
   td.textContent = value == null ? "unknown" : String(value);
@@ -605,26 +668,30 @@ byId("run-form").addEventListener("submit", async (event) => {
       body.corpus_style = corpus;
       body.seed = seed;
     }
-    const job = await api("/jobs", { method: "POST", body });
+    const job = await adminBenchmarkRequest("/jobs", body);
     currentJob = job.id;
     byId("consent").checked = false;
     message("Run accepted. Readiness is checked before any inference request.");
     await refreshJob();
   } catch (error) {
     syncStartAvailability();
-    message(error.status === undefined
-      ? error.message
-      : `${error.message} The outcome may be unknown; refresh job status before considering a retry.`);
+    message(error.sent
+      ? `${error.message} The outcome may be unknown; refresh job status before considering a retry.`
+      : error.message);
   }
 });
 
 byId("cancel").addEventListener("click", async () => {
   if (!currentJob) return;
   try {
-    await api(`/jobs/${encodeURIComponent(currentJob)}/cancel`, { method: "POST" });
+    await adminBenchmarkRequest(`/jobs/${encodeURIComponent(currentJob)}/cancel`);
     message("Cancellation requested. A partial report may be saved.");
     await refreshJob();
-  } catch (error) { message(error.message); }
+  } catch (error) {
+    message(error.sent
+      ? `${error.message} The outcome may be unknown; refresh job status before retrying.`
+      : error.message);
+  }
 });
 
 byId("refresh").addEventListener("click", () => refreshRuns().catch((error) => message(error.message)));

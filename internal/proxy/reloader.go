@@ -423,6 +423,10 @@ func (r *Reloader) serveAdminRoute(writer http.ResponseWriter, request *http.Req
 		r.serveAdminPairing(writer, request)
 		return true
 	}
+	if request.URL.Path == adminBenchmarkPath || strings.HasPrefix(request.URL.Path, adminBenchmarkPath+"/") {
+		r.serveAdminBenchmark(writer, request)
+		return true
+	}
 	r.adminAuth.ServeHTTP(writer, request)
 	return true
 }

@@ -279,6 +279,7 @@ function loadRemoteSettings(roles) {
   panel.hidden = !roles.includes("configure_models");
   loadAB(roles);
   loadIngestion(roles);
+  loadMacros(roles);
 }
 
 function loadAB(roles) {
@@ -1057,6 +1058,149 @@ async function rollbackIngestion() {
   }
 }
 
+// The macro viewer is read-only and renders dependency metadata plus a
+// path-only use-site list. It is hidden by default, shown only for the
+// configure_models role, and never fetches on page load: the single request
+// fires only on an explicit user-clicked load. All response fields render
+// through textContent; macro values, raw YAML, raw mapping keys, and resolved
+// env values are never displayed, and coverage never implies all-model impact.
+function loadMacros(roles) {
+  byId("macros-panel").hidden = !roles.includes("configure_models");
+}
+
+function macroNotice(message, isError = false) {
+  setNoticeState("macros-notice", message, isError);
+}
+
+async function loadMacroDefinitions(event) {
+  event.preventDefault();
+  const targetID = byId("macros-target").value.trim();
+  const modelID = byId("macros-model").value.trim();
+  byId("macros-result").hidden = true;
+  byId("macros-use-sites-section").hidden = true;
+  byId("macros-use-sites").replaceChildren();
+  byId("macros-use-sites-empty").hidden = true;
+  byId("macros-definitions").replaceChildren();
+  byId("macros-empty").hidden = true;
+  byId("macros-meta").textContent = "";
+  if (!targetID || !modelID) {
+    macroNotice("Both target ID and model ID are required.", true);
+    return;
+  }
+  let result;
+  try {
+    result = await pairingRequest("/admin/api/v1/management/settings/macros", "POST", { target_id: targetID, model_id: modelID });
+  } catch {
+    macroNotice("Macro metadata is unavailable for this target and model. Nothing was changed.", true);
+    return;
+  }
+  renderMacroDefinitions(result);
+}
+
+function macroCoverageLabel(coverage) {
+  if (coverage === "dependencies_and_use_sites") return "coverage: dependencies and use sites";
+  if (coverage === "definitions_only") return "coverage: definitions only";
+  return "coverage unknown";
+}
+
+// macroNameList renders an array of reference names as inert text. Non-array
+// input fails closed to "unknown"; empty arrays render as "none". Non-string
+// entries are dropped so hostile values can never widen the listing.
+function macroNameList(list) {
+  if (!Array.isArray(list)) return "unknown";
+  const names = list.filter((entry) => typeof entry === "string").map(String);
+  return names.length > 0 ? names.join(", ") : "none";
+}
+
+// macroOverrideNames collects names of model-scope definitions that carry
+// overrides_global === true. A same-name global row is a real declaration but
+// not effective for the selected model; its effective/self/forward diagnostics
+// render as "overridden by model"/"not effective" instead of "unknown", which
+// is reserved for missing or malformed metadata.
+function macroOverrideNames(definitions) {
+  const names = new Set();
+  for (const definition of definitions) {
+    if (!definition || typeof definition !== "object") continue;
+    if (definition.scope === "model" && definition.overrides_global === true && typeof definition.name === "string") names.add(definition.name);
+  }
+  return names;
+}
+
+function renderMacroDefinitions(result) {
+  const definitions = Array.isArray(result.definitions) ? result.definitions : [];
+  const fullCoverage = result.coverage === "dependencies_and_use_sites";
+  const coverage = macroCoverageLabel(result.coverage);
+  byId("macros-meta").textContent = `Target ${result.target_id || "unknown"} · Model ${result.model_id || "unknown"} · Revision ${result.revision || "unknown"} · ${coverage}. Coverage covers the shared root and selected model only, not an all-model impact analysis. Values, raw YAML, raw mapping keys, and resolved env values are not shown.`;
+  byId("macros-result").hidden = false;
+  byId("macros-empty").hidden = definitions.length !== 0;
+  const overrideNames = macroOverrideNames(definitions);
+  const rows = byId("macros-definitions");
+  rows.replaceChildren();
+  for (const definition of definitions) {
+    if (!definition || typeof definition !== "object") continue;
+    const shadowed = typeof definition.name === "string" && definition.scope === "global" && overrideNames.has(definition.name);
+    const row = document.createElement("tr");
+    const selfHint = shadowed ? "not effective" : typeof definition.self_reference === "boolean" ? (definition.self_reference ? "yes" : "no") : "unknown";
+    const forward = shadowed ? "not effective" : macroNameList(definition.forward_references);
+    const cells = [
+      typeof definition.name === "string" ? definition.name : "unknown",
+      typeof definition.scope === "string" ? definition.scope : "unknown",
+      typeof definition.type === "string" ? definition.type : "unknown",
+      typeof definition.order === "number" ? String(definition.order) : "unknown",
+      shadowed ? "overridden by model" : typeof definition.effective_order === "number" ? String(definition.effective_order) : "unknown",
+      definition.overrides_global === undefined ? "unknown" : definition.overrides_global ? "yes" : "no",
+      selfHint,
+      forward,
+      macroNameList(definition.env_references),
+      macroNameList(definition.references),
+    ];
+    for (const value of cells) {
+      const cell = document.createElement("td");
+      cell.textContent = value;
+      row.append(cell);
+    }
+    rows.append(row);
+  }
+  renderMacroUseSites(definitions, fullCoverage);
+  macroNotice(`${definitions.length} macro definition(s) loaded. Read-only; metadata only.`, false);
+}
+
+// renderMacroUseSites lists path-only use sites per macro. The section appears
+// only when the API reports dependencies_and_use_sites coverage; env reference
+// names are shown only when the API actually returns them.
+function renderMacroUseSites(definitions, fullCoverage) {
+  const section = byId("macros-use-sites-section");
+  section.hidden = !fullCoverage || definitions.length === 0;
+  if (section.hidden) return;
+  const rows = byId("macros-use-sites");
+  rows.replaceChildren();
+  let siteCount = 0;
+  for (const definition of definitions) {
+    if (!definition || typeof definition !== "object") continue;
+    const useSites = Array.isArray(definition.use_sites) ? definition.use_sites : [];
+    for (const site of useSites) {
+      if (!site || typeof site !== "object") continue;
+      const envNames = macroNameList(site.env_references);
+      const row = document.createElement("tr");
+      const cells = [
+        typeof definition.name === "string" ? definition.name : "unknown",
+        typeof site.scope === "string" ? site.scope : "unknown",
+        typeof site.path === "string" ? site.path : "unknown",
+        macroNameList(site.references),
+        envNames,
+      ];
+      for (const value of cells) {
+        const cell = document.createElement("td");
+        cell.textContent = value;
+        row.append(cell);
+      }
+      rows.append(row);
+      siteCount += 1;
+    }
+  }
+  byId("macros-use-sites-empty").hidden = siteCount !== 0;
+}
+
 function remoteSettingsNotice(message, isError = false) {
   setNoticeState("remote-settings-notice", message, isError);
 }
@@ -1717,4 +1861,5 @@ byId("ingestion-verify-proposal").addEventListener("click", verifyIngestionPropo
 byId("ingestion-check-catalog").addEventListener("click", checkIngestionCatalog);
 byId("ingestion-apply").addEventListener("click", applyIngestionProposal);
 byId("ingestion-rollback").addEventListener("click", rollbackIngestion);
+byId("macros-load-form").addEventListener("submit", loadMacroDefinitions);
 await refreshDashboard();
