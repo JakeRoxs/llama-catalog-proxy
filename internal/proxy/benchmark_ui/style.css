@@ -34,6 +34,11 @@ button:disabled { opacity: .4; cursor: not-allowed; }
 .inline { display: flex; gap: .5rem; }
 .retrieval-controls { border-top: 1px solid var(--line); padding-top: 1.25rem; margin-top: 1.25rem; }
 .retrieval-note { color: var(--muted); font-size: .85rem; line-height: 1.5; margin: 0 0 1rem; }
+.small-note { color: var(--muted); font-size: .8rem; line-height: 1.5; }
+.field-note { min-height: 1.2rem; }
+.catalog-refresh { display: flex; align-items: center; gap: .75rem; flex-wrap: wrap; margin: .75rem 0 0; }
+button.quiet { background: transparent; border-color: var(--line); color: var(--muted); font-size: .85rem; padding: .5rem .8rem; }
+button.quiet:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
 .consent { display: flex; gap: .75rem; align-items: start; font: .85rem/1.5 system-ui, sans-serif; text-transform: none; color: #e6e9df; margin: 1.5rem 0; }
 .consent input { margin-top: .3rem; accent-color: var(--accent); }
 .status-value { color: var(--accent) !important; font: 1.2rem monospace; margin-bottom: .5rem; }

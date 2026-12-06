@@ -138,6 +138,50 @@ func TestBenchmarkAPIConsentAndCancellation(t *testing.T) {
 	assertBenchmarkConfigRestartRequired(t, fixture)
 }
 
+func TestBenchmarkCatalogDiscovery(t *testing.T) {
+	fixture := newBenchmarkAPIFixture(t)
+	response := fixture.request(http.MethodGet, "/benchmark/v1/catalog", fixture.token, "https://proxy.test", "")
+	if response.Code != http.StatusOK {
+		t.Fatalf("catalog discovery = %d %s", response.Code, response.Body.String())
+	}
+	body := response.Body.String()
+	for _, want := range []string{`"backend_id":"local"`, `"prefix":""`, `"public_id":"m"`, `"fetched_at":"20`} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("catalog response missing %s: %s", want, body)
+		}
+	}
+	if strings.Contains(body, "short") || strings.Contains(body, "aliases") || strings.Contains(body, "meta") {
+		t.Fatalf("catalog response leaked metadata or aliases: %s", body)
+	}
+	if fixture.calls.Load() != 0 {
+		t.Fatal("catalog discovery contacted the backend")
+	}
+	// The dedicated benchmark token is required; public read-only mode does
+	// not whitelist the catalog route.
+	if got := fixture.request(http.MethodGet, "/benchmark/v1/catalog", "", "", ""); got.Code != http.StatusUnauthorized {
+		t.Fatalf("public read-only catalog = %d", got.Code)
+	}
+	if got := fixture.request(http.MethodGet, "/benchmark/v1/catalog?x=1", fixture.token, "https://proxy.test", ""); got.Code != http.StatusForbidden {
+		t.Fatalf("query catalog = %d", got.Code)
+	}
+	if got := fixture.request(http.MethodGet, "/benchmark/v1/catalog", fixture.token, "https://other.example", ""); got.Code != http.StatusForbidden {
+		t.Fatalf("cross-origin catalog = %d", got.Code)
+	}
+	if fixture.calls.Load() != 0 {
+		t.Fatal("rejected catalog requests contacted the backend")
+	}
+}
+
+func TestBenchmarkCatalogUnavailableFailsClosed(t *testing.T) {
+	reloader := &Reloader{logger: discardLogger()}
+	request := httptest.NewRequest(http.MethodGet, "/benchmark/v1/catalog", nil)
+	response := httptest.NewRecorder()
+	reloader.serveBenchmarkCatalog(response, request)
+	if response.Code != http.StatusServiceUnavailable {
+		t.Fatalf("unavailable catalog = %d %s", response.Code, response.Body.String())
+	}
+}
+
 func TestDecodeBenchmarkJobRequestWorkloadModes(t *testing.T) {
 	decode := func(body string) (benchmark.RunOptions, error) {
 		req := httptest.NewRequest(http.MethodPost, "/benchmark/v1/jobs", strings.NewReader(body))

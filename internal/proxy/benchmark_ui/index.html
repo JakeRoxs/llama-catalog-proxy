@@ -27,11 +27,14 @@
         <article class="panel" id="run-panel">
           <div class="panel-title"><span>02</span><div><p class="eyebrow">CONTROLLED RUN</p><h3>Configure a benchmark</h3></div></div>
           <p>Use a public model ID uniquely observed ready on the selected backend. Standard is the default and unchanged; retrieval is a bounded synthetic workload with explicit, deterministic settings.</p>
+          <p id="catalog-note" class="small-note" aria-live="polite"></p>
+          <div class="catalog-refresh"><button type="button" id="refresh-catalog" class="quiet">Refresh cached catalog</button><span class="small-note">Re-reads the proxy's cached catalog only; no backend fetch or inference happens here.</span></div>
           <form id="run-form">
             <div class="fields">
               <div><label for="workload-mode">Workload mode</label><select id="workload-mode"><option value="standard" selected>Standard</option><option value="retrieval">Retrieval</option></select></div>
-              <div><label for="backend">Backend ID</label><input id="backend" required maxlength="256"></div>
-              <div><label for="model">Public model ID</label><input id="model" required maxlength="256"></div>
+              <div><label for="backend">Backend</label><select id="backend" required disabled><option value="">Select a backend</option></select></div>
+              <div><label for="model">Public model ID</label><select id="model" required disabled><option value="">Select a backend first</option></select></div>
+              <div class="field-note"><span id="model-count" class="small-note"></span></div>
               <div><label for="repetitions">Repetitions / workload</label><input id="repetitions" type="number" min="1" max="3" value="1" required></div>
               <div><label for="max-output">Max output tokens</label><input id="max-output" type="number" min="1" max="128" value="64" required></div>
               <div><label for="temperature">Temperature</label><input id="temperature" type="number" min="0" max="2" step="0.01" value="0" required></div>

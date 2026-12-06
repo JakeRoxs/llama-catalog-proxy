@@ -6,6 +6,10 @@ let baseline = "";
 let candidate = "";
 let currentJob = "";
 let timer = null;
+let catalog = null;
+let catalogError = "";
+let fragmentModel = "";
+let jobActive = false;
 
 function message(text) {
   byId("message").textContent = text;
@@ -334,9 +338,10 @@ async function refreshJob() {
   } catch (error) {
     if (error.status !== 404) throw error;
     currentJob = "";
+    jobActive = false;
     byId("job-state").textContent = "No active job";
     byId("cancel").hidden = true;
-    byId("start").disabled = false;
+    syncStartAvailability();
     return;
   }
   currentJob = job.id;
@@ -351,9 +356,10 @@ async function refreshJob() {
   }
   byId("job-detail").textContent = jobDetail;
   const active = job.state === "running" || job.state === "canceling";
+  jobActive = active;
   byId("cancel").hidden = !active;
   byId("cancel").disabled = job.state === "canceling";
-  byId("start").disabled = active;
+  syncStartAvailability();
   if (active) {
     timer = setTimeout(() => refreshJob().catch((error) => message(error.message)), 2000);
   } else {
@@ -361,10 +367,25 @@ async function refreshJob() {
   }
 }
 
+// Returns the raw (still percent-encoded) value carried by a `model` part,
+// or null when the part does not carry a model key.
+function rawFragmentValue(part) {
+  const separator = part.indexOf("=");
+  const key = separator === -1 ? part : part.slice(0, separator);
+  if (key !== "model") return null;
+  return separator === -1 ? "" : part.slice(separator + 1);
+}
+
+// Enforces the emptiness and maximum-length rules on the decoded value.
+function validatedFragmentValue(value) {
+  if (!value || value.length > 256) return "";
+  return value;
+}
+
 // Parses an optional URL fragment of the form `#model=<encoded public model ID>`
 // (never sent to the server). Unknown keys are ignored; a duplicate `model` key,
-// malformed percent-encoding, an empty value, or a value longer than the input
-// maxlength is rejected. Returns "" when nothing usable is present.
+// malformed percent-encoding, an empty value, or a value longer than 256
+// characters is rejected. Returns "" when nothing usable is present.
 function parseModelFromFragment(hash) {
   if (typeof hash !== "string" || !hash.startsWith("#")) return "";
   const body = hash.slice(1);
@@ -372,15 +393,14 @@ function parseModelFromFragment(hash) {
   let value = null;
   for (const part of body.split("&")) {
     if (!part) continue;
-    const separator = part.indexOf("=");
-    const key = separator === -1 ? part : part.slice(0, separator);
-    if (key !== "model") continue;
+    const raw = rawFragmentValue(part);
+    if (raw === null) continue;
     if (value !== null) return "";
-    value = decodeFragmentValue(separator === -1 ? "" : part.slice(separator + 1));
-    if (value === null) return "";
+    const decoded = decodeFragmentValue(raw);
+    if (decoded === null) return "";
+    value = decoded;
   }
-  if (!value || value.length > 256) return "";
-  return value;
+  return validatedFragmentValue(value === null ? "" : value);
 }
 
 // Returns the decoded value, or null when percent-decoding fails.
@@ -392,13 +412,132 @@ function decodeFragmentValue(raw) {
   }
 }
 
-function applyModelPreselection() {
-  const model = parseModelFromFragment(window.location?.hash);
-  if (!model) return;
-  byId("model").value = model;
-  message("Model pre-selected from a catalog link. Select the backend and give explicit consent; catalog presence is not readiness or effective activation.");
+fragmentModel = parseModelFromFragment(window.location?.hash);
+
+function appendOption(select, value, label) {
+  const option = document.createElement("option");
+  option.value = value;
+  option.textContent = label;
+  select.appendChild(option);
 }
-applyModelPreselection();
+
+function findBackend(backendID) {
+  return (catalog?.backends || []).find((entry) => entry.backend_id === backendID) || null;
+}
+
+function modelsForBackend(backend) {
+  return Array.isArray(backend?.models)
+    ? backend.models.filter((model) => model && typeof model.public_id === "string")
+    : [];
+}
+
+function populateBackendSelect(preferredBackend) {
+  const select = byId("backend");
+  select.replaceChildren();
+  appendOption(select, "", "Select a backend");
+  for (const backend of catalog?.backends || []) {
+    const label = backend.prefix ? `${backend.backend_id} (${backend.prefix})` : backend.backend_id;
+    appendOption(select, backend.backend_id, label);
+  }
+  select.disabled = !catalog;
+  if (preferredBackend && findBackend(preferredBackend)) select.value = preferredBackend;
+  populateModelSelect(select.value);
+}
+
+function populateModelSelect(backendID) {
+  const select = byId("model");
+  select.replaceChildren();
+  appendOption(select, "", backendID ? "Select a model" : "Select a backend first");
+  const backend = findBackend(backendID);
+  const models = modelsForBackend(backend);
+  for (const model of models) appendOption(select, model.public_id, model.public_id);
+  select.disabled = !backend;
+  byId("model-count").textContent = backend
+    ? `${models.length} model(s) in the cached catalog for ${backend.backend_id}.`
+    : "";
+}
+
+function renderCatalogNote() {
+  const note = byId("catalog-note");
+  const backends = catalog?.backends || [];
+  if (!catalog) {
+    note.textContent = catalogError ? `Catalog unavailable: ${catalogError}` : "";
+    return;
+  }
+  if (backends.length === 0) {
+    note.textContent = "Cached catalog is empty; no backends or models are selectable. Nothing was fetched from a backend.";
+    return;
+  }
+  const times = backends.map((entry) => entry.fetched_at).filter((value) => typeof value === "string" && value);
+  if (times.length === 0) {
+    note.textContent = "Catalog cache fetch time is unknown for every backend; treat freshness as unverified.";
+    return;
+  }
+  const neverFetched = backends.length - times.length;
+  const freshness = neverFetched === 0
+    ? ""
+    : ` Freshness is unknown for ${neverFetched} backend(s) that have never fetched successfully.`;
+  note.textContent = `Latest successful catalog fetch: ${times.sort().at(-1)}.${freshness} Discovery is not readiness; preflight verifies ready evidence before inference.`;
+}
+
+async function loadCatalog() {
+  const previousBackend = byId("backend").value;
+  const previousModel = byId("model").value;
+  try {
+    catalog = await api("/catalog");
+    catalogError = "";
+    populateBackendSelect(previousBackend);
+    const selectedBackend = findBackend(byId("backend").value);
+    if (previousModel && modelsForBackend(selectedBackend).some((model) => model.public_id === previousModel)) {
+      byId("model").value = previousModel;
+    }
+    renderCatalogNote();
+    if (fragmentModel) {
+      const backend = (catalog.backends || []).find((entry) => modelsForBackend(entry).some((model) => model.public_id === fragmentModel));
+      if (backend) {
+        byId("backend").value = backend.backend_id;
+        populateModelSelect(backend.backend_id);
+        byId("model").value = fragmentModel;
+        message(`Model "${fragmentModel}" pre-selected from a catalog link. Give explicit consent; catalog presence is not readiness or effective activation.`);
+      } else {
+        message(`Pre-selected model "${fragmentModel}" is not in the cached catalog. Choose a backend and model from the lists; nothing was started.`);
+      }
+      fragmentModel = "";
+    }
+    syncStartAvailability();
+    return true;
+  } catch (error) {
+    catalog = null;
+    catalogError = error.message;
+    byId("backend").replaceChildren();
+    byId("model").replaceChildren();
+    byId("backend").disabled = true;
+    byId("model").disabled = true;
+    byId("model-count").textContent = "";
+    renderCatalogNote();
+    message(`Catalog discovery failed: ${error.message} The backend and model lists stay unavailable until a refresh succeeds; no run was started.`);
+    syncStartAvailability();
+    return false;
+  }
+}
+
+function syncStartAvailability() {
+  const selected = modelsForBackend(findBackend(byId("backend").value)).some((model) => model.public_id === byId("model").value);
+  byId("start").disabled = jobActive || !catalog || !selected;
+}
+
+byId("backend").addEventListener("change", () => {
+  populateModelSelect(byId("backend").value);
+  syncStartAvailability();
+});
+byId("model").addEventListener("change", syncStartAvailability);
+
+byId("refresh-catalog").addEventListener("click", async () => {
+  byId("refresh-catalog").disabled = true;
+  const ok = await loadCatalog();
+  byId("refresh-catalog").disabled = false;
+  if (ok) message("Cached catalog refreshed. Discovery is not readiness; nothing was started.");
+});
 
 function updateRetrievalControlsVisibility() {
   const retrieval = byId("workload-mode").value === "retrieval";
@@ -425,6 +564,8 @@ byId("unlock-form").addEventListener("submit", async (event) => {
     byId("read-only-note").hidden = true;
     byId("connection").textContent = "UNLOCKED";
     message("");
+    // Discovery is token-gated and cache-only; it never runs in the public read-only view.
+    await loadCatalog();
   } catch (error) {
     token = "";
     message(error.message);
@@ -434,11 +575,17 @@ byId("unlock-form").addEventListener("submit", async (event) => {
 byId("run-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   if (!byId("consent").checked) return;
+  const backendID = byId("backend").value;
+  const modelID = byId("model").value;
+  if (!backendID || !modelID || !modelsForBackend(findBackend(backendID)).some((model) => model.public_id === modelID)) {
+    message("Select a backend and one of its catalog models before starting. Nothing was sent.");
+    return;
+  }
   byId("start").disabled = true;
   try {
     const mode = byId("workload-mode").value || "standard";
     const body = {
-      backend: byId("backend").value, model: byId("model").value,
+      backend: backendID, model: modelID,
       repetitions: Number(byId("repetitions").value), max_output_tokens: Number(byId("max-output").value),
       temperature: Number(byId("temperature").value), top_p: Number(byId("top-p").value),
       time_budget_seconds: Number(byId("time-budget").value), token_budget: Number(byId("token-budget").value),
@@ -464,7 +611,7 @@ byId("run-form").addEventListener("submit", async (event) => {
     message("Run accepted. Readiness is checked before any inference request.");
     await refreshJob();
   } catch (error) {
-    byId("start").disabled = false;
+    syncStartAvailability();
     message(error.status === undefined
       ? error.message
       : `${error.message} The outcome may be unknown; refresh job status before considering a retry.`);

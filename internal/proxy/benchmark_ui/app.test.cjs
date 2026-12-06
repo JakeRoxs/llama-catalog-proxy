@@ -6,7 +6,14 @@ const { join } = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
 
-function createUI(publicReadOnly = false, fragmentHash = undefined) {
+const catalogFixture = {
+  backends: [
+    { backend_id: "backend-a", prefix: "repo", fetched_at: "2026-12-05T00:00:00Z", models: [{ public_id: "repo/model-a" }, { public_id: "repo/model-b" }] },
+    { backend_id: "backend-b", prefix: "", fetched_at: null, models: [{ public_id: "other/model" }] },
+  ],
+};
+
+function createUI(publicReadOnly = false, fragmentHash = undefined, uiOptions = {}) {
   const requests = [];
   class Element {
     constructor(tag) {
@@ -41,10 +48,16 @@ function createUI(publicReadOnly = false, fragmentHash = undefined) {
   const context = vm.createContext({
     document,
     window: windowStub,
+    setTimeout,
+    clearTimeout,
     fetch: async (url, options) => {
       requests.push({ url, options });
       if (url.endsWith("/jobs/current")) {
         return { ok: false, status: 404, json: async () => ({}) };
+      }
+      if (url.endsWith("/catalog")) {
+        if (uiOptions.catalogFailure) return { ok: false, status: 503, json: async () => ({}) };
+        return { ok: true, json: async () => uiOptions.catalogFixture ?? catalogFixture };
       }
       return { ok: true, json: async () => url.endsWith("/runs") ? { runs: [], truncated: false } : ({}) };
     },
@@ -54,9 +67,23 @@ function createUI(publicReadOnly = false, fragmentHash = undefined) {
     globalThis.api = api;
     globalThis.displayRun = displayRun;
     globalThis.displayComparison = displayComparison;
+    globalThis.loadCatalog = loadCatalog;
+    globalThis.getFragmentModel = () => fragmentModel;
     ${source}
   })()`, context, { filename: join(__dirname, "app.js") });
   return { context, content: document.getElementById("evidence-content"), requests, ready };
+}
+
+async function unlock(context) {
+  const tokenInput = context.document.getElementById("token");
+  tokenInput.value = "fixture-token";
+  const submit = context.document.getElementById("unlock-form").listeners.find((l) => l.type === "submit")?.fn;
+  assert.ok(submit, "unlock-form submit handler registered");
+  await submit({ preventDefault() {} });
+}
+
+function optionValues(select) {
+  return select.children.map((option) => option.value);
 }
 
 function text(node) {
@@ -152,21 +179,34 @@ test("comparison distinguishes missing measurements and confounders", () => {
   assert.ok(output.includes("unsupported"));
 });
 
-test("benchmark fragment prefills the model field without extra requests or consent", async () => {
+test("benchmark fragment is retained without requests and pre-selected only after catalog discovery", async () => {
   const { context, requests, ready } = createUI(false, "#model=repo%2Fmodel-a");
   await ready;
+  assert.equal(context.getFragmentModel(), "repo/model-a");
+  assert.equal(requests.length, 0);
+  await unlock(context);
+  assert.equal(context.document.getElementById("backend").value, "backend-a");
   assert.equal(context.document.getElementById("model").value, "repo/model-a");
   assert.ok(!context.document.getElementById("consent").checked);
-  assert.equal(requests.length, 0);
   assert.equal(requests.find((r) => r.url === "/benchmark/v1/jobs"), undefined);
   assert.match(context.document.getElementById("message").textContent, /not readiness or effective activation/);
+});
+
+test("fragment model absent from the cached catalog is explained, not silently selected", async () => {
+  const { context, requests, ready } = createUI(false, "#model=missing%2Fmodel");
+  await ready;
+  await unlock(context);
+  assert.equal(context.getFragmentModel(), "");
+  assert.ok(!context.document.getElementById("model").value);
+  assert.match(context.document.getElementById("message").textContent, /not in the cached catalog/);
+  assert.equal(requests.find((r) => r.url === "/benchmark/v1/jobs"), undefined);
 });
 
 test("benchmark fragment ignores unknown keys and rejects malformed or duplicate model keys", async () => {
   for (const hash of ["#backend=local", "#model=", "#model=a&model=b", "#model=%E0%A4%A", "#model=" + "x".repeat(257), ""]) {
     const { context, requests, ready } = createUI(false, hash);
     await ready;
-    assert.ok(!context.document.getElementById("model").value, `expected no prefill for ${hash}`);
+    assert.equal(context.getFragmentModel(), "", `expected no preselect for ${hash}`);
     assert.equal(requests.length, 0);
     assert.equal(context.document.getElementById("message").textContent, "");
   }
@@ -175,8 +215,76 @@ test("benchmark fragment ignores unknown keys and rejects malformed or duplicate
 test("benchmark fragment accepts a plain unencoded model ID and ignores sibling keys", async () => {
   const { context, requests, ready } = createUI(false, "#model=simple-id&other=1");
   await ready;
-  assert.equal(context.document.getElementById("model").value, "simple-id");
+  assert.equal(context.getFragmentModel(), "simple-id");
   assert.equal(requests.length, 0);
+});
+
+test("unlock populates backend and model selects from the token-gated catalog", async () => {
+  const { context, requests, ready } = createUI();
+  await ready;
+  const catalogCalls = () => requests.filter((r) => r.url === "/benchmark/v1/catalog");
+  assert.equal(catalogCalls().length, 0, "no catalog fetch before unlock");
+  await unlock(context);
+  assert.equal(catalogCalls().length, 1);
+  assert.equal(catalogCalls()[0].options.headers.Authorization, "Bearer fixture-token");
+  const backend = context.document.getElementById("backend");
+  const model = context.document.getElementById("model");
+  assert.deepEqual(optionValues(backend), ["", "backend-a", "backend-b"]);
+  assert.match(context.document.getElementById("catalog-note").textContent, /Latest successful catalog fetch: 2026-12-05T00:00:00Z/);
+  assert.match(context.document.getElementById("catalog-note").textContent, /Freshness is unknown for 1 backend/);
+  assert.match(context.document.getElementById("catalog-note").textContent, /Discovery is not readiness/);
+  backend.value = "backend-a";
+  backend.listeners.find((l) => l.type === "change").fn();
+  assert.deepEqual(optionValues(model), ["", "repo/model-a", "repo/model-b"]);
+  assert.match(context.document.getElementById("model-count").textContent, /2 model\(s\)/);
+  backend.value = "backend-b";
+  backend.listeners.find((l) => l.type === "change").fn();
+  assert.deepEqual(optionValues(model), ["", "other/model"]);
+  assert.equal(context.document.getElementById("start").disabled, true, "start stays disabled until a model is chosen");
+  model.value = "other/model";
+  model.listeners.find((l) => l.type === "change").fn();
+  assert.equal(context.document.getElementById("start").disabled, false);
+});
+
+test("public read-only mode never fetches the catalog", async () => {
+  const { requests, ready } = createUI(true);
+  await ready;
+  assert.equal(requests.length, 1);
+  assert.equal(requests.filter((r) => r.url.endsWith("/catalog")).length, 0);
+});
+
+test("catalog discovery failure disables the form and reports the error", async () => {
+  const { context, requests, ready } = createUI(false, undefined, { catalogFailure: true });
+  await ready;
+  await unlock(context);
+  assert.equal(context.document.getElementById("backend").disabled, true);
+  assert.equal(context.document.getElementById("model").disabled, true);
+  assert.equal(context.document.getElementById("start").disabled, true);
+  assert.match(context.document.getElementById("catalog-note").textContent, /Catalog unavailable/);
+  assert.match(context.document.getElementById("message").textContent, /Catalog discovery failed/);
+  context.document.getElementById("consent").checked = true;
+  const submit = context.document.getElementById("run-form").listeners.find((l) => l.type === "submit").fn;
+  await submit({ preventDefault() {} });
+  assert.equal(requests.find((r) => r.url === "/benchmark/v1/jobs"), undefined, "no job is sent while discovery is unavailable");
+});
+
+test("manual refresh re-fetches the cached catalog without starting anything", async () => {
+  const { context, requests, ready } = createUI();
+  await ready;
+  await unlock(context);
+  const backend = context.document.getElementById("backend");
+  const model = context.document.getElementById("model");
+  backend.value = "backend-a";
+  backend.listeners.find((l) => l.type === "change").fn();
+  model.value = "repo/model-b";
+  model.listeners.find((l) => l.type === "change").fn();
+  const refresh = context.document.getElementById("refresh-catalog").listeners.find((l) => l.type === "click").fn;
+  await refresh();
+  assert.equal(requests.filter((r) => r.url === "/benchmark/v1/catalog").length, 2);
+  assert.equal(backend.value, "backend-a", "refresh preserves the selected backend when still present");
+  assert.equal(model.value, "repo/model-b", "refresh preserves the selected model when still present");
+  assert.equal(requests.find((r) => r.url === "/benchmark/v1/jobs"), undefined);
+  assert.match(context.document.getElementById("message").textContent, /Cached catalog refreshed/);
 });
 
 test("mode selector is explicit and defaulted to standard", () => {
@@ -205,10 +313,11 @@ test("retrieval controls are hidden by default and shown in retrieval mode", asy
 test("standard mode is the default and is sent in the job request without retrieval fields", async () => {
   const { context, requests, ready } = createUI();
   await ready;
+  await unlock(context);
   const document = context.document;
   document.getElementById("consent").checked = true;
-  document.getElementById("backend").value = "local";
-  document.getElementById("model").value = "fake";
+  document.getElementById("backend").value = "backend-a";
+  document.getElementById("model").value = "repo/model-a";
   document.getElementById("repetitions").value = "1";
   document.getElementById("max-output").value = "64";
   document.getElementById("temperature").value = "0";
@@ -233,11 +342,12 @@ test("standard mode is the default and is sent in the job request without retrie
 test("retrieval mode sends explicit bounded controls", async () => {
   const { context, requests, ready } = createUI();
   await ready;
+  await unlock(context);
   const document = context.document;
   document.getElementById("consent").checked = true;
   document.getElementById("workload-mode").value = "retrieval";
-  document.getElementById("backend").value = "local";
-  document.getElementById("model").value = "fake";
+  document.getElementById("backend").value = "backend-a";
+  document.getElementById("model").value = "repo/model-a";
   document.getElementById("repetitions").value = "1";
   document.getElementById("max-output").value = "64";
   document.getElementById("temperature").value = "0";
@@ -266,11 +376,12 @@ test("retrieval mode sends explicit bounded controls", async () => {
 test("retrieval mode rejects out-of-bounds controls without sending a job", async () => {
   const { context, requests, ready } = createUI();
   await ready;
+  await unlock(context);
   const document = context.document;
   document.getElementById("consent").checked = true;
   document.getElementById("workload-mode").value = "retrieval";
-  document.getElementById("backend").value = "local";
-  document.getElementById("model").value = "fake";
+  document.getElementById("backend").value = "backend-a";
+  document.getElementById("model").value = "repo/model-a";
   document.getElementById("repetitions").value = "1";
   document.getElementById("max-output").value = "64";
   document.getElementById("temperature").value = "0";

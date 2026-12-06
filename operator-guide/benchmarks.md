@@ -90,8 +90,10 @@ details, job actions, and comparisons still require the token. Leave it off unle
 are safe to share. Changes to benchmark configuration or its diagnostics key,
 including disablement and token rotation, require a proxy restart.
 
-Opening or unlocking the UI does not start inference. Enter a backend and public model ID, review
-the limits, explicitly acknowledge possible interference, and select **Start benchmark**. At most
+Opening or unlocking the UI does not start inference. The backend and model selectors are populated
+from the proxy's cached catalog; selecting a catalog entry does not mean its model is ready. The
+benchmark still requires fresh readiness evidence before inference. Review the limits, explicitly
+acknowledge possible interference, and select **Start benchmark**. At most
 one job runs per proxy process. Canceling is asynchronous and may produce a partial report. Job
 status retains only the latest job in memory and is lost on restart; reports remain in the mounted
 directory. A failed or interrupted report write has an unknown outcome and exposes the attempted
@@ -100,13 +102,14 @@ history before retrying; execution is not exactly-once. Listing is limited to 10
 by file modification time and fails explicitly if the directory exceeds 2,048 entries. Run inspection
 shows per-sample elapsed time and diagnostic outcomes; unavailable observations remain unknown.
 
-The authenticated API provides `POST /benchmark/v1/jobs`, `GET /benchmark/v1/jobs/current`,
+The authenticated API provides `GET /benchmark/v1/catalog` (cached backend IDs and canonical public
+model IDs; no readiness guarantee), `POST /benchmark/v1/jobs`, `GET /benchmark/v1/jobs/current`,
 `GET /benchmark/v1/jobs/{id}`, `POST /benchmark/v1/jobs/{id}/cancel`,
 `GET /benchmark/v1/runs`, `GET /benchmark/v1/runs/{id}`, and
 `POST /benchmark/v1/compare`. The job request requires `backend`, `model`, and
 `"allow_interference": true`; optional limits remain bounded by the existing runner.
-Comparisons preserve missing sample counts and label unsupported evidence. Page load does not start
-a benchmark, and the UI does not explicitly load models or change proxy configuration. If model
+Comparisons preserve missing sample counts and label unsupported evidence. Catalog discovery does
+not explicitly load models or change proxy configuration. If model
 readiness changes after preflight, an inference request may nevertheless cause backend-side loading.
 
 The UI defaults to the unchanged **Standard** workload suite. **Retrieval** is a separate,

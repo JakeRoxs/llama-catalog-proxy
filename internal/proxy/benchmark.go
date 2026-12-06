@@ -26,6 +26,10 @@ var benchmarkAssets embed.FS
 
 const maxBenchmarkJSONBytes = 8192
 
+// benchmarkCatalogUnavailable is the fail-closed message used when the cached
+// catalog cannot be resolved for benchmark model discovery or job starts.
+const benchmarkCatalogUnavailable = "benchmark catalog unavailable"
+
 type benchmarkRuntime struct {
 	config         config.BenchmarkConfig
 	diagnosticsKey string
@@ -109,32 +113,49 @@ func (r *Reloader) serveBenchmark(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
+	r.dispatchBenchmark(w, req)
+}
+
+// dispatchBenchmark routes an already-authorized benchmark request to its
+// handler. Route patterns and method checks are unchanged from the inline
+// switch this replaced.
+func (r *Reloader) dispatchBenchmark(w http.ResponseWriter, req *http.Request) {
 	switch {
 	case req.URL.Path == "/benchmark/v1/jobs" && req.Method == http.MethodPost:
 		r.startBenchmarkJob(w, req)
 	case strings.HasPrefix(req.URL.Path, "/benchmark/v1/jobs/"):
 		r.benchmarkJob(w, req)
 	case req.URL.Path == "/benchmark/v1/runs" && req.Method == http.MethodGet:
-		runs, truncated, err := benchmark.ListRuns(r.benchmark.config.ReportDirectory)
-		if err != nil {
-			r.logger.Warn("benchmark report listing failed", "error", err)
-			http.Error(w, "benchmark report listing failed", http.StatusInternalServerError)
-			return
-		}
-		writeJSON(r.logger, w, http.StatusOK, map[string]any{"runs": runs, "truncated": truncated})
+		r.serveBenchmarkRuns(w)
 	case strings.HasPrefix(req.URL.Path, "/benchmark/v1/runs/") && req.Method == http.MethodGet:
-		id := strings.TrimPrefix(req.URL.Path, "/benchmark/v1/runs/")
-		record, err := benchmark.ReadRun(r.benchmark.config.ReportDirectory, id)
-		if err != nil {
-			r.benchmarkReportError(w, err)
-			return
-		}
-		writeJSON(r.logger, w, http.StatusOK, record)
+		r.serveBenchmarkRun(w, req)
 	case req.URL.Path == "/benchmark/v1/compare" && req.Method == http.MethodPost:
 		r.compareBenchmarkRuns(w, req)
+	case req.URL.Path == "/benchmark/v1/catalog" && req.Method == http.MethodGet:
+		r.serveBenchmarkCatalog(w, req)
 	default:
 		http.NotFound(w, req)
 	}
+}
+
+func (r *Reloader) serveBenchmarkRuns(w http.ResponseWriter) {
+	runs, truncated, err := benchmark.ListRuns(r.benchmark.config.ReportDirectory)
+	if err != nil {
+		r.logger.Warn("benchmark report listing failed", "error", err)
+		http.Error(w, "benchmark report listing failed", http.StatusInternalServerError)
+		return
+	}
+	writeJSON(r.logger, w, http.StatusOK, map[string]any{"runs": runs, "truncated": truncated})
+}
+
+func (r *Reloader) serveBenchmarkRun(w http.ResponseWriter, req *http.Request) {
+	id := strings.TrimPrefix(req.URL.Path, "/benchmark/v1/runs/")
+	record, err := benchmark.ReadRun(r.benchmark.config.ReportDirectory, id)
+	if err != nil {
+		r.benchmarkReportError(w, err)
+		return
+	}
+	writeJSON(r.logger, w, http.StatusOK, record)
 }
 
 func (r *Reloader) serveBenchmarkAsset(w http.ResponseWriter, req *http.Request) bool {
@@ -239,13 +260,76 @@ func resolveBenchmarkRequestModel(backendModels []catalog.BackendModel, backend,
 func (r *Reloader) benchmarkCatalogBackendModels() ([]catalog.BackendModel, error) {
 	state := r.state.Load()
 	if state == nil {
-		return nil, errors.New("benchmark catalog unavailable")
+		return nil, errors.New(benchmarkCatalogUnavailable)
 	}
 	handler, ok := state.handler.(*Handler)
 	if !ok || handler.catalog == nil {
-		return nil, errors.New("benchmark catalog unavailable")
+		return nil, errors.New(benchmarkCatalogUnavailable)
 	}
 	return handler.catalog.BackendModels(), nil
+}
+
+// benchmarkCatalogPublicModel is one projected model entry in the benchmark
+// discovery contract: the canonical public ID only.
+type benchmarkCatalogPublicModel struct {
+	PublicID string `json:"public_id"`
+}
+
+// benchmarkCatalogBackendEntry is one projected backend in the benchmark
+// discovery contract. FetchedAt is null when the cached backend has never been
+// successfully fetched. Models is never null; it is empty when no row carries
+// a nonempty local ID.
+type benchmarkCatalogBackendEntry struct {
+	BackendID string                        `json:"backend_id"`
+	Prefix    string                        `json:"prefix"`
+	FetchedAt *time.Time                    `json:"fetched_at"`
+	Models    []benchmarkCatalogPublicModel `json:"models"`
+}
+
+// benchmarkCatalogProjection converts cached backend catalog snapshots into
+// the benchmark discovery contract. Only the canonical public ID (prefix plus
+// local ID) of each row with a nonempty local ID is exposed; llama-swap
+// duplicate alias rows are skipped so the selector lists canonical IDs only.
+// No upstream metadata or aliases are included, and no IDs are inferred.
+func benchmarkCatalogProjection(backendModels []catalog.BackendModel) []benchmarkCatalogBackendEntry {
+	result := make([]benchmarkCatalogBackendEntry, 0, len(backendModels))
+	for _, backend := range backendModels {
+		models := make([]benchmarkCatalogPublicModel, 0, len(backend.Models))
+		for _, model := range backend.Models {
+			if catalog.IsAliasModelRow(model) {
+				continue
+			}
+			id, ok := model["id"].(string)
+			if !ok || id == "" {
+				continue
+			}
+			models = append(models, benchmarkCatalogPublicModel{PublicID: backend.Prefix + id})
+		}
+		entry := benchmarkCatalogBackendEntry{
+			BackendID: backend.BackendID,
+			Prefix:    backend.Prefix,
+			Models:    models,
+		}
+		if !backend.FetchedAt.IsZero() {
+			fetchedAt := backend.FetchedAt.UTC()
+			entry.FetchedAt = &fetchedAt
+		}
+		result = append(result, entry)
+	}
+	return result
+}
+
+// serveBenchmarkCatalog returns the projected cached catalog for benchmark
+// model discovery. It makes no upstream requests and fails closed like job
+// starts when the active catalog is unavailable.
+func (r *Reloader) serveBenchmarkCatalog(w http.ResponseWriter, req *http.Request) {
+	backendModels, err := r.benchmarkCatalogBackendModels()
+	if err != nil {
+		r.logger.Warn(benchmarkCatalogUnavailable, "error", err)
+		http.Error(w, benchmarkCatalogUnavailable, http.StatusServiceUnavailable)
+		return
+	}
+	writeJSON(r.logger, w, http.StatusOK, map[string]any{"backends": benchmarkCatalogProjection(backendModels)})
 }
 
 func (r *Reloader) startBenchmarkJob(w http.ResponseWriter, req *http.Request) {
@@ -256,8 +340,8 @@ func (r *Reloader) startBenchmarkJob(w http.ResponseWriter, req *http.Request) {
 	}
 	backendModels, err := r.benchmarkCatalogBackendModels()
 	if err != nil {
-		r.logger.Warn("benchmark catalog unavailable", "error", err)
-		http.Error(w, "benchmark catalog unavailable", http.StatusServiceUnavailable)
+		r.logger.Warn(benchmarkCatalogUnavailable, "error", err)
+		http.Error(w, benchmarkCatalogUnavailable, http.StatusServiceUnavailable)
 		return
 	}
 	model, err := resolveBenchmarkRequestModel(backendModels, options.Backend, options.Model)
