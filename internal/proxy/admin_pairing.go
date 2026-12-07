@@ -605,13 +605,16 @@ type ownerGrantCreateRequest struct {
 	BackendID       string   `json:"backend_id"`
 	ModelIDs        []string `json:"model_ids"`
 	ExpiresIn       string   `json:"expires_in"`
+	UntilRevoked    bool     `json:"until_revoked"`
 	ConfirmGrant    bool     `json:"confirm_grant"`
 }
 
 // validateOwnerGrantRequest decodes the request body and validates the confirmation,
 // node IDs, model count, and expiry lifetime before the lifecycle lock is taken.
-// It writes the error response and returns false when invalid; otherwise returns
-// the parsed request, the validated lifetime, and true.
+// An until-revoked grant is the explicit opt-in alternative to a finite
+// lifetime: it requires an empty expires_in. It writes the error response and
+// returns false when invalid; otherwise returns the parsed request, the
+// validated lifetime (zero for until-revoked), and true.
 func validateOwnerGrantRequest(w http.ResponseWriter, req *http.Request) (*ownerGrantCreateRequest, time.Duration, bool) {
 	var input ownerGrantCreateRequest
 	if err := decodeAdminPairingJSON(w, req, &input); err != nil {
@@ -622,6 +625,13 @@ func validateOwnerGrantRequest(w http.ResponseWriter, req *http.Request) (*owner
 		len(input.ModelIDs) > modelconfig.MaxOwnerGrantModels {
 		http.Error(w, errInvalidOwnerGrantRequest, http.StatusBadRequest)
 		return nil, 0, false
+	}
+	if input.UntilRevoked {
+		if strings.TrimSpace(input.ExpiresIn) != "" {
+			http.Error(w, "until-revoked grant cannot also set an expiry", http.StatusBadRequest)
+			return nil, 0, false
+		}
+		return &input, 0, true
 	}
 	lifetime, err := time.ParseDuration(strings.TrimSpace(input.ExpiresIn))
 	if err != nil || lifetime < 5*time.Minute || lifetime > modelconfig.MaxOwnerGrantLifetime {
@@ -674,12 +684,17 @@ func (r *Reloader) authorizeOwnerGrantTarget(w http.ResponseWriter, req *ownerGr
 }
 
 // validateOwnerGrantModels validates each model ID against the target while the
-// lifecycle lock is held. It writes the error response and returns false when
+// lifecycle lock is held. An all-model grant (the wildcard as the sole element)
+// is accepted without a per-model target check; any other list containing the
+// wildcard is rejected. It writes the error response and returns false when
 // invalid; otherwise returns true.
 func validateOwnerGrantModels(w http.ResponseWriter, targetDir, targetFile, targetID string, modelIDs []string) bool {
+	if len(modelIDs) == 1 && modelIDs[0] == modelconfig.OwnerGrantAllModels {
+		return true
+	}
 	modelsSeen := make(map[string]struct{}, len(modelIDs))
 	for _, modelID := range modelIDs {
-		if !identity.ValidModelComponent(modelID) || strings.TrimSpace(modelID) == "" {
+		if modelID == modelconfig.OwnerGrantAllModels || !identity.ValidModelComponent(modelID) || strings.TrimSpace(modelID) == "" {
 			http.Error(w, "invalid model ID", http.StatusBadRequest)
 			return false
 		}
@@ -716,13 +731,18 @@ func (r *Reloader) createAdminOwnerGrant(w http.ResponseWriter, req *http.Reques
 		return
 	}
 	created := time.Now().UTC()
+	expiresAt := created.Add(lifetime)
+	if input.UntilRevoked {
+		expiresAt = time.Time{}
+	}
 	grant := modelconfig.OwnerGrant{
 		ID: grantID, RequesterNodeID: input.RequesterNodeID, Action: "manage_settings",
 		BackendID: input.BackendID, TargetID: targetID, ModelIDs: input.ModelIDs,
-		CreatedAt: created, ExpiresAt: created.Add(lifetime), ApprovedBy: "oidc_admin",
+		CreatedAt: created, ExpiresAt: expiresAt, ApprovedBy: "oidc_admin",
 	}
+	// The all-model scope audits as all-model without a fake model identity.
 	modelID := ""
-	if len(grant.ModelIDs) == 1 {
+	if len(grant.ModelIDs) == 1 && grant.ModelIDs[0] != modelconfig.OwnerGrantAllModels {
 		modelID = grant.ModelIDs[0]
 	}
 	transaction, err := r.beginAdminAudit(req, "owner_grant.create", grant.TargetID, modelID, grant.ID)
@@ -751,14 +771,15 @@ func (r *Reloader) createAdminOwnerGrant(w http.ResponseWriter, req *http.Reques
 }
 
 // findOwnerGrantMetadata locates the grant matching grantID and returns its target
-// ID and, when the grant carries exactly one model, that model ID. If no grant
-// matches, both values are blank. The helper is pure: it performs no I/O and has
-// no side effects, keeping the audit metadata lookup separable from the revoke flow.
+// ID and, when the grant carries exactly one concrete model, that model ID. An
+// all-model (wildcard) grant audits with a blank model ID. If no grant matches,
+// both values are blank. The helper is pure: it performs no I/O and has no side
+// effects, keeping the audit metadata lookup separable from the revoke flow.
 func findOwnerGrantMetadata(grants []modelconfig.OwnerGrant, grantID string) (targetID, modelID string) {
 	for _, grant := range grants {
 		if grant.ID == grantID {
 			targetID = grant.TargetID
-			if len(grant.ModelIDs) == 1 {
+			if len(grant.ModelIDs) == 1 && grant.ModelIDs[0] != modelconfig.OwnerGrantAllModels {
 				modelID = grant.ModelIDs[0]
 			}
 			break

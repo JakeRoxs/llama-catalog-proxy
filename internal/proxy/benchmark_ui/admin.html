@@ -153,16 +153,19 @@
         <div class="pairing-columns grant-section">
           <div>
             <h3>Owner-approved settings grants</h3>
-            <p class="small-note">The static `ManageSettings` peer flag is a hard ceiling. Grants below narrow it to named target/model pairs and never authorize inference.</p>
+            <p class="small-note">The static `ManageSettings` peer flag is a hard ceiling. Grants below narrow it to named target/model pairs and never authorize inference. An all-model grant covers every model that exists on that target when requested, not models that do not exist; it still stays within the selected requester/backend/target tuple. An until-revoked grant has no expiry and remains active until manually revoked.</p>
             <form id="owner-grant-form" class="grant-form">
               <label for="grant-requester">Paired requester node ID</label>
               <input id="grant-requester" required autocomplete="off">
               <label for="grant-backend">Locally owned backend ID</label>
               <input id="grant-backend" required autocomplete="off">
+              <label class="confirm-row"><input id="grant-all-models" type="checkbox"> All models on this target (scope: model_ids ["*"]). Leave unchecked for an explicit model list.</label>
               <label for="grant-models">Model IDs, comma-separated</label>
               <input id="grant-models" required autocomplete="off" placeholder="repo/model-a">
+              <label class="confirm-row"><input id="grant-until-revoked" type="checkbox"> Until revoked (no expiry; stays active until manually revoked).</label>
               <label for="grant-expiry">Grant lifetime</label>
               <input id="grant-expiry" required value="30d" autocomplete="off">
+              <label class="confirm-row"><input id="grant-permanent-confirm" type="checkbox"> I acknowledge this until-revoked grant remains active until I revoke it manually.</label>
               <label class="confirm-row"><input id="grant-confirm" type="checkbox" required> I approve this target-scoped settings grant.</label>
               <button class="button primary" type="submit">Approve settings grant</button>
             </form>
@@ -181,6 +184,58 @@
           <div class="table-wrap"><table><thead><tr><th>Time</th><th>Actor</th><th>Action</th><th>Target</th><th>Outcome</th></tr></thead><tbody id="audit-events"></tbody></table></div>
         </div>
       </section>
+      <section id="owner-review-panel" class="panel outcomes-panel" hidden>
+        <div class="panel-heading"><div><p class="eyebrow">DELEGATED REVIEW</p><h2>Owner-side delegated operation review</h2></div><button id="owner-review-load" class="button quiet" type="button">Load cleanup candidates</button></div>
+        <p class="small-note">Owner-side view of this node's delegated settings store. Reviewing an operation records that an unknown outcome was reviewed; it never resolves the outcome, authorizes a retry, or re-sends the mutation. Cleanup removes only expired orphan reviews with no operation record.</p>
+        <output id="owner-review-notice" class="notice" hidden></output>
+        <h3>Expired orphan cleanup candidates</h3>
+        <div class="table-wrap"><table><thead><tr><th></th><th>Proposal</th><th>Requester</th><th>Backend</th><th>Model</th><th>Expired</th></tr></thead><tbody id="owner-review-candidates"></tbody></table></div>
+        <p id="owner-review-candidates-empty" class="empty" hidden>No expired orphan reviews.</p>
+        <div class="grant-form">
+          <label class="confirm-row"><input id="owner-review-cleanup-confirm" type="checkbox"> I confirm removing exactly the selected expired orphan reviews. Nothing is retried or re-sent.</label>
+          <button id="owner-review-cleanup" class="button quiet" type="button">Clean up selected candidates</button>
+        </div>
+        <h3>Inspect a delegated operation</h3>
+        <div class="grant-form">
+          <label for="owner-review-proposal-id">Proposal ID (32 lowercase hex characters)</label><input id="owner-review-proposal-id" autocomplete="off" pattern="[0-9a-f]{32}">
+          <label for="owner-review-operation-id">Operation ID (32 lowercase hex characters)</label><input id="owner-review-operation-id" autocomplete="off" pattern="[0-9a-f]{32}">
+          <button id="owner-review-inspect" class="button quiet" type="button">Inspect operation</button>
+        </div>
+        <div id="owner-review-operation" hidden>
+          <strong id="owner-review-operation-title" class="small-note"></strong>
+          <div id="owner-review-operation-content"></div>
+          <div id="owner-review-review-controls" hidden>
+            <label class="confirm-row"><input id="owner-review-ack-review" type="checkbox"> I reviewed this operation and its recorded unknown outcome.</label>
+            <label class="confirm-row"><input id="owner-review-ack-no-retry" type="checkbox"> I acknowledge the outcome stays unknown; no retry or re-send is authorized or possible here.</label>
+            <button id="owner-review-submit" class="button primary" type="button">Record review</button>
+          </div>
+        </div>
+      </section>
+      <section id="onboarding-panel" class="panel outcomes-panel" hidden>
+        <div class="panel-heading"><div><p class="eyebrow">FEDERATION ONBOARDING</p><h2>Guided new-node onboarding</h2></div><button id="onboarding-discover" class="button quiet" type="button">Discover peer nodes</button></div>
+        <p class="small-note">Read-only guidance. Discovery candidates are untrusted mDNS hints, not authenticated peers; pairing still requires the explicit invitation/join flow in the pairing panel and the configured peer origin allowlist. This wizard never pairs, grants, or writes configuration. CA/CSR issuance, private-key generation and installation, CRL refresh, and remote service restart remain manual checkpoints on both nodes; nothing here automates host PKI.</p>
+        <output id="onboarding-notice" class="notice" hidden></output>
+        <h3>Discovered candidates (untrusted)</h3>
+        <p id="onboarding-truncated" class="small-note" hidden>The discovery result was truncated; more candidates may exist beyond those shown.</p>
+        <div class="table-wrap"><table><thead><tr><th>Node ID</th><th>Federation</th><th>Advertised URL</th><th>Trust</th><th></th></tr></thead><tbody id="onboarding-candidates"></tbody></table></div>
+        <p id="onboarding-candidates-empty" class="empty" hidden>No peer candidates discovered.</p>
+        <div id="onboarding-selection" class="invite-result" hidden>
+          <strong>Selected candidate (unauthenticated)</strong>
+          <span id="onboarding-selection-summary" class="small-note"></span>
+          <p class="small-note">Not authenticated until mTLS pairing completes. Use the invitation/join flow in the pairing panel; the configured peer origin allowlist still applies.</p>
+          <button id="onboarding-plan-fill" class="button quiet" type="button">Use this node for the handoff plan</button>
+        </div>
+        <h3>Handoff plan for a configured peer</h3>
+        <div class="grant-form">
+          <label for="onboarding-plan-node">Peer node ID</label><input id="onboarding-plan-node" required autocomplete="off" pattern="[A-Za-z0-9._~-]+">
+          <button id="onboarding-plan-load" class="button quiet" type="button">Load handoff plan</button>
+        </div>
+        <p id="onboarding-plan-missing" class="small-note" hidden>No handoff plan exists for this node yet. It becomes available after the peer configuration is prepared; plan data is never inferred.</p>
+        <div id="onboarding-plan" hidden>
+          <strong id="onboarding-plan-title" class="small-note"></strong>
+          <div id="onboarding-plan-content"></div>
+        </div>
+      </section>
       <section id="remote-settings-panel" class="panel outcomes-panel" hidden>
         <div class="panel-heading"><div><p class="eyebrow">DELEGATED SETTINGS</p><h2>Review remote model settings</h2></div></div>
         <p class="small-note">Only owner-granted typed settings are available. No raw YAML, secrets, trust roots, peer scopes, inference, or arbitrary commands are exposed.</p>
@@ -195,6 +250,9 @@
           <select id="remote-grant-select"></select>
           <label for="remote-model-select">Approved model</label>
           <select id="remote-model-select"></select>
+          <label for="remote-model-id">Model ID covered by this all-model grant</label>
+          <input id="remote-model-id" hidden autocomplete="off" placeholder="repo/model-a">
+          <p id="remote-model-note" class="small-note" hidden>Enter the exact model ID you want to review. The all-model wildcard itself is never submitted; the grant still only covers models that exist on this target.</p>
           <button id="remote-load-snapshot" class="button quiet" type="button">Load typed settings snapshot</button>
         </div>
         <p id="remote-settings-current" class="small-note" hidden></p>

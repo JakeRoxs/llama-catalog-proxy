@@ -251,6 +251,8 @@ async function loadDashboard() {
   renderOverview(overview);
   renderActivity(activity);
   await loadPairing(session.roles);
+  loadOwnerReview(session.roles);
+  loadOnboarding(session.roles);
   loadRemoteSettings(session.roles);
 }
 
@@ -271,6 +273,319 @@ async function loadPairing(roles) {
     renderPairing(members, invitations, grants, catalogGrants, inferenceGrants, audit);
   } catch {
     pairingNotice("Pairing state is unavailable on this node.", true);
+  }
+}
+
+// Owner-side delegated review panel: this node's local delegated store.
+// Reviewing records that an unknown outcome was reviewed; it never resolves
+// the outcome and never authorizes a retry or re-send.
+let ownerReviewCandidates = [];
+let ownerReviewChecked = [];
+let ownerReviewOperation = null;
+
+function loadOwnerReview(roles) {
+  byId("owner-review-panel").hidden = !roles.includes("administer_federation");
+}
+
+function ownerReviewNotice(message, isError = false) {
+  setNoticeState("owner-review-notice", message, isError);
+}
+
+// ownerReviewIDPattern accepts the opaque 32-character lowercase hex IDs used for
+// proposals and operations. Anything else fails closed client-side so a
+// malformed ID never reaches the server.
+const ownerReviewIDPattern = /^[0-9a-f]{32}$/;
+
+function ownerReviewIDs() {
+  const proposalID = byId("owner-review-proposal-id").value.trim();
+  const operationID = byId("owner-review-operation-id").value.trim();
+  if (!ownerReviewIDPattern.test(proposalID) || !ownerReviewIDPattern.test(operationID)) {
+    ownerReviewNotice("Proposal ID and operation ID must each be 32 lowercase hex characters.", true);
+    return null;
+  }
+  return { proposalID, operationID };
+}
+
+function ownerReviewTime(value) {
+  if (!value) return "unknown";
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? "unknown" : date.toLocaleString();
+}
+
+async function loadOwnerReviewCandidates() {
+  byId("owner-review-load").disabled = true;
+  ownerReviewNotice("Loading expired orphan candidates…", false);
+  try {
+    const result = await pairingRequest("/admin/api/v1/management/owner/proposals");
+    ownerReviewCandidates = result.eligible || [];
+    renderOwnerReviewCandidates();
+    ownerReviewNotice(ownerReviewCandidates.length === 0
+      ? "No expired orphan reviews. Cleanup remains an explicit separate action."
+      : `${ownerReviewCandidates.length} expired orphan candidate(s) loaded. Select and confirm explicitly; cleanup never retries a mutation.`, false);
+  } catch {
+    ownerReviewCandidates = [];
+    renderOwnerReviewCandidates();
+    ownerReviewNotice("Cleanup candidates are unavailable. Nothing was changed.", true);
+  } finally {
+    byId("owner-review-load").disabled = false;
+  }
+}
+
+function renderOwnerReviewCandidates() {
+  const rows = byId("owner-review-candidates");
+  rows.replaceChildren();
+  ownerReviewChecked = [];
+  byId("owner-review-candidates-empty").hidden = ownerReviewCandidates.length !== 0;
+  for (const candidate of ownerReviewCandidates) {
+    const row = document.createElement("tr");
+    const select = document.createElement("td");
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    select.append(checkbox);
+    ownerReviewChecked.push({ candidate, checkbox });
+    const cells = [
+      candidate.proposal_id,
+      candidate.requester_node_id,
+      candidate.backend_id,
+      candidate.model_id,
+      ownerReviewTime(candidate.expires_at),
+    ].map((value) => {
+      const cell = document.createElement("td");
+      cell.textContent = value;
+      return cell;
+    });
+    row.append(select, ...cells);
+    rows.append(row);
+  }
+  byId("owner-review-cleanup-confirm").checked = false;
+}
+
+async function cleanupOwnerReviewCandidates() {
+  const selected = ownerReviewChecked.filter((entry) => entry.checkbox.checked).map((entry) => entry.candidate.proposal_id);
+  if (selected.length === 0 || selected.some((id) => !ownerReviewIDPattern.test(id))) {
+    ownerReviewNotice("Select at least one candidate with a valid proposal ID, then confirm.", true);
+    return;
+  }
+  if (!byId("owner-review-cleanup-confirm").checked) {
+    ownerReviewNotice("Explicit per-selection confirmation is required before cleanup.", true);
+    return;
+  }
+  byId("owner-review-cleanup").disabled = true;
+  let cleanupNotice;
+  try {
+    const result = await pairingRequest("/admin/api/v1/management/owner/proposals/cleanup", "POST", { proposal_ids: selected });
+    const removed = (result.removed || []).filter((id) => typeof id === "string").length;
+    cleanupNotice = [`Cleanup removed ${removed} of ${selected.length} selected expired orphan review(s). Nothing was retried or re-sent.`, false];
+  } catch {
+    cleanupNotice = ["Cleanup outcome may be unknown. Reload candidates before acting again; no retry was sent.", true];
+  } finally {
+    byId("owner-review-cleanup").disabled = false;
+  }
+  await loadOwnerReviewCandidates();
+  ownerReviewNotice(...cleanupNotice);
+}
+
+function ownerReviewOperationPath(proposalID, operationID, suffix) {
+  return `/admin/api/v1/management/owner/operations/${encodeURIComponent(proposalID)}/${encodeURIComponent(operationID)}${suffix || ""}`;
+}
+
+async function inspectOwnerReviewOperation() {
+  const ids = ownerReviewIDs();
+  if (!ids) return;
+  ownerReviewNotice("Inspecting this exact operation; nothing is retried automatically.", false);
+  try {
+    const record = await pairingRequest(ownerReviewOperationPath(ids.proposalID, ids.operationID));
+    ownerReviewOperation = record;
+    renderOwnerReviewOperation();
+    ownerReviewNotice(`Operation ${record.operation_id || "unknown"} loaded. The recorded outcome is ${record.outcome || "unknown"}; inspecting it sends no retry.`, false);
+  } catch {
+    ownerReviewOperation = null;
+    byId("owner-review-operation").hidden = true;
+    ownerReviewNotice("Operation lookup failed, its outcome is unknown, or the IDs do not match this owner node.", true);
+  }
+}
+
+function renderOwnerReviewOperation() {
+  const record = ownerReviewOperation;
+  if (!record) return;
+  byId("owner-review-operation").hidden = false;
+  byId("owner-review-operation-title").textContent =
+    `Operation ${record.operation_id || "unknown"} · proposal ${record.proposal_id || "unknown"} · outcome ${record.outcome || "unknown"} · ` +
+    `review ${record.reviewed_at ? `recorded ${ownerReviewTime(record.reviewed_at)}` : "not reviewed"}`;
+  const content = byId("owner-review-operation-content");
+  content.replaceChildren();
+  smallNoteParagraph(content, `Requester ${record.requester_node_id || "unknown"}; caller scope ${record.caller_scope || "unknown"}; backend ${record.backend_id || "unknown"}; target ${record.target_id || "unknown"}; model ${record.model_id || "unknown"}; review revision ${record.review_revision || "unknown"}.`);
+  smallNoteParagraph(content, `Proposal expired ${ownerReviewTime(record.proposal_expires_at)}; accepted ${ownerReviewTime(record.accepted_at)}; finished ${record.finished_at ? ownerReviewTime(record.finished_at) : "not finished"}; reviewed ${record.reviewed_at ? ownerReviewTime(record.reviewed_at) : "not reviewed"}.`);
+  // Review is offered only for an unknown, not-yet-reviewed outcome. It records
+  // the review; it never resolves the outcome or enables a retry.
+  const reviewable = record.outcome === "unknown" && !record.reviewed_at;
+  byId("owner-review-review-controls").hidden = !reviewable;
+  byId("owner-review-ack-review").checked = false;
+  byId("owner-review-ack-no-retry").checked = false;
+}
+
+async function reviewOwnerReviewOperation() {
+  if (!ownerReviewOperation || byId("owner-review-review-controls").hidden) return;
+  if (!byId("owner-review-ack-review").checked || !byId("owner-review-ack-no-retry").checked) {
+    ownerReviewNotice("Both the review and the no-retry acknowledgements are required.", true);
+    return;
+  }
+  byId("owner-review-submit").disabled = true;
+  try {
+    const record = await pairingRequest(ownerReviewOperationPath(ownerReviewOperation.proposal_id, ownerReviewOperation.operation_id, "/review"), "POST", {
+      acknowledge_review: true, acknowledge_no_retry: true,
+    });
+    ownerReviewOperation = record;
+    renderOwnerReviewOperation();
+    ownerReviewNotice("Review recorded. The outcome remains unknown; this does not resolve it and no retry was sent.", false);
+  } catch {
+    ownerReviewNotice("Review outcome may be unknown. Inspect this operation again before acting; no retry was sent.", true);
+  } finally {
+    byId("owner-review-submit").disabled = false;
+  }
+}
+
+// Federation onboarding panel: read-only discovery and handoff-plan guidance.
+// Discovery candidates are untrusted mDNS hints; nothing here pairs, grants,
+// or writes configuration. Manual PKI checkpoints stay outside this wizard.
+let onboardingCandidates = [];
+let onboardingSelected = null;
+
+function loadOnboarding(roles) {
+  byId("onboarding-panel").hidden = !roles.includes("administer_federation");
+}
+
+function onboardingNotice(message, isError = false) {
+  setNoticeState("onboarding-notice", message, isError);
+}
+
+// onboardingNodeIDPattern mirrors identity.ValidNodeID so malformed IDs fail
+// closed client-side and never reach the plan route.
+const onboardingNodeIDPattern = /^[A-Za-z0-9._~-]{1,128}$/;
+
+function onboardingAdvertisedURL(candidate) {
+  if (typeof candidate.peer_url !== "string" || !candidate.peer_url) return "unknown";
+  return typeof candidate.port === "number" ? `${candidate.peer_url}:${candidate.port}` : candidate.peer_url;
+}
+
+async function loadOnboardingDiscovery() {
+  byId("onboarding-discover").disabled = true;
+  onboardingNotice("Discovering peer candidates; results are untrusted hints only.", false);
+  try {
+    const result = await pairingRequest("/admin/api/v1/federation/onboarding/discovery");
+    onboardingCandidates = (result.candidates || []).filter((candidate) => candidate && typeof candidate === "object");
+    renderOnboardingCandidates();
+    byId("onboarding-truncated").hidden = result.truncated !== true;
+    onboardingNotice(onboardingCandidates.length === 0
+      ? "No peer candidates discovered. This is not proof no peers exist; check discovery configuration."
+      : `${onboardingCandidates.length} untrusted candidate(s) discovered. Select one deliberately before using it.`, result.truncated === true);
+  } catch {
+    onboardingCandidates = [];
+    onboardingSelected = null;
+    byId("onboarding-candidates").replaceChildren();
+    byId("onboarding-candidates-empty").hidden = true;
+    byId("onboarding-truncated").hidden = true;
+    byId("onboarding-selection").hidden = true;
+    onboardingNotice("Peer discovery is unavailable or busy. Nothing was changed.", true);
+  } finally {
+    byId("onboarding-discover").disabled = false;
+  }
+}
+
+function renderOnboardingCandidates() {
+  const rows = byId("onboarding-candidates");
+  rows.replaceChildren();
+  byId("onboarding-candidates-empty").hidden = onboardingCandidates.length !== 0;
+  for (const candidate of onboardingCandidates) {
+    const row = document.createElement("tr");
+    const node = document.createElement("td");
+    const federation = document.createElement("td");
+    const url = document.createElement("td");
+    const trust = document.createElement("td");
+    const action = document.createElement("td");
+    node.textContent = candidate.node_id;
+    federation.textContent = candidate.federation_id;
+    url.textContent = onboardingAdvertisedURL(candidate);
+    const badge = document.createElement("span");
+    badge.className = "peer-state";
+    badge.textContent = "untrusted";
+    trust.append(badge);
+    const select = document.createElement("button");
+    select.type = "button";
+    select.className = "button quiet";
+    select.textContent = "Select";
+    select.addEventListener("click", () => selectOnboardingCandidate(candidate));
+    action.append(select);
+    row.append(node, federation, url, trust, action);
+    rows.append(row);
+  }
+}
+
+// selectOnboardingCandidate is the deliberate user selection gate: candidate
+// data is only shown from the loaded discovery list, never from DOM state.
+function selectOnboardingCandidate(candidate) {
+  if (!candidate || !onboardingCandidates.includes(candidate)) return;
+  onboardingSelected = candidate;
+  byId("onboarding-selection").hidden = false;
+  byId("onboarding-selection-summary").textContent =
+    `Node ${candidate.node_id} in federation ${candidate.federation_id}; advertised URL ${onboardingAdvertisedURL(candidate)}. ` +
+    "Not authenticated until mTLS pairing completes.";
+}
+
+function useOnboardingCandidateForPlan() {
+  if (!onboardingSelected || typeof onboardingSelected.node_id !== "string") return;
+  byId("onboarding-plan-node").value = onboardingSelected.node_id;
+  onboardingNotice("Node ID copied into the handoff-plan form. Load the plan explicitly; nothing was paired or granted.", false);
+}
+
+function onboardingConfigured(value) {
+  if (value === true) return "configured";
+  if (value === false) return "not configured";
+  return "unknown";
+}
+
+function renderOnboardingPlan(nodeID, plan) {
+  byId("onboarding-plan").hidden = false;
+  byId("onboarding-plan-title").textContent =
+    `Peer ${plan.node_id || nodeID} · direction ${plan.direction || "unknown"}`;
+  const content = byId("onboarding-plan-content");
+  content.replaceChildren();
+  smallNoteParagraph(content, `Inbound scopes: ${macroNameList(plan.inbound_scopes)}. Outbound scopes: ${macroNameList(plan.outbound_scopes)}.`);
+  smallNoteParagraph(content,
+    `Configured — outbound URL: ${onboardingConfigured(plan.outbound_url_configured)}; ` +
+    `inbound token: ${onboardingConfigured(plan.inbound_token_configured)}; ` +
+    `outbound token: ${onboardingConfigured(plan.outbound_token_configured)}; ` +
+    `CA trust: ${onboardingConfigured(plan.outbound_ca_trust_configured)}; ` +
+    `CRL: ${onboardingConfigured(plan.outbound_crl_configured)}.`);
+  for (const message of Array.isArray(plan.handoff) ? plan.handoff : []) {
+    if (typeof message === "string") smallNoteParagraph(content, message);
+  }
+  smallNoteParagraph(content, "Manual checkpoints outside this wizard: CA/CSR issuance, private-key generation and installation, CRL refresh, and remote service restart.");
+}
+
+async function loadOnboardingPlan() {
+  const nodeID = byId("onboarding-plan-node").value.trim();
+  byId("onboarding-plan").hidden = true;
+  byId("onboarding-plan-content").replaceChildren();
+  byId("onboarding-plan-missing").hidden = true;
+  if (!onboardingNodeIDPattern.test(nodeID)) {
+    onboardingNotice("A valid peer node ID is required (letters, digits, . _ ~ -, at most 128 characters).", true);
+    return;
+  }
+  byId("onboarding-plan-load").disabled = true;
+  try {
+    const result = await pairingRequest(`/admin/api/v1/federation/onboarding/plan/${encodeURIComponent(nodeID)}`);
+    renderOnboardingPlan(nodeID, result.plan || {});
+    onboardingNotice(`Handoff plan for ${nodeID} loaded. It lists directions and scopes only; token values, endpoints, and certificate paths are never shown.`, false);
+  } catch (error) {
+    if (error.status === 404) {
+      byId("onboarding-plan-missing").hidden = false;
+      onboardingNotice("No handoff plan for this node yet. It becomes available after the peer configuration is prepared; plan data is never inferred.", true);
+    } else {
+      onboardingNotice("Handoff plan is unavailable for this node. Nothing was changed.", true);
+    }
+  } finally {
+    byId("onboarding-plan-load").disabled = false;
   }
 }
 
@@ -1242,7 +1557,7 @@ async function loadRemoteGrants(event) {
     for (const grant of remoteGrants) {
       const option = document.createElement("option");
       option.value = grant.id;
-      option.textContent = `${grant.backend_id} / ${grant.target_id}: ${grant.model_ids.join(", ")} (expires ${new Date(grant.expires_at).toLocaleString()})`;
+      option.textContent = `${grant.backend_id} / ${grant.target_id}: ${ownerGrantScopeLabel(grant)} (${ownerGrantExpiryLabel(grant)})`;
       select.append(option);
     }
     byId("remote-grant-selection").hidden = remoteGrants.length === 0;
@@ -1285,6 +1600,10 @@ function resetRemoteSettingsForm() {
   byId("remote-create-proposal").disabled = false;
   byId("remote-recover-proposal").hidden = true;
   byId("remote-apply").disabled = false;
+  byId("remote-model-id").value = "";
+  byId("remote-model-id").hidden = true;
+  byId("remote-model-note").hidden = true;
+  byId("remote-model-select").hidden = false;
   for (const id of ["setting-context", "setting-fit-context", "setting-fit-target", "setting-cache-ram"]) byId(id).value = "";
   byId("setting-fit").value = "";
   for (const id of ["ack-review", "ack-disruption", "ack-exclusive"]) byId(id).checked = false;
@@ -1300,7 +1619,22 @@ function populateRemoteModels() {
   remoteProposal = null;
   resetRemoteSettingsForm();
   const models = byId("remote-model-select");
+  const modelInput = byId("remote-model-id");
+  const modelNote = byId("remote-model-note");
   models.replaceChildren();
+  if (isAllModelsGrant(remoteGrant)) {
+    // An all-model grant has no enumerable model list: the requester types
+    // the exact model ID. The wildcard itself is never submitted.
+    models.hidden = true;
+    modelInput.hidden = false;
+    modelInput.value = "";
+    modelNote.hidden = false;
+    return;
+  }
+  models.hidden = false;
+  modelInput.hidden = true;
+  modelInput.value = "";
+  modelNote.hidden = true;
   for (const modelID of remoteGrant.model_ids) {
     const option = document.createElement("option");
     option.value = modelID;
@@ -1310,10 +1644,28 @@ function populateRemoteModels() {
   models.value = remoteGrant.model_ids[0] || "";
 }
 
+// remoteModelSelection returns the model ID for the selected grant. A finite
+// grant uses its dropdown; an all-model grant uses the typed ID and never
+// submits the wildcard. Returns null when no valid selection exists.
+function remoteModelSelection() {
+  if (!remoteGrant) return null;
+  if (isAllModelsGrant(remoteGrant)) {
+    const typed = byId("remote-model-id").value.trim();
+    if (!typed || typed === "*") return null;
+    return typed;
+  }
+  const selected = byId("remote-model-select").value;
+  return selected || null;
+}
+
 async function loadRemoteSnapshot() {
   if (!remoteOwner || !remoteGrant) return;
+  const modelID = remoteModelSelection();
+  if (!modelID) {
+    remoteSettingsNotice("Enter the exact model ID covered by this all-model grant; the wildcard is never submitted.", true);
+    return;
+  }
   try {
-    const modelID = byId("remote-model-select").value;
     const result = await pairingRequest("/admin/api/v1/management/settings/snapshot", "POST", {
       owner_node_id: remoteOwner.node_id, backend_id: remoteGrant.backend_id,
       target_id: remoteGrant.target_id, model_id: modelID,
@@ -1556,6 +1908,28 @@ function confirmActionButton(label, confirmMessage, onConfirm) {
   return button;
 }
 
+// isAllModelsGrant reports whether a grant scope is the all-model wildcard:
+// "*" as the sole model_ids element. Anything else is an explicit list.
+function isAllModelsGrant(grant) {
+  return Array.isArray(grant?.model_ids) && grant.model_ids.length === 1 && grant.model_ids[0] === "*";
+}
+
+// ownerGrantScopeLabel renders the grant scope as inert text.
+function ownerGrantScopeLabel(grant) {
+  if (isAllModelsGrant(grant)) return "All models";
+  return (grant.model_ids || []).join(", ");
+}
+
+// ownerGrantExpiryLabel renders the expiry as inert text. An until-revoked
+// grant carries a zero (or absent) expiry; it never formats as a date.
+function ownerGrantExpiryLabel(grant) {
+  const raw = grant?.expires_at;
+  if (!raw) return "Until revoked";
+  const date = new Date(raw);
+  if (Number.isNaN(date.getTime()) || date.getUTCFullYear() <= 1) return "Until revoked";
+  return `Expires ${date.toLocaleString()}`;
+}
+
 function renderOwnerGrants(grantData) {
   const grantsTable = byId("owner-grants");
   grantsTable.replaceChildren();
@@ -1571,8 +1945,8 @@ function renderOwnerGrants(grantData) {
     const expires = document.createElement("td");
     const action = document.createElement("td");
     requester.textContent = grant.requester_node_id;
-    scope.textContent = `${grant.backend_id} / ${grant.target_id}: ${(grant.model_ids || []).join(", ")}`;
-    expires.textContent = new Date(grant.expires_at).toLocaleString();
+    scope.textContent = `${grant.backend_id} / ${grant.target_id}: ${ownerGrantScopeLabel(grant)}`;
+    expires.textContent = ownerGrantExpiryLabel(grant);
     action.append(confirmActionButton("Revoke grant", `Revoke the settings grant for ${grant.requester_node_id} on ${grant.target_id}?`, () => {
       void removePairing(`/admin/api/v1/federation/grants/${encodeURIComponent(grant.id)}`, "Settings grant revoked.");
     }));
@@ -1784,17 +2158,38 @@ async function createOwnerGrant(event) {
     pairingNotice("Explicit grant confirmation is required.", true);
     return;
   }
+  const allModels = byId("grant-all-models").checked;
+  const untilRevoked = byId("grant-until-revoked").checked;
+  if (untilRevoked && !byId("grant-permanent-confirm").checked) {
+    pairingNotice("An until-revoked grant additionally requires its explicit acknowledgment.", true);
+    return;
+  }
+  const modelIDs = allModels ? ["*"] : byId("grant-models").value.split(",").map((value) => value.trim()).filter(Boolean);
+  if (!allModels && modelIDs.length === 0) {
+    pairingNotice("Enter at least one model ID, or select the all-model scope explicitly.", true);
+    return;
+  }
   const input = {
     requester_node_id: byId("grant-requester").value.trim(),
     backend_id: byId("grant-backend").value.trim(),
-    model_ids: byId("grant-models").value.split(",").map((value) => value.trim()).filter(Boolean),
-    expires_in: byId("grant-expiry").value.trim(),
+    model_ids: modelIDs,
     confirm_grant: true,
   };
+  if (untilRevoked) {
+    // Mutually exclusive with expires_in: the key is omitted entirely.
+    input.until_revoked = true;
+  } else {
+    input.expires_in = byId("grant-expiry").value.trim();
+  }
   try {
     await pairingRequest("/admin/api/v1/federation/grants", "POST", input);
     byId("grant-confirm").checked = false;
-    pairingNotice("Target-scoped settings grant approved. Pairing did not grant this scope.");
+    byId("grant-all-models").checked = false;
+    byId("grant-until-revoked").checked = false;
+    byId("grant-permanent-confirm").checked = false;
+    pairingNotice(untilRevoked
+      ? `Settings grant approved${allModels ? " (all models on this target)" : ""}; it stays active until revoked manually.`
+      : "Target-scoped settings grant approved. Pairing did not grant this scope.");
     await refreshDashboard();
   } catch {
     pairingNotice("Owner grant outcome may be unknown. Refresh the grant list before retrying.", true);
@@ -1878,4 +2273,11 @@ byId("ingestion-check-catalog").addEventListener("click", checkIngestionCatalog)
 byId("ingestion-apply").addEventListener("click", applyIngestionProposal);
 byId("ingestion-rollback").addEventListener("click", rollbackIngestion);
 byId("macros-load-form").addEventListener("submit", loadMacroDefinitions);
+byId("owner-review-load").addEventListener("click", loadOwnerReviewCandidates);
+byId("owner-review-cleanup").addEventListener("click", cleanupOwnerReviewCandidates);
+byId("owner-review-inspect").addEventListener("click", inspectOwnerReviewOperation);
+byId("owner-review-submit").addEventListener("click", reviewOwnerReviewOperation);
+byId("onboarding-discover").addEventListener("click", loadOnboardingDiscovery);
+byId("onboarding-plan-load").addEventListener("click", loadOnboardingPlan);
+byId("onboarding-plan-fill").addEventListener("click", useOnboardingCandidateForPlan);
 await refreshDashboard();

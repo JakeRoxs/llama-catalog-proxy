@@ -419,6 +419,10 @@ func (r *Reloader) serveAdminRoute(writer http.ResponseWriter, request *http.Req
 		r.serveAdminManagement(writer, request)
 		return true
 	}
+	if request.URL.Path == adminOnboardingPath || strings.HasPrefix(request.URL.Path, adminOnboardingPath+"/") {
+		r.serveAdminOnboarding(writer, request)
+		return true
+	}
 	if request.URL.Path == adminPairingPath || strings.HasPrefix(request.URL.Path, adminPairingPath+"/") {
 		r.serveAdminPairing(writer, request)
 		return true

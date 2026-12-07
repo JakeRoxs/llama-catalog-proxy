@@ -87,3 +87,111 @@ func TestOwnerGrantStoreRejectsOverlappingAndInvalidGrants(t *testing.T) {
 		t.Fatalf("missing grant directory error = %v", err)
 	}
 }
+
+// TestOwnerGrantAllModelScopeAndUntilRevoked covers the all-model wildcard and
+// until-revoked (zero expiry) grant semantics: the wildcard matches any model
+// on its tuple only, mixed wildcard lists are invalid, an all-model grant
+// conflicts with any overlapping same-tuple grant, and an until-revoked grant
+// stays valid until revoked without ever lapsing on timestamps.
+func TestOwnerGrantAllModelScopeAndUntilRevoked(t *testing.T) {
+	directory, grant := newOwnerGrantFixture(t)
+	wildcard := grant
+	wildcard.ID = "3123456789abcdef0123456789abcdef"
+	wildcard.ModelIDs = []string{OwnerGrantAllModels}
+	if err := CreateOwnerGrant(directory, wildcard); err != nil {
+		t.Fatal(err)
+	}
+	for _, model := range []string{"repo/model-a", "repo/model-b", "future/model"} {
+		if allowed, err := OwnerGrantAuthorizes(directory, "node-b", "manage_settings", "peer-owner", "owner-swap", model); err != nil || !allowed {
+			t.Fatalf("wildcard grant did not authorize %q: %v, %v", model, allowed, err)
+		}
+	}
+	if allowed, err := OwnerGrantAuthorizes(directory, "node-c", "manage_settings", "peer-owner", "owner-swap", "repo/model-a"); err != nil || allowed {
+		t.Fatalf("wildcard grant broadened beyond its requester: %v, %v", allowed, err)
+	}
+	if allowed, err := OwnerGrantAuthorizes(directory, "node-b", "manage_settings", "peer-owner", "other-target", "repo/model-a"); err != nil || allowed {
+		t.Fatalf("wildcard grant broadened beyond its target: %v, %v", allowed, err)
+	}
+	if OwnerGrantAllows(wildcard, "node-b", "manage_settings", "peer-owner", "owner-swap", "", time.Now()) ||
+		OwnerGrantAllows(wildcard, "node-b", "manage_settings", "peer-owner", "owner-swap", "../model", time.Now()) {
+		t.Fatal("wildcard grant authorized an invalid model ID")
+	}
+	// The all-model grant conflicts with any overlapping same-tuple grant.
+	conflict := grant
+	conflict.ID = "4123456789abcdef0123456789abcdef"
+	if err := CreateOwnerGrant(directory, conflict); !errors.Is(err, ErrOwnerGrantConflict) {
+		t.Fatalf("specific grant overlapping an all-model grant error = %v", err)
+	}
+	otherWildcard := wildcard
+	otherWildcard.ID = "5123456789abcdef0123456789abcdef"
+	if err := CreateOwnerGrant(directory, otherWildcard); !errors.Is(err, ErrOwnerGrantConflict) {
+		t.Fatalf("second all-model grant on the same tuple error = %v", err)
+	}
+	// Mixed and duplicated wildcard lists are invalid.
+	for _, models := range [][]string{{OwnerGrantAllModels, "repo/model-a"}, {OwnerGrantAllModels, OwnerGrantAllModels}} {
+		mixed := wildcard
+		mixed.ID = "6123456789abcdef0123456789abcdef"
+		mixed.ModelIDs = models
+		if err := CreateOwnerGrant(directory, mixed); !errors.Is(err, ErrOwnerGrantInvalid) {
+			t.Fatalf("mixed wildcard list %v error = %v", models, err)
+		}
+	}
+	// An until-revoked grant never lapses and works until revoked. Tested in a
+	// fresh store so the fixture grant and wildcard do not overlap its tuple.
+	permanentDirectory := t.TempDir()
+	if err := os.Chmod(permanentDirectory, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	permanent := grant
+	permanent.ID = "7123456789abcdef0123456789abcdef"
+	permanent.ModelIDs = []string{"repo/model-a"}
+	permanent.ExpiresAt = time.Time{}
+	if err := CreateOwnerGrant(permanentDirectory, permanent); err != nil {
+		t.Fatal(err)
+	}
+	future := time.Now().Add(365 * 24 * time.Hour)
+	if allowed, err := OwnerGrantAuthorizesAt(permanentDirectory, "node-b", "manage_settings", "peer-owner", "owner-swap", "repo/model-a", future); err != nil || !allowed {
+		t.Fatalf("until-revoked grant lapsed or was rejected: %v, %v", allowed, err)
+	}
+	// An until-revoked grant conflicts with any new overlapping grant.
+	if err := CreateOwnerGrant(permanentDirectory, grant); !errors.Is(err, ErrOwnerGrantConflict) {
+		t.Fatalf("new grant overlapping an until-revoked grant error = %v", err)
+	}
+	if err := RevokeOwnerGrant(permanentDirectory, permanent.ID); err != nil {
+		t.Fatal(err)
+	}
+	grants, err := ListOwnerGrants(permanentDirectory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stored := range grants {
+		if stored.ID == permanent.ID {
+			t.Fatal("revoked until-revoked grant still stored")
+		}
+	}
+	// A finite existing grant conflicts only while its expiry is ahead of the
+	// new grant's creation; a lapsed finite grant does not block a later grant.
+	lapsedDirectory := t.TempDir()
+	if err := os.Chmod(lapsedDirectory, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	finite := grant
+	finite.ExpiresAt = time.Now().Add(time.Hour)
+	if err := CreateOwnerGrant(lapsedDirectory, finite); err != nil {
+		t.Fatal(err)
+	}
+	later := grant
+	later.ID = "9123456789abcdef0123456789abcdef"
+	later.CreatedAt = time.Now().Add(2 * time.Hour)
+	later.ExpiresAt = later.CreatedAt.Add(time.Hour)
+	if err := CreateOwnerGrant(lapsedDirectory, later); err != nil {
+		t.Fatalf("lapsed finite grant blocked a later grant: %v", err)
+	}
+	stored, err := ListOwnerGrants(lapsedDirectory)
+	if err != nil || len(stored) != 2 {
+		t.Fatalf("listing sequential non-overlapping grants = %d, %v", len(stored), err)
+	}
+	if allowed, err := OwnerGrantAuthorizesAt(lapsedDirectory, "node-b", "manage_settings", "peer-owner", "owner-swap", "repo/model-a", later.CreatedAt.Add(30*time.Minute)); err != nil || !allowed {
+		t.Fatalf("later grant was not usable after prior grant lapsed: %v, %v", allowed, err)
+	}
+}

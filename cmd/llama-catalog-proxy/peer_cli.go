@@ -250,12 +250,13 @@ func runPeerMemberRevoke(args []string, stdout, stderr io.Writer) error {
 
 // peerGrantCreateOptions holds the validated flags for the peer grants create command.
 type peerGrantCreateOptions struct {
-	configPath  string
-	requester   string
-	backend     string
-	models      string
-	expiresIn   string
-	acknowledge bool
+	configPath   string
+	requester    string
+	backend      string
+	models       string
+	expiresIn    string
+	untilRevoked bool
+	acknowledge  bool
 }
 
 func runPeerGrantCreate(args []string, stdout, stderr io.Writer) error {
@@ -269,14 +270,17 @@ func runPeerGrantCreate(args []string, stdout, stderr io.Writer) error {
 }
 
 // parsePeerGrantCreateOptions parses and validates the peer grants create flags,
-// returning the resolved options or a parse/validation error.
+// returning the resolved options or a parse/validation error. An until-revoked
+// grant is the explicit opt-in alternative to a finite lifetime and is mutually
+// exclusive with an explicitly passed --expires-in.
 func parsePeerGrantCreateOptions(args []string, stderr io.Writer) (peerGrantCreateOptions, error) {
 	flags := peerFlags("peer grants create", stderr)
 	configPath := flags.String("config", defaultPeerConfigPath, peerConfigHelpText)
 	requester := flags.String("requester-node", "", "paired requester node ID")
 	backend := flags.String("backend", "", "locally owned backend ID")
-	models := flags.String("models", "", "comma-separated local model IDs")
+	models := flags.String("models", "", "comma-separated local model IDs, or * for all models")
 	expiresIn := flags.String("expires-in", "30d", "grant lifetime from 5m to 90d")
+	untilRevoked := flags.Bool("until-revoked", false, "grant stays valid until revoked instead of expiring")
 	acknowledge := flags.Bool("acknowledge", false, "confirm this owner authorization change")
 	if err := parsePeerFlags(flags, args); err != nil {
 		return peerGrantCreateOptions{}, err
@@ -284,13 +288,23 @@ func parsePeerGrantCreateOptions(args []string, stderr io.Writer) (peerGrantCrea
 	if *requester == "" || *backend == "" || *models == "" || !*acknowledge {
 		return peerGrantCreateOptions{}, errors.New("--requester-node, --backend, --models, and --acknowledge are required")
 	}
+	expiresInExplicit := false
+	flags.Visit(func(flag *flag.Flag) {
+		if flag.Name == "expires-in" {
+			expiresInExplicit = true
+		}
+	})
+	if *untilRevoked && expiresInExplicit {
+		return peerGrantCreateOptions{}, errors.New("--until-revoked cannot be combined with --expires-in")
+	}
 	return peerGrantCreateOptions{
-		configPath:  *configPath,
-		requester:   *requester,
-		backend:     *backend,
-		models:      *models,
-		expiresIn:   *expiresIn,
-		acknowledge: *acknowledge,
+		configPath:   *configPath,
+		requester:    *requester,
+		backend:      *backend,
+		models:       *models,
+		expiresIn:    *expiresIn,
+		untilRevoked: *untilRevoked,
+		acknowledge:  *acknowledge,
 	}, nil
 }
 
@@ -321,24 +335,33 @@ func createOwnerGrant(options peerGrantCreateOptions, out io.Writer) (string, st
 	if len(modelIDs) == 0 || len(modelIDs) > modelconfig.MaxOwnerGrantModels {
 		return "", "", "", errors.New("--models must name between one and 64 models")
 	}
-	for _, modelID := range modelIDs {
-		if _, err := modelconfig.ReadSettingsTarget(target.Directory, target.Filename, targetID, modelID); err != nil {
-			return "", "", "", errors.New("a requested model is not safely configurable on the target")
+	if !modelconfig.OwnerGrantAllModelScope(modelconfig.OwnerGrant{ModelIDs: modelIDs}) {
+		for _, modelID := range modelIDs {
+			if modelID == modelconfig.OwnerGrantAllModels {
+				return "", "", "", errors.New("--models * must be the only model ID")
+			}
+			if _, err := modelconfig.ReadSettingsTarget(target.Directory, target.Filename, targetID, modelID); err != nil {
+				return "", "", "", errors.New("a requested model is not safely configurable on the target")
+			}
 		}
 	}
 	sort.Strings(modelIDs)
-	lifetime, err := time.ParseDuration(strings.TrimSpace(options.expiresIn))
-	if err != nil || lifetime < 5*time.Minute || lifetime > modelconfig.MaxOwnerGrantLifetime {
-		return "", "", "", errors.New("--expires-in must be between 5m and 90d")
+	created := time.Now().UTC()
+	var expiresAt time.Time
+	if !options.untilRevoked {
+		lifetime, err := time.ParseDuration(strings.TrimSpace(options.expiresIn))
+		if err != nil || lifetime < 5*time.Minute || lifetime > modelconfig.MaxOwnerGrantLifetime {
+			return "", "", "", errors.New("--expires-in must be between 5m and 90d")
+		}
+		expiresAt = created.Add(lifetime)
 	}
 	id, err := randomCLIGrantID()
 	if err != nil {
 		return "", "", "", errors.New("could not create owner grant")
 	}
-	created := time.Now().UTC()
 	grant := modelconfig.OwnerGrant{
 		ID: id, RequesterNodeID: options.requester, Action: "manage_settings", BackendID: options.backend, TargetID: targetID,
-		ModelIDs: modelIDs, CreatedAt: created, ExpiresAt: created.Add(lifetime), ApprovedBy: "local_cli",
+		ModelIDs: modelIDs, CreatedAt: created, ExpiresAt: expiresAt, ApprovedBy: "local_cli",
 	}
 	if err := modelconfig.CreateOwnerGrant(grantConfig.Management.DelegatedStore.GrantDirectory, grant); err != nil {
 		return "", "", "", err
@@ -389,7 +412,10 @@ func runPeerGrantRevoke(args []string, stdout, stderr io.Writer) error {
 		var targetID, modelID string
 		for _, grant := range grants {
 			if grant.ID == *grantID {
-				targetID, modelID = grant.TargetID, strings.Join(grant.ModelIDs, ",")
+				targetID = grant.TargetID
+				if !modelconfig.OwnerGrantAllModelScope(grant) {
+					modelID = strings.Join(grant.ModelIDs, ",")
+				}
 				break
 			}
 		}

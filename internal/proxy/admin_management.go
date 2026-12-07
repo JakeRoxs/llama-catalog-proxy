@@ -20,6 +20,13 @@ const auditStoreUnavailableMsg = "audit store unavailable"
 func (r *Reloader) serveAdminManagement(w http.ResponseWriter, req *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	// Owner-side delegated review is a distinct trust boundary: it requires
+	// administer_federation rather than configure_models, so it dispatches
+	// before the configure_models role gate below.
+	if req.URL.Path == adminOwnerReviewPath || strings.HasPrefix(req.URL.Path, adminOwnerReviewPath+"/") {
+		r.serveAdminOwnerReview(w, req)
+		return
+	}
 	subject, ok := r.adminAuth.RequireRole(req, "configure_models")
 	if !ok {
 		r.auditDeniedAdminRole(req)

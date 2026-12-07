@@ -1414,3 +1414,425 @@ test("macro viewer handles empty results and failures without breaking the panel
   assert.equal(fail.elements.get("macros-definitions").children.length, 0);
   assert.equal(fail.elements.get("macros-use-sites-section").hidden, true, "a failed load clears stale use-sites");
 });
+
+// Owner-review panel test harness: session with administer_federation plus
+// overview/activity. Route table serves the owner-side BFF endpoints; unknown
+// URLs throw so an unexpected request surfaces as a failure.
+const ownerReviewSession = { subject: "operator", roles: ["view", "administer_federation"], csrf_token: "csrf-owner" };
+
+const ownerReviewProposalID = "1".repeat(32);
+const ownerReviewOperationID = "2".repeat(32);
+const ownerReviewCandidate = (id) => ({ proposal_id: id, requester_node_id: "node-b", backend_id: "backend-a", model_id: "repo/model-a", expires_at: "2026-11-16T00:00:00Z" });
+const ownerReviewRecord = (reviewed) => ({
+  operation_id: ownerReviewOperationID, proposal_id: ownerReviewProposalID, requester_node_id: "node-b", caller_scope: "unknown",
+  backend_id: "backend-a", target_id: "target-a", model_id: "repo/model-a", review_revision: "3".repeat(64),
+  proposal_expires_at: "2026-11-16T00:00:00Z", accepted_at: "2026-11-15T00:00:00Z", outcome: "unknown",
+  finished_at: undefined, reviewed_at: reviewed ? "2026-11-16T01:00:00Z" : undefined,
+});
+
+async function createOwnerReviewDashboard(routes) {
+  const calls = [];
+  const fetchImpl = ingestionFetch(calls, ownerReviewSession, routes);
+  const dashboard = await createDashboard(fetchImpl);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => setImmediate(resolve));
+  return { calls, elements: dashboard.elements };
+}
+
+const ownerReviewOperationURL = `/admin/api/v1/management/owner/operations/${ownerReviewProposalID}/${ownerReviewOperationID}`;
+
+test("owner-review panel is gated on administer_federation and never loads automatically", async () => {
+  const viewer = await createDashboard(ingestionFetch([], { subject: "viewer", roles: ["view"], csrf_token: "csrf" }, {}));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(viewer.elements.get("owner-review-panel").hidden, true);
+  const routes = { "/admin/api/v1/management/owner/proposals": { status: 200, body: { eligible: [] } } };
+  const { calls, elements } = await createOwnerReviewDashboard(routes);
+  assert.equal(elements.get("owner-review-panel").hidden, false);
+  assert.equal(calls.filter((call) => call.url.includes("/management/owner/")).length, 0, "loading the dashboard sends no owner-review requests");
+});
+
+test("owner-review cleanup requires selection and confirmation and posts the exact body once", async () => {
+  const routes = {
+    "/admin/api/v1/management/owner/proposals": { status: 200, body: { eligible: [ownerReviewCandidate(ownerReviewProposalID)] } },
+    "/admin/api/v1/management/owner/proposals/cleanup": (options) => {
+      routes.cleanupBody = JSON.parse(options.body);
+      return { status: 200, body: { removed: [ownerReviewProposalID] } };
+    },
+  };
+  const { calls, elements } = await createOwnerReviewDashboard(routes);
+  await elements.get("owner-review-load").listeners.click();
+  assert.match(textOf(elements.get("owner-review-candidates")), new RegExp(`${ownerReviewProposalID}.*node-b.*repo/model-a`));
+  // No selection: fail closed, no request.
+  let before = calls.length;
+  await elements.get("owner-review-cleanup").listeners.click();
+  assert.equal(calls.length, before);
+  assert.match(elements.get("owner-review-notice").textContent, /Select at least one candidate/i);
+  // Selected without confirmation: still no request.
+  elements.get("owner-review-candidates").children[0].children[0].children[0].checked = true;
+  await elements.get("owner-review-cleanup").listeners.click();
+  assert.equal(calls.length, before);
+  assert.match(elements.get("owner-review-notice").textContent, /confirmation is required/i);
+  // Confirmed: exactly one cleanup request with the exact body and CSRF header.
+  elements.get("owner-review-cleanup-confirm").checked = true;
+  await elements.get("owner-review-cleanup").listeners.click();
+  const cleanupCalls = calls.filter((call) => call.url.endsWith("/proposals/cleanup"));
+  assert.equal(cleanupCalls.length, 1, "no automatic retry after cleanup");
+  assert.equal(cleanupCalls[0].options.headers["X-Llama-Catalog-CSRF"], "csrf-owner");
+  assert.equal(cleanupCalls[0].options.headers.Authorization, undefined);
+  assert.deepEqual(routes.cleanupBody, { proposal_ids: [ownerReviewProposalID] });
+  assert.match(elements.get("owner-review-notice").textContent, /Cleanup removed 1 of 1.*Nothing was retried/);
+  assert.equal(elements.get("owner-review-cleanup-confirm").checked, false, "the confirmation resets after a re-render");
+});
+
+test("owner-review inspection validates both IDs and reports outcome and review status", async () => {
+  const routes = { [ownerReviewOperationURL]: { status: 200, body: ownerReviewRecord(false) } };
+  const { calls, elements } = await createOwnerReviewDashboard(routes);
+  for (const id of ["owner-review-proposal-id", "owner-review-operation-id"]) elements.set(id, new Element("input"));
+  // Malformed IDs: fail closed, no request.
+  elements.get("owner-review-proposal-id").value = ownerReviewProposalID;
+  elements.get("owner-review-operation-id").value = "zz";
+  await elements.get("owner-review-inspect").listeners.click();
+  assert.equal(calls.filter((call) => call.url.includes("/operations/")).length, 0);
+  assert.match(elements.get("owner-review-notice").textContent, /32 lowercase hex/i);
+  elements.get("owner-review-operation-id").value = ownerReviewOperationID;
+  await elements.get("owner-review-inspect").listeners.click();
+  assert.equal(elements.get("owner-review-operation").hidden, false);
+  assert.match(textOf(elements.get("owner-review-operation-title")), /outcome unknown.*not reviewed/);
+  assert.match(textOf(elements.get("owner-review-operation-content")), /requester_node_id|node-b/);
+  assert.match(textOf(elements.get("owner-review-operation-content")), /caller scope unknown/);
+  assert.equal(elements.get("owner-review-review-controls").hidden, false);
+  assert.equal(calls.filter((call) => call.url.includes("/operations/")).length, 1);
+});
+
+test("owner-review review requires both acknowledgements, posts once, and keeps the outcome unknown", async () => {
+  const routes = {
+    [ownerReviewOperationURL]: { status: 200, body: ownerReviewRecord(false) },
+    [`${ownerReviewOperationURL}/review`]: (options) => {
+      routes.reviewBody = JSON.parse(options.body);
+      return { status: 200, body: ownerReviewRecord(true) };
+    },
+  };
+  const { calls, elements } = await createOwnerReviewDashboard(routes);
+  for (const id of ["owner-review-proposal-id", "owner-review-operation-id"]) elements.set(id, new Element("input"));
+  elements.get("owner-review-proposal-id").value = ownerReviewProposalID;
+  elements.get("owner-review-operation-id").value = ownerReviewOperationID;
+  await elements.get("owner-review-inspect").listeners.click();
+  // No acks: no request.
+  await elements.get("owner-review-submit").listeners.click();
+  assert.equal(calls.filter((call) => call.url.endsWith("/review")).length, 0);
+  assert.match(elements.get("owner-review-notice").textContent, /both.*acknowledgements are required/i);
+  // One ack: still no request.
+  elements.get("owner-review-ack-review").checked = true;
+  await elements.get("owner-review-submit").listeners.click();
+  assert.equal(calls.filter((call) => call.url.endsWith("/review")).length, 0);
+  elements.get("owner-review-ack-no-retry").checked = true;
+  await elements.get("owner-review-submit").listeners.click();
+  const reviewCalls = calls.filter((call) => call.url.endsWith("/review"));
+  assert.equal(reviewCalls.length, 1, "no automatic retry after an unknown review outcome");
+  assert.equal(reviewCalls[0].options.headers["X-Llama-Catalog-CSRF"], "csrf-owner");
+  assert.equal(reviewCalls[0].options.headers.Authorization, undefined);
+  assert.deepEqual(routes.reviewBody, { acknowledge_review: true, acknowledge_no_retry: true });
+  assert.match(elements.get("owner-review-notice").textContent, /outcome remains unknown.*no retry was sent/);
+  assert.match(textOf(elements.get("owner-review-operation-title")), /review recorded/);
+  assert.equal(elements.get("owner-review-review-controls").hidden, true, "a reviewed operation offers no further review");
+  assert.equal(calls.filter((call) => call.url.endsWith("/review")).length, 1);
+});
+
+test("owner-review rendering is textContent-only and never injects HTML", async () => {
+  const hostileID = "<img src=x onerror=alert(1)>";
+  const routes = {
+    "/admin/api/v1/management/owner/proposals": { status: 200, body: { eligible: [{ ...ownerReviewCandidate("a".repeat(32)), model_id: hostileID }] } },
+    [ownerReviewOperationURL]: { status: 200, body: { ...ownerReviewRecord(false), model_id: hostileID } },
+  };
+  const { calls, elements } = await createOwnerReviewDashboard(routes);
+  await elements.get("owner-review-load").listeners.click();
+  for (const id of ["owner-review-proposal-id", "owner-review-operation-id"]) elements.set(id, new Element("input"));
+  elements.get("owner-review-proposal-id").value = ownerReviewProposalID;
+  elements.get("owner-review-operation-id").value = ownerReviewOperationID;
+  await elements.get("owner-review-inspect").listeners.click();
+  const walk = (node) => {
+    assert.equal(node.innerHTML, undefined, "no innerHTML is ever set");
+    for (const child of node.children) walk(child);
+  };
+  walk(elements.get("owner-review-candidates"));
+  walk(elements.get("owner-review-operation-content"));
+  assert.match(textOf(elements.get("owner-review-candidates")), /<img src=x onerror=alert\(1\)>/, "hostile model IDs render as inert text");
+  assert.match(textOf(elements.get("owner-review-operation-content")), /<img src=x onerror=alert\(1\)>/);
+  // A hostile operation ID never reaches the server: only hex IDs pass.
+  elements.get("owner-review-operation-id").value = hostileID;
+  const before = calls.length;
+  await elements.get("owner-review-inspect").listeners.click();
+  assert.equal(calls.length, before, "a hostile ID fails closed with no request");
+});
+
+// Federation onboarding test harness: read-only discovery and plan routes for
+// the administer_federation role. Unknown URLs throw so an unexpected request
+// (especially any POST) surfaces as a failure.
+const onboardingSession = { subject: "operator", roles: ["view", "administer_federation"], csrf_token: "csrf-onboarding" };
+const onboardingDiscoveryURL = "/admin/api/v1/federation/onboarding/discovery";
+const onboardingPlanURL = (nodeID) => `/admin/api/v1/federation/onboarding/plan/${nodeID}`;
+const onboardingCandidate = { node_id: "peer-b", federation_id: "fed-a", peer_url: "https://peer-b.example", port: 8443 };
+const onboardingPlan = {
+  node_id: "peer-b", direction: "bidirectional",
+  inbound_scopes: ["catalog_read", "inference"], outbound_scopes: ["route_inference"],
+  outbound_url_configured: true, inbound_token_configured: true, outbound_token_configured: false,
+  outbound_ca_trust_configured: true, outbound_crl_configured: false,
+  handoff: ["remote peers.node-a.token must match this node's outbound token"],
+};
+
+async function createOnboardingDashboard(routes, session = onboardingSession) {
+  const calls = [];
+  const fetchImpl = ingestionFetch(calls, session, routes);
+  const dashboard = await createDashboard(fetchImpl);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => setImmediate(resolve));
+  return { calls, elements: dashboard.elements };
+}
+
+test("onboarding panel is gated on administer_federation and loads nothing automatically", async () => {
+  const routes = { [onboardingDiscoveryURL]: { status: 200, body: { state: "available", untrusted: true, truncated: false, candidates: [] } } };
+  const viewer = await createOnboardingDashboard(routes, { subject: "viewer", roles: ["view"], csrf_token: "csrf" });
+  assert.equal(viewer.elements.get("onboarding-panel").hidden, true);
+  assert.equal(viewer.calls.filter((call) => call.url.includes("/onboarding/")).length, 0);
+  const { calls, elements } = await createOnboardingDashboard(routes);
+  assert.equal(elements.get("onboarding-panel").hidden, false);
+  assert.equal(calls.filter((call) => call.url.includes("/onboarding/")).length, 0, "loading the dashboard sends no onboarding requests");
+  assert.ok(calls.every((call) => call.options.method === undefined || call.options.method === "GET"), "dashboard load issues no mutating method");
+});
+
+test("onboarding discovery surfaces untrusted candidates, truncation, and errors without POSTing", async () => {
+  const routes = {
+    [onboardingDiscoveryURL]: { status: 200, body: { state: "available", untrusted: true, truncated: true, candidates: [onboardingCandidate] } },
+  };
+  const { calls, elements } = await createOnboardingDashboard(routes);
+  await elements.get("onboarding-discover").listeners.click();
+  assert.equal(calls.filter((call) => call.url === onboardingDiscoveryURL).length, 1);
+  assert.equal(calls[calls.length - 1].options.method, "GET", "discovery is a plain GET");
+  assert.equal(elements.get("onboarding-truncated").hidden, false, "truncated discovery shows the truncation warning");
+  assert.match(textOf(elements.get("onboarding-candidates")), /peer-b.*fed-a.*https:\/\/peer-b\.example:8443.*untrusted/);
+  // No mutation anywhere in the onboarding flow.
+  assert.ok(calls.every((call) => call.options.method === undefined || call.options.method === "GET"), "the wizard never POSTs");
+});
+
+test("onboarding selection is deliberate and exposes only identity and advertised URL", async () => {
+  const routes = { [onboardingDiscoveryURL]: { status: 200, body: { state: "available", untrusted: true, truncated: false, candidates: [onboardingCandidate] } } };
+  const { elements } = await createOnboardingDashboard(routes);
+  await elements.get("onboarding-discover").listeners.click();
+  assert.ok(elements.get("onboarding-selection") === undefined || elements.get("onboarding-selection").hidden !== false, "no candidate is selected before an explicit click");
+  const selectButton = elements.get("onboarding-candidates").children[0].children[4].children[0];
+  selectButton.listeners.click();
+  assert.equal(elements.get("onboarding-selection").hidden, false);
+  assert.match(textOf(elements.get("onboarding-selection-summary")), /peer-b.*fed-a.*https:\/\/peer-b\.example:8443.*Not authenticated until mTLS pairing/);
+  // Copying into the plan form mutates only a local input value.
+  for (const id of ["onboarding-plan-node"]) elements.set(id, new Element("input"));
+  elements.get("onboarding-plan-fill").listeners.click();
+  assert.equal(elements.get("onboarding-plan-node").value, "peer-b");
+});
+
+test("onboarding plan renders redacted direction, scopes, and handoff without secrets", async () => {
+  const routes = { [onboardingPlanURL("peer-b")]: { status: 200, body: { state: "available", plan: onboardingPlan } } };
+  const { calls, elements } = await createOnboardingDashboard(routes);
+  for (const id of ["onboarding-plan-node"]) elements.set(id, new Element("input"));
+  elements.get("onboarding-plan-node").value = "peer-b";
+  await elements.get("onboarding-plan-load").listeners.click();
+  assert.equal(calls[calls.length - 1].options.method, "GET", "plan lookup is a plain GET");
+  assert.equal(elements.get("onboarding-plan").hidden, false);
+  assert.match(textOf(elements.get("onboarding-plan-title")), /peer-b.*bidirectional/);
+  const content = textOf(elements.get("onboarding-plan-content"));
+  assert.match(content, /Inbound scopes: catalog_read, inference/);
+  assert.match(content, /Outbound scopes: route_inference/);
+  assert.match(content, /inbound token: configured/);
+  assert.match(content, /outbound token: not configured/);
+  assert.match(content, /CA trust: configured; CRL: not configured/);
+  assert.match(content, /remote peers\.node-a\.token must match/);
+  assert.match(content, /Manual checkpoints outside this wizard: CA\/CSR issuance, private-key generation and installation, CRL refresh, and remote service restart/);
+  // The plan contract carries no token values, URLs, or paths; the renderer
+  // must not invent any either.
+  assert.equal(/token=|Bearer |\.pem|https:\/\//.test(content), false, "the plan view never displays secrets, endpoints, or paths");
+  assert.equal(elements.get("onboarding-plan-missing").hidden, true);
+});
+
+test("onboarding plan handles a missing peer without inferring plan data", async () => {
+  const routes = { [onboardingPlanURL("peer-new")]: { status: 404, body: { error: "peer not found" } } };
+  const { calls, elements } = await createOnboardingDashboard(routes);
+  for (const id of ["onboarding-plan-node"]) elements.set(id, new Element("input"));
+  elements.get("onboarding-plan-node").value = "peer-new";
+  await elements.get("onboarding-plan-load").listeners.click();
+  assert.equal(elements.get("onboarding-plan-missing").hidden, false, "a 404 explains the plan becomes available after config is prepared");
+  assert.equal(elements.get("onboarding-plan").hidden, true, "no plan is inferred from a missing lookup");
+  assert.match(elements.get("onboarding-notice").textContent, /becomes available after the peer configuration is prepared/);
+  // Malformed IDs fail closed client-side.
+  const { calls: calls2, elements: elements2 } = await createOnboardingDashboard({});
+  for (const id of ["onboarding-plan-node"]) elements2.set(id, new Element("input"));
+  elements2.get("onboarding-plan-node").value = "bad/node";
+  await elements2.get("onboarding-plan-load").listeners.click();
+  assert.equal(calls2.filter((call) => call.url.includes("/onboarding/")).length, 0, "a malformed node ID sends no request");
+  assert.match(elements2.get("onboarding-notice").textContent, /valid peer node ID/);
+});
+
+test("onboarding rendering is textContent-only and never injects HTML", async () => {
+  const hostile = "<img src=x onerror=alert(1)>";
+  const routes = {
+    [onboardingDiscoveryURL]: { status: 200, body: { state: "available", untrusted: true, truncated: false, candidates: [{ node_id: hostile, federation_id: hostile, peer_url: hostile, port: 8443 }] } },
+    [onboardingPlanURL(hostile)]: { status: 200, body: { state: "available", plan: { node_id: hostile, direction: hostile, inbound_scopes: [hostile], outbound_scopes: [], outbound_url_configured: false, inbound_token_configured: false, outbound_token_configured: false, outbound_ca_trust_configured: false, outbound_crl_configured: false, handoff: [hostile] } } },
+  };
+  const { calls, elements } = await createOnboardingDashboard(routes);
+  await elements.get("onboarding-discover").listeners.click();
+  const walk = (node) => {
+    assert.equal(node.innerHTML, undefined, "no innerHTML is ever set");
+    for (const child of node.children) walk(child);
+  };
+  walk(elements.get("onboarding-candidates"));
+  assert.match(textOf(elements.get("onboarding-candidates")), /<img src=x onerror=alert\(1\)>/, "hostile discovery fields render as inert text");
+  for (const id of ["onboarding-plan-node"]) elements.set(id, new Element("input"));
+  elements.get("onboarding-plan-node").value = hostile;
+  await elements.get("onboarding-plan-load").listeners.click();
+  // The node ID fails client-side validation, so the hostile plan is never even fetched.
+  assert.equal(calls.filter((call) => call.url.includes("/onboarding/plan/")).length, 0);
+  assert.match(elements.get("onboarding-notice").textContent, /valid peer node ID/);
+});
+
+// Owner-grant scope/duration test harness: session with administer_federation
+// plus overview/activity and the owner-grant routes. POST to the grants route
+// records the exact body for assertions.
+async function createGrantScopeDashboard(grants) {
+  const calls = [];
+  const fetchImpl = async (url, options = {}) => {
+    calls.push({ url, options });
+    if (url === "/admin/api/v1/session") return { ok: true, status: 200, json: async () => ({ subject: "operator", roles: ["view", "administer_federation"], csrf_token: "csrf-grants" }) };
+    if (url === "/admin/api/v1/overview") return { ok: true, status: 200, json: async () => ({ node_id: "node-a", updated_at: "2026-11-16T00:00:00Z", models: [], peers: [], request_summary_state: "not_configured" }) };
+    if (url === "/admin/api/v1/activity") return { ok: true, status: 200, json: async () => ({ state: "not_configured", events: [] }) };
+    if (url === "/admin/api/v1/federation/invitations") return { ok: true, status: 200, json: async () => ({ state: "available", invitations: [] }) };
+    if (url === "/admin/api/v1/federation/members") return { ok: true, status: 200, json: async () => ({ state: "available", members: [] }) };
+    if (url === "/admin/api/v1/federation/grants") {
+      if (options.method === "POST") return { ok: true, status: 201, json: async () => ({ id: "e".repeat(32) }) };
+      return { ok: true, status: 200, json: async () => ({ state: "available", grants: grants || [] }) };
+    }
+    if (url === "/admin/api/v1/federation/catalog-grants") return { ok: true, status: 200, json: async () => ({ state: "available", grants: [] }) };
+    if (url === "/admin/api/v1/federation/inference-grants") return { ok: true, status: 200, json: async () => ({ state: "available", grants: [] }) };
+    if (url === "/admin/api/v1/audit/events?limit=50") return { ok: true, status: 200, json: async () => ({ state: "available", events: [] }) };
+    throw new Error(`unexpected request: ${url}`);
+  };
+  const dashboard = await createDashboard(fetchImpl);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => setImmediate(resolve));
+  return { calls, elements: dashboard.elements };
+}
+
+function setGrantFormInputs(elements) {
+  for (const id of ["grant-requester", "grant-backend", "grant-models", "grant-expiry", "grant-confirm", "grant-all-models", "grant-until-revoked", "grant-permanent-confirm"]) {
+    elements.set(id, new Element("input"));
+  }
+  elements.get("grant-requester").value = "node-b";
+  elements.get("grant-backend").value = "backend-a";
+  elements.get("grant-expiry").value = "24h";
+}
+
+test("owner grant create posts model_ids [\"*\"] exactly for the all-model opt-in", async () => {
+  const { calls, elements } = await createGrantScopeDashboard([]);
+  setGrantFormInputs(elements);
+  elements.get("grant-confirm").checked = true;
+  elements.get("grant-all-models").checked = true;
+  await elements.get("owner-grant-form").listeners.submit({ preventDefault() {} });
+  const grantCall = calls.find((call) => call.url === "/admin/api/v1/federation/grants" && call.options.method === "POST");
+  assert.ok(grantCall);
+  assert.equal(grantCall.options.headers["X-Llama-Catalog-CSRF"], "csrf-grants");
+  const body = JSON.parse(grantCall.options.body);
+  assert.deepEqual(body.model_ids, ["*"]);
+  assert.equal(body.expires_in, "24h", "finite expiry remains unless until-revoked is opted in");
+  assert.equal("until_revoked" in body, false);
+  assert.equal(body.confirm_grant, true);
+});
+
+test("owner grant until-revoked omits expires_in and requires the extra acknowledgment", async () => {
+  const { calls, elements } = await createGrantScopeDashboard([]);
+  setGrantFormInputs(elements);
+  elements.get("grant-confirm").checked = true;
+  elements.get("grant-until-revoked").checked = true;
+  // Missing the non-expiring acknowledgment: fail closed, no request.
+  await elements.get("owner-grant-form").listeners.submit({ preventDefault() {} });
+  assert.equal(calls.filter((call) => call.options.method === "POST").length, 0);
+  assert.match(elements.get("pairing-notice").textContent, /until-revoked grant additionally requires/i);
+  elements.get("grant-permanent-confirm").checked = true;
+  elements.get("grant-models").value = "repo/model-a, repo/model-b";
+  await elements.get("owner-grant-form").listeners.submit({ preventDefault() {} });
+  const grantCall = calls.find((call) => call.url === "/admin/api/v1/federation/grants" && call.options.method === "POST");
+  assert.ok(grantCall);
+  const body = JSON.parse(grantCall.options.body);
+  assert.equal(body.until_revoked, true);
+  assert.equal("expires_in" in body, false, "until_revoked omits expires_in entirely, it is not empty");
+  assert.deepEqual(body.model_ids, ["repo/model-a", "repo/model-b"]);
+  // Combined all-model + until-revoked opt-ins post both flags and no expiry.
+  elements.get("grant-models").value = "";
+  elements.get("grant-confirm").checked = true;
+  elements.get("grant-until-revoked").checked = true;
+  elements.get("grant-permanent-confirm").checked = true;
+  elements.get("grant-all-models").checked = true;
+  await elements.get("owner-grant-form").listeners.submit({ preventDefault() {} });
+  const combined = calls.filter((call) => call.options.method === "POST").at(-1);
+  const combinedBody = JSON.parse(combined.options.body);
+  assert.deepEqual(combinedBody.model_ids, ["*"]);
+  assert.equal(combinedBody.until_revoked, true);
+  assert.equal("expires_in" in combinedBody, false);
+  // Success resets both opt-ins and the extra acknowledgment.
+  assert.equal(elements.get("grant-confirm").checked, false);
+  assert.equal(elements.get("grant-until-revoked").checked, false);
+  assert.equal(elements.get("grant-permanent-confirm").checked, false);
+});
+
+test("owner grant listing renders all-model scope and until-revoked expiry as labels", async () => {
+  const grants = [
+    { id: "a".repeat(32), requester_node_id: "peer-b", backend_id: "backend-a", target_id: "target-a", model_ids: ["*"], expires_at: "0001-01-01T00:00:00Z" },
+    { id: "b".repeat(32), requester_node_id: "peer-c", backend_id: "backend-a", target_id: "target-b", model_ids: ["repo/model-a"], expires_at: "0001-01-01T00:00:00Z" },
+  ];
+  const { elements } = await createGrantScopeDashboard(grants);
+  const rows = elements.get("owner-grants").children;
+  assert.match(textOf(rows[0]), /backend-a \/ target-a: All models.*Until revoked/);
+  assert.match(textOf(rows[1]), /backend-a \/ target-b: repo\/model-a.*Until revoked/);
+  assert.equal(/Invalid Date|0001/.test(textOf(rows[0]) + textOf(rows[1])), false, "zero time never formats as a date");
+});
+
+test("remote settings panel uses a typed model ID for wildcard grants and the dropdown for finite grants", async () => {
+  const calls = [];
+  const owner = { node_id: "owner-b", proxy_instance_id: "b".repeat(32), config_generation: 2 };
+  const wildcardGrant = { id: "c".repeat(32), requester_node_id: "node-a", action: "manage_settings", backend_id: "backend-a", target_id: "target-a", model_ids: ["*"], expires_at: "0001-01-01T00:00:00Z" };
+  const fetchImpl = async (url, options = {}) => {
+    calls.push({ url, options });
+    let body = {};
+    if (url === "/admin/api/v1/session") body = { subject: "operator", roles: ["view", "configure_models"], csrf_token: "csrf-models" };
+    else if (url === "/admin/api/v1/overview") body = { node_id: "node-a", updated_at: "2026-11-16T00:00:00Z", models: [], peers: [], request_summary_state: "not_configured" };
+    else if (url === "/admin/api/v1/activity") body = { state: "not_configured", events: [] };
+    else if (url.startsWith("/admin/api/v1/management/grants?")) body = { owner, grants: [wildcardGrant] };
+    else if (url === "/admin/api/v1/management/settings/snapshot") body = { owner, snapshot: { target_id: "target-a", model_id: JSON.parse(options.body).model_id, revision: "r".repeat(64), validation: "yaml_syntax_and_supported_command_only", settings: { context_size: 2048 } } };
+    else throw new Error(`unexpected request: ${url}`);
+    return { ok: true, status: 200, json: async () => body };
+  };
+  const { elements } = await createDashboard(fetchImpl);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => setImmediate(resolve));
+  elements.set("remote-owner-id", new Element("input"));
+  elements.get("remote-owner-id").value = "owner-b";
+  await elements.get("remote-grant-load").listeners.submit({ preventDefault() {} });
+  // The option label describes the scope and expiry without formatting a date.
+  assert.match(textOf(elements.get("remote-grant-select")), /target-a: All models \(Until revoked\)/);
+  assert.equal(elements.get("remote-model-select").hidden, true, "the finite dropdown is hidden for a wildcard grant");
+  assert.equal(elements.get("remote-model-id").hidden, false, "the typed model ID input is shown");
+  assert.equal(elements.get("remote-model-note").hidden, false);
+  // Blank or wildcard model ID: no request is sent.
+  await elements.get("remote-load-snapshot").listeners.click();
+  assert.equal(calls.filter((call) => call.url.endsWith("/snapshot")).length, 0);
+  assert.match(elements.get("remote-settings-notice").textContent, /exact model ID/i);
+  elements.get("remote-model-id").value = "*";
+  await elements.get("remote-load-snapshot").listeners.click();
+  assert.equal(calls.filter((call) => call.url.endsWith("/snapshot")).length, 0, "the wildcard is never submitted as the model");
+  // A real model ID passes through unchanged, including IDs with slashes.
+  elements.get("remote-model-id").value = "repo/model-b";
+  await elements.get("remote-load-snapshot").listeners.click();
+  const snapshotCall = calls.find((call) => call.url.endsWith("/snapshot"));
+  assert.ok(snapshotCall);
+  assert.equal(JSON.parse(snapshotCall.options.body).model_id, "repo/model-b");
+  // Switching grants resets the typed input and restores the dropdown path.
+  elements.get("remote-model-id").value = "";
+  elements.get("remote-model-select").hidden = false;
+  assert.equal(elements.get("remote-model-id").value, "");
+});

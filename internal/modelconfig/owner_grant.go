@@ -12,6 +12,11 @@ const (
 	MaxOwnerGrants        = 512
 	MaxOwnerGrantModels   = 64
 	MaxOwnerGrantLifetime = 90 * 24 * time.Hour
+
+	// OwnerGrantAllModels is the sole element of an all-model grant scope.
+	// The wildcard is valid only as the single ModelIDs entry; mixed or
+	// duplicated wildcard lists are invalid.
+	OwnerGrantAllModels = "*"
 )
 
 var (
@@ -37,13 +42,18 @@ func ValidOwnerGrant(grant OwnerGrant) bool {
 	if !ValidDelegatedOperationID(grant.ID) || !identity.ValidNodeID(grant.RequesterNodeID) ||
 		grant.Action != "manage_settings" || !identity.ValidNodeID(grant.BackendID) || !identity.ValidNodeID(grant.TargetID) ||
 		len(grant.ModelIDs) == 0 || len(grant.ModelIDs) > MaxOwnerGrantModels || grant.CreatedAt.IsZero() ||
-		!grant.ExpiresAt.After(grant.CreatedAt) || grant.ExpiresAt.Sub(grant.CreatedAt) > MaxOwnerGrantLifetime ||
 		(grant.ApprovedBy != "oidc_admin" && grant.ApprovedBy != "local_cli") {
 		return false
 	}
+	if !ownerGrantExpiryValid(grant) {
+		return false
+	}
+	if OwnerGrantAllModelScope(grant) {
+		return true
+	}
 	seen := make(map[string]struct{}, len(grant.ModelIDs))
 	for _, modelID := range grant.ModelIDs {
-		if !validOwnerGrantModelID(modelID) {
+		if modelID == OwnerGrantAllModels || !validOwnerGrantModelID(modelID) {
 			return false
 		}
 		if _, duplicate := seen[modelID]; duplicate {
@@ -52,6 +62,29 @@ func ValidOwnerGrant(grant OwnerGrant) bool {
 		seen[modelID] = struct{}{}
 	}
 	return true
+}
+
+// ownerGrantExpiryValid accepts a finite expiry strictly after creation and
+// within the lifetime bound, or a zero expiry marking an until-revoked grant.
+func ownerGrantExpiryValid(grant OwnerGrant) bool {
+	if grant.ExpiresAt.IsZero() {
+		return true
+	}
+	return grant.ExpiresAt.After(grant.CreatedAt) && grant.ExpiresAt.Sub(grant.CreatedAt) <= MaxOwnerGrantLifetime
+}
+
+// OwnerGrantAllModelScope reports whether the grant covers every model ID on
+// its requester/backend/target tuple, encoded as the wildcard as the sole
+// ModelIDs entry.
+func OwnerGrantAllModelScope(grant OwnerGrant) bool {
+	return len(grant.ModelIDs) == 1 && grant.ModelIDs[0] == OwnerGrantAllModels
+}
+
+// OwnerGrantUnexpired reports whether the grant is still active at now. An
+// until-revoked grant (zero expiry) never lapses; a finite grant lapses at
+// its expiry.
+func OwnerGrantUnexpired(grant OwnerGrant, now time.Time) bool {
+	return grant.ExpiresAt.IsZero() || now.Before(grant.ExpiresAt)
 }
 
 func validOwnerGrantModelID(modelID string) bool {
@@ -67,9 +100,12 @@ func validOwnerGrantModelID(modelID string) bool {
 }
 
 func OwnerGrantAllows(grant OwnerGrant, requesterNodeID, action, backendID, targetID, modelID string, now time.Time) bool {
-	if !ValidOwnerGrant(grant) || now.Before(grant.CreatedAt) || !now.Before(grant.ExpiresAt) || grant.RequesterNodeID != requesterNodeID ||
+	if !validOwnerGrantModelID(modelID) || !ValidOwnerGrant(grant) || now.Before(grant.CreatedAt) || !OwnerGrantUnexpired(grant, now) || grant.RequesterNodeID != requesterNodeID ||
 		grant.Action != action || grant.BackendID != backendID || grant.TargetID != targetID {
 		return false
+	}
+	if OwnerGrantAllModelScope(grant) {
+		return true
 	}
 	for _, allowedModel := range grant.ModelIDs {
 		if allowedModel == modelID {

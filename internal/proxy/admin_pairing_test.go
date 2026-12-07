@@ -968,6 +968,13 @@ func TestFindOwnerGrantMetadata(t *testing.T) {
 		t.Fatalf("no models metadata = %q, %q", targetID, modelID)
 	}
 
+	// An all-model wildcard grant audits with a blank model ID.
+	grants = append(grants, modelconfig.OwnerGrant{ID: "grant-4", TargetID: "target-d", ModelIDs: []string{modelconfig.OwnerGrantAllModels}})
+	targetID, modelID = findOwnerGrantMetadata(grants, "grant-4")
+	if targetID != "target-d" || modelID != "" {
+		t.Fatalf("all-model metadata = %q, %q", targetID, modelID)
+	}
+
 	// Grant not found returns blank values.
 	targetID, modelID = findOwnerGrantMetadata(grants, "nonexistent")
 	if targetID != "" || modelID != "" {
@@ -1020,6 +1027,7 @@ func TestValidateOwnerGrantRequest(t *testing.T) {
 		{"invalid expiry", `{"requester_node_id":"node-b","backend_id":"backend-a","model_ids":["model"],"expires_in":"invalid","confirm_grant":true}`},
 		{"expiry too short", `{"requester_node_id":"node-b","backend_id":"backend-a","model_ids":["model"],"expires_in":"1m","confirm_grant":true}`},
 		{"expiry too long", `{"requester_node_id":"node-b","backend_id":"backend-a","model_ids":["model"],"expires_in":"100d","confirm_grant":true}`},
+		{"until-revoked with expiry", `{"requester_node_id":"node-b","backend_id":"backend-a","model_ids":["model"],"expires_in":"24h","until_revoked":true,"confirm_grant":true}`},
 	}
 	for _, testCase := range invalidRequests {
 		t.Run(testCase.name, func(t *testing.T) {
@@ -1051,6 +1059,17 @@ func TestValidateOwnerGrantRequest(t *testing.T) {
 	}
 	if lifetime != 24*time.Hour {
 		t.Fatalf("lifetime = %v", lifetime)
+	}
+
+	// An until-revoked grant is the explicit opt-in with no expiry.
+	response, input, lifetime, ok = validateOwnerGrantRequestBody(
+		`{"requester_node_id":"node-b","backend_id":"backend-a","model_ids":["model"],"until_revoked":true,"confirm_grant":true}`,
+	)
+	if !ok {
+		t.Fatalf("valid until-revoked request rejected: status=%d body=%q", response.Code, response.Body.String())
+	}
+	if !input.UntilRevoked || lifetime != 0 {
+		t.Fatalf("until-revoked request = %+v, lifetime %v", input, lifetime)
 	}
 }
 
@@ -1285,5 +1304,19 @@ func TestValidateOwnerGrantModels(t *testing.T) {
 	}
 	if response.Code != http.StatusBadRequest {
 		t.Fatalf("nonexistent model status = %d", response.Code)
+	}
+
+	// The sole-element wildcard is a valid all-model scope without a target check.
+	response = httptest.NewRecorder()
+	if !validateOwnerGrantModels(response, targetDir, "config.yaml", "target-a", []string{modelconfig.OwnerGrantAllModels}) {
+		t.Fatal("all-model wildcard should pass")
+	}
+	// A mixed wildcard list is invalid.
+	response = httptest.NewRecorder()
+	if validateOwnerGrantModels(response, targetDir, "config.yaml", "target-a", []string{modelconfig.OwnerGrantAllModels, "model"}) {
+		t.Fatal("mixed wildcard list should fail")
+	}
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("mixed wildcard list status = %d", response.Code)
 	}
 }

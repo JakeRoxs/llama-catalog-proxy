@@ -16,7 +16,7 @@ import (
 const maxOwnerGrantRecordBytes = 32 << 10
 
 func CreateOwnerGrant(directory string, grant OwnerGrant) error {
-	if !ValidOwnerGrant(grant) || !grant.ExpiresAt.After(time.Now()) {
+	if !ValidOwnerGrant(grant) || !OwnerGrantUnexpired(grant, time.Now()) {
 		return ErrOwnerGrantInvalid
 	}
 	return withPrivateStore(directory, ErrOwnerGrantStore, func(root *os.Root, dir *os.File) error {
@@ -28,7 +28,7 @@ func CreateOwnerGrant(directory string, grant OwnerGrant) error {
 			return ErrOwnerGrantStore
 		}
 		for _, existing := range grants {
-			if existing.ExpiresAt.After(grant.CreatedAt) && ownerGrantsOverlap(existing, grant) {
+			if ownerGrantsConflict(existing, grant) {
 				return ErrOwnerGrantConflict
 			}
 		}
@@ -169,13 +169,13 @@ func readOwnerGrantFile(root *os.Root, entry os.DirEntry) (OwnerGrant, error) {
 	return grant, nil
 }
 
-// validateOwnerGrantSet sorts grants by ID and rejects any pair that overlaps on
-// the same requester/action/backend/target+model scope.
+// validateOwnerGrantSet sorts grants by ID and rejects any pair whose model scope
+// and active time windows overlap on the same requester/action/backend/target.
 func validateOwnerGrantSet(grants []OwnerGrant) error {
 	sort.Slice(grants, func(i, j int) bool { return grants[i].ID < grants[j].ID })
 	for i := range grants {
 		for j := 0; j < i; j++ {
-			if ownerGrantsOverlap(grants[i], grants[j]) {
+			if ownerGrantsConflict(grants[i], grants[j]) {
 				return ErrOwnerGrantStore
 			}
 		}
@@ -187,6 +187,9 @@ func ownerGrantsOverlap(a, b OwnerGrant) bool {
 	if a.RequesterNodeID != b.RequesterNodeID || a.Action != b.Action || a.BackendID != b.BackendID || a.TargetID != b.TargetID {
 		return false
 	}
+	if OwnerGrantAllModelScope(a) || OwnerGrantAllModelScope(b) {
+		return true
+	}
 	for _, modelA := range a.ModelIDs {
 		for _, modelB := range b.ModelIDs {
 			if modelA == modelB {
@@ -195,4 +198,20 @@ func ownerGrantsOverlap(a, b OwnerGrant) bool {
 		}
 	}
 	return false
+}
+
+// ownerGrantsConflict reports whether grants overlap both in authorization scope
+// and in time. A zero expiry extends its interval until revoked; finite grants
+// use the half-open interval [CreatedAt, ExpiresAt).
+func ownerGrantsConflict(a, b OwnerGrant) bool {
+	if !ownerGrantsOverlap(a, b) {
+		return false
+	}
+	if !a.ExpiresAt.IsZero() && !a.ExpiresAt.After(b.CreatedAt) {
+		return false
+	}
+	if !b.ExpiresAt.IsZero() && !b.ExpiresAt.After(a.CreatedAt) {
+		return false
+	}
+	return true
 }

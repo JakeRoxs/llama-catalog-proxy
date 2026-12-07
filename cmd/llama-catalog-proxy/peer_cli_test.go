@@ -162,6 +162,50 @@ func TestPeerCLIGrantsRespectStaticCeilingAndPersistOwnerGrant(t *testing.T) {
 	verifyGrantAudit(t, paths, grant)
 }
 
+// TestPeerCLIGrantAllModelsUntilRevoked covers the CLI all-model wildcard and
+// until-revoked opt-in: --models * creates an all-model grant that authorizes
+// any model on its tuple, --until-revoked persists a zero expiry that never
+// lapses, and combining --until-revoked with an explicit --expires-in is
+// rejected at parse time.
+func TestPeerCLIGrantAllModelsUntilRevoked(t *testing.T) {
+	root := t.TempDir()
+	configPath, paths, store := setupPeerCLIEnvironment(t, root)
+	defer store.Close()
+
+	// --until-revoked with an explicit --expires-in is rejected.
+	stderr := &bytes.Buffer{}
+	if _, err := parsePeerGrantCreateOptions([]string{
+		"--requester-node", "node-b", "--backend", "backend-a", "--models", "model",
+		"--until-revoked", "--expires-in", "24h", "--acknowledge",
+	}, stderr); err == nil {
+		t.Fatal("--until-revoked with --expires-in should be rejected")
+	}
+
+	createArgs := []string{"grants", "create", "--config", configPath, "--requester-node", "node-b",
+		"--backend", "backend-a", "--models", "*", "--until-revoked", "--acknowledge"}
+	var output bytes.Buffer
+	if err := runPeerCommand(createArgs, &output, &bytes.Buffer{}); err != nil {
+		t.Fatal(err)
+	}
+	var grant modelconfig.OwnerGrant
+	if err := json.Unmarshal(output.Bytes(), &grant); err != nil {
+		t.Fatal(err)
+	}
+	if !grant.ExpiresAt.IsZero() || !modelconfig.OwnerGrantAllModelScope(grant) {
+		t.Fatalf("CLI grant is not an until-revoked all-model grant: %+v", grant)
+	}
+	for _, model := range []string{"model", "other-model", "future/model"} {
+		if allowed, err := modelconfig.OwnerGrantAuthorizes(paths["grants"], "node-b", "manage_settings", "backend-a", "target-a", model); err != nil || !allowed {
+			t.Fatalf("all-model grant did not authorize %q: %v, %v", model, allowed, err)
+		}
+	}
+	if allowed, err := modelconfig.OwnerGrantAuthorizes(paths["grants"], "node-c", "manage_settings", "backend-a", "target-a", "model"); err != nil || allowed {
+		t.Fatalf("all-model grant broadened beyond its requester: %v, %v", allowed, err)
+	}
+	verifyGrantListed(t, configPath, grant)
+	revokeOwnerGrantViaCLI(t, configPath, paths, grant)
+}
+
 // setupPeerCLIEnvironment creates the temporary directory structure, writes the peer
 // CLI configuration and target config, opens the pairing store and registers the
 // node-b member. It returns the config path, the directory paths and the store whose

@@ -308,7 +308,7 @@ func (r *Reloader) servePeerDelegatedSettingsGrants(w http.ResponseWriter, req *
 	active := make([]modelconfig.OwnerGrant, 0, len(grants))
 	now := time.Now()
 	for _, grant := range grants {
-		if grant.RequesterNodeID == requester && grant.Action == "manage_settings" && now.Before(grant.ExpiresAt) {
+		if grant.RequesterNodeID == requester && grant.Action == "manage_settings" && modelconfig.OwnerGrantUnexpired(grant, now) {
 			active = append(active, grant)
 		}
 	}

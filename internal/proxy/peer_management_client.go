@@ -252,7 +252,7 @@ func validateDelegatedGrantsResponse(response *http.Response, owner, requesterNo
 		return modelconfig.DelegatedOwner{}, nil, errDelegationPeerResponse
 	}
 	for _, grant := range result.Grants {
-		if !modelconfig.ValidOwnerGrant(grant) || grant.RequesterNodeID != requesterNodeID || grant.Action != "manage_settings" || !time.Now().Before(grant.ExpiresAt) {
+		if !modelconfig.ValidOwnerGrant(grant) || grant.RequesterNodeID != requesterNodeID || grant.Action != "manage_settings" || !modelconfig.OwnerGrantUnexpired(grant, time.Now()) {
 			return modelconfig.DelegatedOwner{}, nil, errDelegationPeerResponse
 		}
 	}

@@ -297,8 +297,32 @@ authenticates each local user through an OIDC provider. The `view` role sees the
 summary, bounded request aggregates, and recent request activity. The activity panel is manually
 refreshed from in-memory `request_history`; it is not a process-log viewer. Users with
 `administer_federation` can create/join invitations, revoke paired identities, and approve/revoke
-target-scoped settings grants. Pairing changes only identity membership; it does not grant operation
-scopes. No general YAML editor or remote shell is available.
+target-scoped settings grants. They also see two additional panels on the same admin origin,
+separate from the token-gated machine-to-machine management listener routes documented below and in
+the federation guide:
+
+- A read-only onboarding readiness panel backed by
+  `GET /admin/api/v1/federation/onboarding/discovery` and
+  `GET /admin/api/v1/federation/onboarding/plan/{nodeID}`. Discovery candidates are explicitly
+  untrusted mDNS hints; the panel never pairs, grants, or enrolls. CA/CSR issuance, private-key
+  protection, CRL publication, and service restarts remain manual operator-PKI steps. See
+  [onboarding readiness](federation.md#onboarding-readiness-panel).
+- An owner review panel backed by `GET /admin/api/v1/management/owner/proposals`,
+  `POST /admin/api/v1/management/owner/proposals/cleanup`, and
+  `GET|POST /admin/api/v1/management/owner/operations/{proposalID}/{operationID}[/review]`.
+  Review of an unknown delegated-operation outcome records only that review; the outcome stays
+  unknown and no retry is enabled. See [remote settings delegation](federation.md#remote-settings-delegation).
+
+All panel mutations use the same per-session CSRF token and same-origin enforcement as the other
+admin BFF actions; GET inspection routes require only the authenticated `administer_federation`
+session. No secrets, tokens, or credential values are returned by these panel APIs. Pairing changes
+only identity membership; it does not grant operation scopes. Owner settings grants support two
+explicit higher-risk opt-ins — the all-model `model_ids:["*"]` scope and until-revoked (no-expiry)
+grants — each requiring its own checkbox confirmation on top of the normal grant confirmation, and
+each remaining bound to the same requester/backend/target tuple. Finite expiries remain the
+recommended default; see [remote settings delegation](federation.md#remote-settings-delegation) for
+the full boundary and the both-nodes-compatible-version requirement. No general YAML editor or
+remote shell is available.
 
 Register a confidential OIDC client with authorization-code flow and PKCE S256. Its exact callback URI
 must match `redirect_url`:

@@ -53,6 +53,61 @@ func TestDelegatedOwnerGrantIntersectionAndLegacyBoundary(t *testing.T) {
 	}
 }
 
+// TestDelegatedOwnerGrantWildcardAndUntilRevoked covers the delegated
+// authorization path for all-model wildcard grants and until-revoked (zero
+// expiry) grants: the wildcard matches any model on its tuple only, and an
+// until-revoked grant remains authorized long after its creation.
+func TestDelegatedOwnerGrantWildcardAndUntilRevoked(t *testing.T) {
+	directory := t.TempDir()
+	if err := os.Chmod(directory, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	wildcard := modelconfig.OwnerGrant{
+		ID: "0123456789abcdef0123456789abcdef", RequesterNodeID: "node-b", Action: "manage_settings",
+		BackendID: "backend-a", TargetID: "target-a", ModelIDs: []string{modelconfig.OwnerGrantAllModels},
+		CreatedAt: now, ExpiresAt: time.Time{}, ApprovedBy: "oidc_admin",
+	}
+	if err := modelconfig.CreateOwnerGrant(directory, wildcard); err != nil {
+		t.Fatal(err)
+	}
+	state := &reloaderState{
+		peer: &config.PeerConfig{FederationID: "lab.example"},
+		management: &config.ManagementConfig{DelegatedStore: &config.DelegatedStoreConfig{
+			GrantDirectory: directory, ProposalDirectory: filepath.Join(directory, "proposals"), OperationDirectory: filepath.Join(directory, "operations"),
+		}},
+	}
+	for _, model := range []string{"model-a", "model-b", "future-model"} {
+		if !delegatedOwnerGrantAllows(state, "node-b", "backend-a", "target-a", model) {
+			t.Fatalf("wildcard until-revoked grant did not authorize %q", model)
+		}
+	}
+	if delegatedOwnerGrantAllows(state, "node-c", "backend-a", "target-a", "model-a") ||
+		delegatedOwnerGrantAllows(state, "node-b", "backend-b", "target-a", "model-a") ||
+		delegatedOwnerGrantAllows(state, "node-b", "backend-a", "target-b", "model-a") {
+		t.Fatal("wildcard until-revoked grant broadened beyond its tuple")
+	}
+	// A specific grant on the same tuple conflicts with the all-model grant.
+	specific := modelconfig.OwnerGrant{
+		ID: "1123456789abcdef0123456789abcdef", RequesterNodeID: "node-b", Action: "manage_settings",
+		BackendID: "backend-a", TargetID: "target-a", ModelIDs: []string{"model-a"},
+		CreatedAt: now, ExpiresAt: now.Add(time.Hour), ApprovedBy: "oidc_admin",
+	}
+	if err := modelconfig.CreateOwnerGrant(directory, specific); !errors.Is(err, modelconfig.ErrOwnerGrantConflict) {
+		t.Fatalf("specific grant overlapping all-model grant error = %v", err)
+	}
+	// The until-revoked grant is still authorized far in the future and until revoked.
+	if allowed, err := modelconfig.OwnerGrantAuthorizesAt(directory, "node-b", "manage_settings", "backend-a", "target-a", "model-a", now.Add(365*24*time.Hour)); err != nil || !allowed {
+		t.Fatalf("until-revoked grant lapsed: %v, %v", allowed, err)
+	}
+	if err := modelconfig.RevokeOwnerGrant(directory, wildcard.ID); err != nil {
+		t.Fatal(err)
+	}
+	if allowed, err := modelconfig.OwnerGrantAuthorizes(directory, "node-b", "manage_settings", "backend-a", "target-a", "model-a"); err != nil || allowed {
+		t.Fatalf("revoked until-revoked grant still authorized: %v, %v", allowed, err)
+	}
+}
+
 func TestCreateDelegatedProposalRechecksDurableGrant(t *testing.T) {
 	ca, caKey, roots := newPeerIdentityTestCA(t)
 	_, clientLeaf := newPeerIdentityTestPair(t, ca, caKey, "lab.example", "node-b")
