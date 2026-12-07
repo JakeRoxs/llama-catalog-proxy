@@ -3,8 +3,21 @@ run-name: Publish container image ${{ inputs.version || github.ref_name }}
 
 on:
   push:
+    branches:
+      - main
     tags:
       - "v*"
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - go.mod
+      - go.sum
+      - "cmd/**"
+      - "internal/**"
+      - ".github/workflows/release.yml"
+      - "!cmd/**/*_test.go"
+      - "!internal/**/*_test.go"
+      - "!internal/proxy/benchmark_ui/*.test.cjs"
   workflow_dispatch:
     inputs:
       version:
@@ -19,6 +32,9 @@ env:
 jobs:
   publish:
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'staging-publish' || format('publish-{0}', github.run_id) }}
+      cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     permissions:
       contents: read
       packages: write
@@ -26,11 +42,51 @@ jobs:
       id-token: write
 
     steps:
-      - name: Validate and normalize image version
+      - name: Select publish mode
+        id: mode
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GIT_REF: ${{ github.ref }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          if [[ "$EVENT_NAME" == "push" && "$GIT_REF" == "refs/heads/main" ]]; then
+            {
+              echo "staging=true"
+              echo "ref=$COMMIT_SHA"
+            } >> "$GITHUB_OUTPUT"
+          else
+            {
+              echo "staging=false"
+              echo "ref=$GIT_REF"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check out selected source ref
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.mode.outputs.ref }}
+
+      - name: Resolve source identity
+        id: source
+        run: |
+          {
+            echo "sha=$(git rev-parse --short=7 HEAD)"
+            echo "commit=$(git rev-parse HEAD)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Determine image version
         id: version
         env:
+          STAGING: ${{ steps.mode.outputs.staging }}
           VERSION_INPUT: ${{ inputs.version || github.ref_name }}
+          STAGING_SHA: ${{ steps.source.outputs.sha }}
         run: |
+          if [[ "$STAGING" == "true" ]]; then
+            # "sha" prefix keeps the prerelease identifier non-numeric: a short SHA
+            # with a leading zero would otherwise be an invalid SemVer numeric identifier.
+            echo "version=0.0.0-staging.sha${STAGING_SHA}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           version="$VERSION_INPUT"
           if [[ "$version" != v* ]]; then
             version="v$version"
@@ -41,19 +97,6 @@ jobs:
           fi
           {
             echo "version=$version"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Check out selected source ref
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.ref }}
-
-      - name: Resolve source identity
-        id: source
-        run: |
-          {
-            echo "sha=$(git rev-parse --short=7 HEAD)"
-            echo "commit=$(git rev-parse HEAD)"
           } >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
@@ -72,10 +115,12 @@ jobs:
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: |
-            type=semver,pattern={{version}},value=${{ steps.version.outputs.version }}
-            type=semver,pattern={{major}}.{{minor}},value=${{ steps.version.outputs.version }}
-            type=raw,value=sha-${{ steps.source.outputs.sha }}
-            type=raw,value=latest,enable=${{ !contains(steps.version.outputs.version, '-') }}
+            type=semver,pattern={{version}},value=${{ steps.version.outputs.version }},enable=${{ steps.mode.outputs.staging != 'true' }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ steps.version.outputs.version }},enable=${{ steps.mode.outputs.staging != 'true' }}
+            type=raw,value=sha-${{ steps.source.outputs.sha }},enable=${{ steps.mode.outputs.staging != 'true' }}
+            type=raw,value=latest,enable=${{ steps.mode.outputs.staging != 'true' && !contains(steps.version.outputs.version, '-') }}
+            type=raw,value=staging,enable=${{ steps.mode.outputs.staging == 'true' }}
+            type=raw,value=staging-sha-${{ steps.source.outputs.sha }},enable=${{ steps.mode.outputs.staging == 'true' }}
 
       - name: Record build date
         id: build
