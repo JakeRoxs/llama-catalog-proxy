@@ -3,7 +3,6 @@ package proxy
 import (
 	"bytes"
 	"context"
-	"crypto/subtle"
 	"embed"
 	"encoding/json"
 	"errors"
@@ -25,6 +24,12 @@ import (
 var benchmarkAssets embed.FS
 
 const maxBenchmarkJSONBytes = 8192
+
+const (
+	benchmarkJobsPath     = "/benchmark/v1/jobs"
+	benchmarkJobsPrefix   = benchmarkJobsPath + "/"
+	benchmarkCancelSuffix = "/cancel"
+)
 
 // benchmarkCatalogUnavailable is the fail-closed message used when the cached
 // catalog cannot be resolved for benchmark model discovery or job starts.
@@ -102,18 +107,59 @@ func validateBenchmarkManagementDirectories(directory string, management *config
 func (r *Reloader) serveBenchmark(w http.ResponseWriter, req *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	if req.URL.RawQuery != "" || !sameBenchmarkOrigin(req) {
+	if req.URL.RawQuery != "" || req.URL.RawPath != "" || req.URL.ForceQuery || !sameBenchmarkOrigin(req) {
 		http.Error(w, "invalid request origin or query", http.StatusForbidden)
 		return
 	}
 	if req.Method == http.MethodGet && r.serveBenchmarkAsset(w, req) {
 		return
 	}
-	if !publicBenchmarkReadOnlyRequest(r.benchmark.config, req) && !benchmarkBearerAuthorized(req, r.benchmark.config.Token) {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	if publicBenchmarkReadOnlyRequest(r.benchmark.config, req) {
+		r.serveBenchmarkRuns(w)
+		return
+	}
+	if !r.benchmarkAuthorized(w, req) {
 		return
 	}
 	r.dispatchBenchmark(w, req)
+}
+
+// benchmarkRouteRole maps a benchmark request to the administrator role it
+// requires. Job start and cancel require operate; every other protected
+// request (GET reads and the compare POST) requires view.
+func benchmarkRouteRole(req *http.Request) string {
+	if req.Method == http.MethodPost && (req.URL.Path == benchmarkJobsPath ||
+		(strings.HasPrefix(req.URL.Path, benchmarkJobsPrefix) && strings.HasSuffix(req.URL.Path, benchmarkCancelSuffix))) {
+		return "operate"
+	}
+	return "view"
+}
+
+// benchmarkAuthorized applies the shared administrator session guard to the
+// benchmark surface: an active session holding the role the route requires,
+// and for non-GET requests the session CSRF token on a same-origin request.
+// Denied roles are audited. The legacy benchmark bearer credential no longer
+// authorizes anything.
+func (r *Reloader) benchmarkAuthorized(w http.ResponseWriter, req *http.Request) bool {
+	if r.adminAuth == nil {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return false
+	}
+	if _, ok := r.adminAuth.sessionForRequest(req); !ok {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return false
+	}
+	if _, ok := r.adminAuth.RequireRole(req, benchmarkRouteRole(req)); !ok {
+		r.auditDeniedAdminRole(req)
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return false
+	}
+	if req.Method != http.MethodGet && !r.adminAuth.RequireCSRF(req) {
+		r.auditDeniedAdminRole(req)
+		http.Error(w, "invalid CSRF token or origin", http.StatusForbidden)
+		return false
+	}
+	return true
 }
 
 // dispatchBenchmark routes an already-authorized benchmark request to its
@@ -121,9 +167,9 @@ func (r *Reloader) serveBenchmark(w http.ResponseWriter, req *http.Request) {
 // switch this replaced.
 func (r *Reloader) dispatchBenchmark(w http.ResponseWriter, req *http.Request) {
 	switch {
-	case req.URL.Path == "/benchmark/v1/jobs" && req.Method == http.MethodPost:
+	case req.URL.Path == benchmarkJobsPath && req.Method == http.MethodPost:
 		r.startBenchmarkJob(w, req)
-	case strings.HasPrefix(req.URL.Path, "/benchmark/v1/jobs/"):
+	case strings.HasPrefix(req.URL.Path, benchmarkJobsPrefix):
 		r.benchmarkJob(w, req)
 	case req.URL.Path == "/benchmark/v1/runs" && req.Method == http.MethodGet:
 		r.serveBenchmarkRuns(w)
@@ -193,12 +239,6 @@ func (r *Reloader) serveBenchmarkAsset(w http.ResponseWriter, req *http.Request)
 		r.logger.Warn("benchmark UI response failed", "error", err)
 	}
 	return true
-}
-
-func benchmarkBearerAuthorized(req *http.Request, token string) bool {
-	authorization := req.Header.Values("Authorization")
-	return len(authorization) == 1 && strings.HasPrefix(authorization[0], "Bearer ") &&
-		subtle.ConstantTimeCompare([]byte(strings.TrimPrefix(authorization[0], "Bearer ")), []byte(token)) == 1
 }
 
 func publicBenchmarkReadOnlyRequest(config config.BenchmarkConfig, req *http.Request) bool {
@@ -511,25 +551,9 @@ func normalizeBenchmarkWorkloadMode(mode benchmark.WorkloadMode) (benchmark.Work
 }
 
 func (r *Reloader) benchmarkJob(w http.ResponseWriter, req *http.Request) {
-	id := strings.TrimPrefix(req.URL.Path, "/benchmark/v1/jobs/")
-	if req.Method == http.MethodPost && strings.HasSuffix(id, "/cancel") {
-		id = strings.TrimSuffix(id, "/cancel")
-		if err := r.benchmark.jobs.Cancel(id); err != nil {
-			http.Error(w, "benchmark job unavailable or finished", http.StatusConflict)
-			return
-		}
-		// Status re-verifies the request ID against the manager-held job.
-		// If cancellation completed and a different job became active in
-		// the interim, the ID no longer matches and the fixed conflict
-		// response is returned instead of echoing a stale or foreign ID.
-		// The echoed value comes from the manager's JobStatus, not the
-		// request path.
-		job, err := r.benchmark.jobs.Status(id)
-		if err != nil {
-			http.Error(w, "benchmark job unavailable or finished", http.StatusConflict)
-			return
-		}
-		writeJSON(r.logger, w, http.StatusAccepted, map[string]string{"job_id": job.ID, "state": "cancel_requested"})
+	id := strings.TrimPrefix(req.URL.Path, benchmarkJobsPrefix)
+	if req.Method == http.MethodPost && strings.HasSuffix(id, benchmarkCancelSuffix) {
+		r.cancelBenchmarkJob(w, strings.TrimSuffix(id, benchmarkCancelSuffix))
 		return
 	}
 	if req.Method != http.MethodGet {
@@ -548,6 +572,25 @@ func (r *Reloader) benchmarkJob(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	writeJSON(r.logger, w, http.StatusOK, job)
+}
+
+// cancelBenchmarkJob cancels the job with the given ID and reports the
+// cancel-requested state. The status re-verifies the request ID against the
+// manager-held job. If cancellation completed and a different job became
+// active in the interim, the ID no longer matches and the fixed conflict
+// response is returned instead of echoing a stale or foreign ID. The echoed
+// value comes from the manager's JobStatus, not the request path.
+func (r *Reloader) cancelBenchmarkJob(w http.ResponseWriter, id string) {
+	if err := r.benchmark.jobs.Cancel(id); err != nil {
+		http.Error(w, "benchmark job unavailable or finished", http.StatusConflict)
+		return
+	}
+	job, err := r.benchmark.jobs.Status(id)
+	if err != nil {
+		http.Error(w, "benchmark job unavailable or finished", http.StatusConflict)
+		return
+	}
+	writeJSON(r.logger, w, http.StatusAccepted, map[string]string{"job_id": job.ID, "state": "cancel_requested"})
 }
 
 func (r *Reloader) compareBenchmarkRuns(w http.ResponseWriter, req *http.Request) {

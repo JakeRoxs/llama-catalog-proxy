@@ -33,6 +33,9 @@ const (
 	adminSessionCookieHTTP = "lcp_admin"
 	adminStateCookieHTTP   = "lcp_oidc_state"
 	adminCSRFHeader        = "X-Llama-Catalog-CSRF"
+	// adminDefaultReturnPath is the post-login redirect when the login
+	// request carried no explicit next value.
+	adminDefaultReturnPath = "/admin/"
 	maxAdminPending        = 128
 	maxAdminSessions       = 256
 	adminTransactionTTL    = 5 * time.Minute
@@ -59,6 +62,7 @@ type adminAuth struct {
 type oidcLoginTransaction struct {
 	nonce     string
 	verifier  string
+	returnTo  string
 	expiresAt time.Time
 }
 
@@ -138,7 +142,12 @@ func (a *adminAuth) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 }
 
 func (a *adminAuth) login(w http.ResponseWriter, req *http.Request) {
-	if req.Method != http.MethodGet || req.URL.RawQuery != "" || req.URL.RawPath != "" {
+	if req.Method != http.MethodGet || req.URL.RawPath != "" {
+		http.Error(w, "invalid login request", http.StatusBadRequest)
+		return
+	}
+	returnTo, ok := adminLoginReturnPath(req)
+	if !ok {
 		http.Error(w, "invalid login request", http.StatusBadRequest)
 		return
 	}
@@ -168,7 +177,7 @@ func (a *adminAuth) login(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "too many pending logins", http.StatusServiceUnavailable)
 		return
 	}
-	a.pending[state] = oidcLoginTransaction{nonce: nonce, verifier: verifier, expiresAt: now.Add(adminTransactionTTL)}
+	a.pending[state] = oidcLoginTransaction{nonce: nonce, verifier: verifier, returnTo: returnTo, expiresAt: now.Add(adminTransactionTTL)}
 	a.mu.Unlock()
 	http.SetCookie(w, &http.Cookie{
 		Name: a.stateCookieName(), Value: state, Path: "/", Secure: a.cookieSecure(), HttpOnly: true,
@@ -186,6 +195,24 @@ func (a *adminAuth) stateCookieName() string {
 		return adminStateCookieHTTP
 	}
 	return adminStateCookie
+}
+
+// adminLoginReturnPath validates the optional next query parameter. Only the
+// fixed "benchmark" value is accepted, mapping to the fixed /benchmark/
+// return path. Any other value, duplicate, or unknown query parameter is
+// rejected; with no query the admin default applies.
+func adminLoginReturnPath(req *http.Request) (string, bool) {
+	switch req.URL.RawQuery {
+	case "":
+		if req.URL.ForceQuery {
+			return "", false
+		}
+		return "", true
+	case "next=benchmark":
+		return "/benchmark/", true
+	default:
+		return "", false
+	}
 }
 
 func (a *adminAuth) sessionCookieName() string {
@@ -207,28 +234,25 @@ func (a *adminAuth) callback(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "invalid authentication callback", http.StatusBadRequest)
 		return
 	}
-	query := req.URL.Query()
-	stateValues, codeValues := query["state"], query["code"]
-	stateCookie, err := req.Cookie(a.stateCookieName())
-	if err != nil || len(stateValues) != 1 || len(codeValues) != 1 || codeValues[0] == "" ||
-		stateValues[0] == "" || subtle.ConstantTimeCompare([]byte(stateValues[0]), []byte(stateCookie.Value)) != 1 {
+	state, code, ok := a.callbackRequestParams(req)
+	if !ok {
 		a.clearCookie(w, a.stateCookieName(), "/")
 		http.Error(w, "invalid authentication callback", http.StatusBadRequest)
 		return
 	}
-	if query.Get("error") != "" {
-		a.removeTransaction(stateValues[0])
+	if req.URL.Query().Get("error") != "" {
+		a.removeTransaction(state)
 		a.clearCookie(w, a.stateCookieName(), "/")
 		http.Error(w, "authentication was not completed", http.StatusUnauthorized)
 		return
 	}
-	transaction, ok := a.takeTransaction(stateValues[0], time.Now())
+	transaction, ok := a.takeTransaction(state, time.Now())
 	a.clearCookie(w, a.stateCookieName(), "/")
 	if !ok {
 		http.Error(w, "authentication transaction expired", http.StatusBadRequest)
 		return
 	}
-	provider, oauth, verifier, err := a.oidc(req.Context())
+	_, oauth, verifier, err := a.oidc(req.Context())
 	if err != nil {
 		a.logger.Warn("management OIDC provider unavailable", "error", err)
 		http.Error(w, "identity provider unavailable", http.StatusServiceUnavailable)
@@ -237,35 +261,8 @@ func (a *adminAuth) callback(w http.ResponseWriter, req *http.Request) {
 	ctx, cancel := context.WithTimeout(req.Context(), adminOIDCTimeout)
 	defer cancel()
 	ctx = context.WithValue(ctx, oauth2.HTTPClient, a.httpClient)
-	token, err := oauth.Exchange(ctx, codeValues[0], oauth2.VerifierOption(transaction.verifier))
+	idToken, err := a.exchangeAndVerifyOIDCToken(ctx, oauth, verifier, code, transaction)
 	if err != nil {
-		var retrieveErr *oauth2.RetrieveError
-		if errors.As(err, &retrieveErr) {
-			status := 0
-			if retrieveErr.Response != nil {
-				status = retrieveErr.Response.StatusCode
-			}
-			a.logger.Warn("management OIDC code exchange failed", "error_code", retrieveErr.ErrorCode, "status", status)
-		} else {
-			a.logger.Warn("management OIDC code exchange failed", "error_type", fmt.Sprintf("%T", err))
-		}
-		http.Error(w, adminAuthFailedMsg, http.StatusUnauthorized)
-		return
-	}
-	rawIDToken, ok := token.Extra("id_token").(string)
-	if !ok || rawIDToken == "" {
-		a.logger.Warn("management OIDC token response omitted ID token")
-		http.Error(w, adminAuthFailedMsg, http.StatusUnauthorized)
-		return
-	}
-	idToken, err := verifier.Verify(ctx, rawIDToken)
-	if err != nil {
-		a.logger.Warn("management OIDC ID-token verification failed")
-		http.Error(w, adminAuthFailedMsg, http.StatusUnauthorized)
-		return
-	}
-	if subtle.ConstantTimeCompare([]byte(idToken.Nonce), []byte(transaction.nonce)) != 1 {
-		a.logger.Warn("management OIDC nonce validation failed")
 		http.Error(w, adminAuthFailedMsg, http.StatusUnauthorized)
 		return
 	}
@@ -291,21 +288,88 @@ func (a *adminAuth) callback(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	now := time.Now()
-	a.mu.Lock()
-	a.purgeExpiredLocked(now)
-	if len(a.sessions) >= maxAdminSessions {
-		a.mu.Unlock()
+	session := adminSession{subject: idToken.Subject, roles: roles, csrf: csrf, lastSeen: now, expiresAt: now.Add(a.sessionTTL)}
+	if !a.addAdminSession(sessionID, session) {
 		http.Error(w, "too many active admin sessions", http.StatusServiceUnavailable)
 		return
 	}
-	a.sessions[sessionID] = adminSession{subject: idToken.Subject, roles: roles, csrf: csrf, lastSeen: now, expiresAt: now.Add(a.sessionTTL)}
-	a.mu.Unlock()
 	http.SetCookie(w, &http.Cookie{
 		Name: a.sessionCookieName(), Value: sessionID, Path: "/", Secure: a.cookieSecure(), HttpOnly: true,
 		SameSite: http.SameSiteLaxMode, MaxAge: int(a.sessionTTL.Seconds()),
 	})
-	http.Redirect(w, req, "/admin/", http.StatusSeeOther)
-	_ = provider
+	returnTo := transaction.returnTo
+	if returnTo == "" {
+		returnTo = adminDefaultReturnPath
+	}
+	http.Redirect(w, req, returnTo, http.StatusSeeOther)
+}
+
+// callbackRequestParams validates the nonempty state and code query values
+// and matches the state cookie against the state parameter in constant time.
+func (a *adminAuth) callbackRequestParams(req *http.Request) (state, code string, ok bool) {
+	query := req.URL.Query()
+	stateValues, codeValues := query["state"], query["code"]
+	stateCookie, err := req.Cookie(a.stateCookieName())
+	if err != nil || len(stateValues) != 1 || len(codeValues) != 1 || codeValues[0] == "" ||
+		stateValues[0] == "" || subtle.ConstantTimeCompare([]byte(stateValues[0]), []byte(stateCookie.Value)) != 1 {
+		return "", "", false
+	}
+	return stateValues[0], codeValues[0], true
+}
+
+// exchangeAndVerifyOIDCToken performs the authorization-code exchange and the
+// full ID-token verification: presence of the raw token, signature and claim
+// verification, and the nonce match against the pending transaction. Each
+// failure is logged before returning an error; the caller maps any error to
+// the fixed authentication-failed response.
+func (a *adminAuth) exchangeAndVerifyOIDCToken(ctx context.Context, oauth oauth2.Config, verifier *oidc.IDTokenVerifier, code string, transaction oidcLoginTransaction) (*oidc.IDToken, error) {
+	token, err := oauth.Exchange(ctx, code, oauth2.VerifierOption(transaction.verifier))
+	if err != nil {
+		a.logOIDCCodeExchangeError(err)
+		return nil, err
+	}
+	rawIDToken, ok := token.Extra("id_token").(string)
+	if !ok || rawIDToken == "" {
+		a.logger.Warn("management OIDC token response omitted ID token")
+		return nil, errors.New("OIDC token response omitted ID token")
+	}
+	idToken, err := verifier.Verify(ctx, rawIDToken)
+	if err != nil {
+		a.logger.Warn("management OIDC ID-token verification failed")
+		return nil, err
+	}
+	if subtle.ConstantTimeCompare([]byte(idToken.Nonce), []byte(transaction.nonce)) != 1 {
+		a.logger.Warn("management OIDC nonce validation failed")
+		return nil, errors.New("OIDC nonce validation failed")
+	}
+	return idToken, nil
+}
+
+// addAdminSession stores a new session, purging expired entries first. It
+// reports false when the session table is already at capacity, in which case
+// nothing is stored.
+func (a *adminAuth) addAdminSession(sessionID string, session adminSession) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.purgeExpiredLocked(session.lastSeen)
+	if len(a.sessions) >= maxAdminSessions {
+		return false
+	}
+	a.sessions[sessionID] = session
+	return true
+}
+
+func (a *adminAuth) logOIDCCodeExchangeError(err error) {
+	var retrieveErr *oauth2.RetrieveError
+	if !errors.As(err, &retrieveErr) {
+		a.logger.Warn("management OIDC code exchange failed", "error_type", fmt.Sprintf("%T", err))
+		return
+	}
+	status := 0
+	if retrieveErr.Response != nil {
+		status = retrieveErr.Response.StatusCode
+	}
+	a.logger.Warn("management OIDC code exchange failed", "error_code", retrieveErr.ErrorCode, "status", status)
 }
 
 func (a *adminAuth) session(w http.ResponseWriter, req *http.Request) {

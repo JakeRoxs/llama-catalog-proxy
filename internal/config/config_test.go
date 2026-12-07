@@ -9,25 +9,33 @@ import (
 	"time"
 )
 
+const benchmarkTestOIDC = `
+management_ui:
+  issuer_url: https://identity.example
+  client_id: catalog-proxy
+  client_secret: fixture-oidc-secret
+  redirect_url: https://catalog.example/admin/auth/callback
+  role_groups: {view: [catalog-viewers], operate: [catalog-operators]}
+`
+
 func TestBenchmarkConfigurationValidation(t *testing.T) {
-	token, diagnostic := strings.Repeat("b", 32), strings.Repeat("d", 32)
+	diagnostic := strings.Repeat("d", 32)
 	directory := t.TempDir()
 	base := fmt.Sprintf(`
 default_backend: local
 backends: {local: {url: http://localhost:9292}}
 diagnostics_api_key: %s
 benchmark:
-  token: %s
   proxy_origin: http://127.0.0.1:8080
   report_directory: %q
-`, diagnostic, token, directory)
+`, diagnostic, directory) + benchmarkTestOIDC
 	if _, err := Load(writeConfig(t, base)); err != nil {
 		t.Fatal(err)
 	}
 	cases := map[string]string{
 		"missing diagnostics": strings.Replace(base, "diagnostics_api_key: "+diagnostic, "", 1),
-		"same credential":     strings.Replace(base, "token: "+token, "token: "+diagnostic, 1),
-		"short credential":    strings.Replace(base, "token: "+token, "token: short", 1),
+		"missing OIDC":        strings.TrimSuffix(base, benchmarkTestOIDC),
+		"removed bearer":      strings.Replace(base, "benchmark:\n", "benchmark:\n  token: legacy-fixture-value\n", 1),
 		"relative directory":  strings.Replace(base, fmt.Sprintf("report_directory: %q", directory), "report_directory: relative", 1),
 		"public origin":       strings.Replace(base, "127.0.0.1", "8.8.8.8", 1),
 		"origin path":         strings.Replace(base, ":8080", ":8080/path", 1),
@@ -35,7 +43,7 @@ benchmark:
 	for name, contents := range cases {
 		t.Run(name, func(t *testing.T) {
 			_, err := Load(writeConfig(t, contents))
-			if err == nil || strings.Contains(err.Error(), token) || strings.Contains(err.Error(), diagnostic) {
+			if err == nil || strings.Contains(err.Error(), "legacy-fixture-value") || strings.Contains(err.Error(), diagnostic) {
 				t.Fatalf("invalid configuration accepted or credential leaked: %v", err)
 			}
 		})
@@ -404,7 +412,7 @@ management:
 func TestDelegationCredentialValidation(t *testing.T) {
 	preview, delegation := strings.Repeat("m", 32), strings.Repeat("l", 32)
 	proposal, backup, write := strings.Repeat("p", 32), strings.Repeat("b", 32), strings.Repeat("w", 32)
-	ingestion, hub, benchmark := strings.Repeat("i", 32), strings.Repeat("h", 32), strings.Repeat("q", 32)
+	ingestion, hub := strings.Repeat("i", 32), strings.Repeat("h", 32)
 	diagnostic, backend, header := strings.Repeat("d", 32), strings.Repeat("a", 32), strings.Repeat("z", 32)
 	inbound, outbound := strings.Repeat("n", 32), strings.Repeat("o", 32)
 	base := fmt.Sprintf(`
@@ -444,18 +452,14 @@ management:
     file_mode: "0640"
   targets:
     local: {directory: /config/llama-swap, filename: config.yaml}
-benchmark:
-  token: %s
-  proxy_origin: http://127.0.0.1:8080
-  report_directory: /reports
-`, backend, header, diagnostic, inbound, outbound, preview, delegation, proposal, backup, write, ingestion, hub, benchmark)
+`, backend, header, diagnostic, inbound, outbound, preview, delegation, proposal, backup, write, ingestion, hub)
 	cfg, err := Load(writeConfig(t, base))
 	if err != nil || cfg.Management.DelegationToken != delegation {
 		t.Fatalf("valid delegation credential rejected: %v", err)
 	}
 	for name, credential := range map[string]string{
 		"preview": preview, "proposal": proposal, "backup": backup, "write": write,
-		"ingestion": ingestion, "hub": hub, "benchmark": benchmark, "diagnostics": diagnostic,
+		"ingestion": ingestion, "hub": hub, "diagnostics": diagnostic,
 		"backend": backend, "backend header": header, "inbound peer": inbound, "outbound peer": outbound,
 		"too short": "short", "too long": strings.Repeat("x", 257), "invalid character": strings.Repeat("x", 31) + ",",
 	} {
@@ -529,7 +533,7 @@ management:
 	if _, err := Load(writeConfig(t, base)); err != nil {
 		t.Fatal(err)
 	}
-	benchmark := fmt.Sprintf("\ndiagnostics_api_key: %s\nbenchmark:\n  token: %s\n  proxy_origin: http://127.0.0.1:8080\n  report_directory: /reports\n", strings.Repeat("d", 32), strings.Repeat("b", 32))
+	benchmark := fmt.Sprintf("\ndiagnostics_api_key: %s\nbenchmark:\n  proxy_origin: http://127.0.0.1:8080\n  report_directory: /reports\n", strings.Repeat("d", 32)) + benchmarkTestOIDC
 	for name, contents := range map[string]string{
 		"relative path":          strings.Replace(base, "directory: /models", "directory: models", 1),
 		"relative records":       strings.Replace(base, "record_directory: /state/ingestion", "record_directory: relative", 1),
@@ -551,8 +555,6 @@ management:
 		"hub management key":     strings.Replace(base, "huggingface_token: "+hub, "huggingface_token: "+preview, 1),
 		"backend token as hub":   strings.Replace(base, "url: http://localhost:9292", "url: http://localhost:9292, api_key: "+hub, 1),
 		"diagnostics key as hub": base + "diagnostics_api_key: " + hub + "\n",
-		"benchmark key as hub":   base + strings.Replace(benchmark, strings.Repeat("b", 32), hub, 1),
-		"benchmark key reused":   base + strings.Replace(benchmark, strings.Repeat("b", 32), token, 1),
 		"benchmark directory":    base + strings.Replace(benchmark, "/reports", "/models/reports", 1),
 	} {
 		t.Run(name, func(t *testing.T) {

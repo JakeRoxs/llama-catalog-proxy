@@ -16,6 +16,9 @@ h1 { font-size: 1.2rem; } h3 { font-size: 1.3rem; }
 .panel { background: var(--panel); border: 1px solid var(--line); padding: clamp(1.25rem, 2.5vw, 2.5rem); min-width: 0; }
 .unlock { display: grid; grid-template-columns: 1fr 1fr; gap: 2rem; align-items: end; }
 .unlock p:not(.eyebrow) { margin-top: .7rem; }
+.signin-state { display: flex; flex-direction: column; gap: .75rem; align-items: flex-start; }
+.signin-link { display: inline-block; border: 1px solid var(--accent); background: var(--accent); color: #11170d; padding: .75rem 1rem; font-weight: 650; text-decoration: none; }
+.signin-link:hover { filter: brightness(1.08); }
 .workspace { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(300px, .7fr); }
 .workspace .panel + .panel { border-left: 0; background: #151a15; }
 .panel-title { display: flex; align-items: center; gap: 1rem; margin-bottom: 1.4rem; }

@@ -64,7 +64,6 @@ type Config struct {
 }
 
 type BenchmarkConfig struct {
-	Token           string `yaml:"token"`
 	ProxyOrigin     string `yaml:"proxy_origin"`
 	ReportDirectory string `yaml:"report_directory"`
 	PublicReadOnly  bool   `yaml:"public_read_only,omitempty"`
@@ -529,16 +528,8 @@ func validateBenchmark(c Config) error {
 	if c.DiagnosticsAPIKey == "" {
 		return errors.New("benchmark requires the diagnostics API")
 	}
-	if err := validateManagementToken(c, b.Token); err != nil {
-		return fmt.Errorf("benchmark credential invalid: %w", err)
-	}
-	if c.Management != nil {
-		m := c.Management
-		if b.Token == m.PreviewToken || b.Token == m.WriteToken ||
-			m.ProposalStore != nil && b.Token == m.ProposalStore.Token ||
-			m.BackupStore != nil && b.Token == m.BackupStore.Token {
-			return errors.New("benchmark and management credentials must be distinct")
-		}
+	if c.ManagementUI == nil {
+		return errors.New("benchmark requires management_ui OIDC configuration")
 	}
 	if !filepath.IsAbs(b.ReportDirectory) || filepath.Clean(b.ReportDirectory) != b.ReportDirectory {
 		return errors.New("benchmark report directory must be an absolute clean path")
@@ -608,9 +599,6 @@ func validateManagementUI(c Config) error {
 		c.Management.ProposalStore != nil && ui.ClientSecret == c.Management.ProposalStore.Token ||
 		c.Management.BackupStore != nil && ui.ClientSecret == c.Management.BackupStore.Token) {
 		return errors.New("management_ui client_secret must be distinct from management credentials")
-	}
-	if c.Benchmark != nil && ui.ClientSecret == c.Benchmark.Token {
-		return errors.New("management_ui client_secret must be distinct from benchmark credentials")
 	}
 	if ui.GroupsClaim != "" {
 		if len(ui.GroupsClaim) > 64 {
@@ -753,9 +741,6 @@ func validateManagement(c Config) error {
 		if m.Ingestion != nil {
 			credentials = append(credentials, m.Ingestion.Token, m.Ingestion.HuggingFaceToken)
 		}
-		if c.Benchmark != nil {
-			credentials = append(credentials, c.Benchmark.Token)
-		}
 		for _, credential := range credentials {
 			if m.DelegationToken == credential {
 				return errors.New("delegation credential must be distinct from other service credentials")
@@ -787,9 +772,6 @@ func validateManagement(c Config) error {
 		}
 		if m.BackupStore != nil {
 			credentials = append(credentials, m.BackupStore.Token)
-		}
-		if c.Benchmark != nil {
-			credentials = append(credentials, c.Benchmark.Token)
 		}
 		for _, credential := range credentials {
 			if i.Token == credential || i.HuggingFaceToken != "" && i.HuggingFaceToken == credential {

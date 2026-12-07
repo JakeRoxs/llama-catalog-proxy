@@ -15,12 +15,11 @@ import (
 	"time"
 )
 
-// adminBenchmarkFixture builds a reloader with both a benchmark runtime and
-// an admin session store carrying operate/view roles, so the BFF guards and
-// the server-side bearer injection can be exercised deterministically.
+// adminBenchmarkFixture builds a reloader with a benchmark runtime and an
+// admin session store carrying operate/view roles, so the BFF guards and the
+// direct handler dispatch can be exercised deterministically.
 type adminBenchmarkFixture struct {
 	reloader *Reloader
-	token    string
 	started  chan struct{}
 	release  chan struct{}
 	calls    *atomic.Int32
@@ -29,7 +28,6 @@ type adminBenchmarkFixture struct {
 func newAdminBenchmarkFixture(t *testing.T) *adminBenchmarkFixture {
 	t.Helper()
 	fixture := &adminBenchmarkFixture{
-		token:   strings.Repeat("b", 32),
 		started: make(chan struct{}),
 		release: make(chan struct{}),
 		calls:   &atomic.Int32{},
@@ -65,14 +63,14 @@ func newAdminBenchmarkFixture(t *testing.T) *adminBenchmarkFixture {
 	configText := fmt.Sprintf(`default_backend: local
 backends: {local: {url: %q}}
 diagnostics_api_key: %q
-benchmark: {token: %q, proxy_origin: %q, report_directory: %q}
+benchmark: {proxy_origin: %q, report_directory: %q}
 management_ui:
   issuer_url: "https://identity.example"
   client_id: "catalog-client"
   client_secret: %q
   redirect_url: "https://catalog.example/admin/auth/callback"
   role_groups: {view: ["viewers"], operate: ["operators"]}
-`, server.URL, strings.Repeat("d", 32), fixture.token, server.URL, directory, strings.Repeat("s", 32))
+`, server.URL, strings.Repeat("d", 32), server.URL, directory, strings.Repeat("s", 32))
 	if err := os.WriteFile(path, []byte(configText), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -121,15 +119,6 @@ func (f *adminBenchmarkFixture) request(method, path, role, csrf, origin, body s
 	return recorder
 }
 
-func (f *adminBenchmarkFixture) bearerRequest(method, path, body string) *httptest.ResponseRecorder {
-	request := httptest.NewRequest(method, "http://proxy.test"+path, strings.NewReader(body))
-	request.Header.Set("Authorization", "Bearer "+f.token)
-	request.Header.Set("Content-Type", "application/json")
-	recorder := httptest.NewRecorder()
-	f.reloader.ServeHTTP(recorder, request)
-	return recorder
-}
-
 const adminBenchmarkStartBody = `{"backend":"local","model":"m","allow_interference":true,"time_budget_seconds":15}`
 
 func TestAdminBenchmarkBFFRejectsUnauthenticatedAndNonOperate(t *testing.T) {
@@ -166,7 +155,6 @@ func TestAdminBenchmarkBFFStartsAndCancelsJob(t *testing.T) {
 	if response.Code != http.StatusAccepted || json.Unmarshal(response.Body.Bytes(), &job) != nil || !strings.HasPrefix(job.ID, "job-") {
 		t.Fatalf("BFF start = %d %s", response.Code, response.Body.String())
 	}
-	assertBenchmarkBearerNotVisible(t, fixture.token, response)
 	select {
 	case <-fixture.started:
 	case <-time.After(5 * time.Second):
@@ -176,10 +164,9 @@ func TestAdminBenchmarkBFFStartsAndCancelsJob(t *testing.T) {
 	if cancel.Code != http.StatusAccepted || !strings.Contains(cancel.Body.String(), "cancel_requested") {
 		t.Fatalf("BFF cancel = %d %s", cancel.Code, cancel.Body.String())
 	}
-	assertBenchmarkBearerNotVisible(t, fixture.token, cancel)
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		got := fixture.bearerRequest(http.MethodGet, "/benchmark/v1/jobs/"+job.ID, "")
+		got := fixture.request(http.MethodGet, "/benchmark/v1/jobs/"+job.ID, "view", "", "", "")
 		var status struct {
 			State string `json:"state"`
 		}
@@ -189,20 +176,6 @@ func TestAdminBenchmarkBFFStartsAndCancelsJob(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("BFF-canceled job never reached canceled state")
-}
-
-func assertBenchmarkBearerNotVisible(t *testing.T, token string, response *httptest.ResponseRecorder) {
-	t.Helper()
-	if strings.Contains(response.Body.String(), token) {
-		t.Fatalf("BFF response leaked the benchmark bearer: %s", response.Body.String())
-	}
-	for name, values := range response.Header() {
-		for _, value := range values {
-			if strings.Contains(value, token) {
-				t.Fatalf("BFF response header %q leaked the benchmark bearer", name)
-			}
-		}
-	}
 }
 
 func TestAdminBenchmarkBFFRejectsArbitraryForwarding(t *testing.T) {

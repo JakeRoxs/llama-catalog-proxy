@@ -20,5 +20,7 @@ configuration changes.
 
 ### Security
 
+- Benchmark Lab now uses the administrator OIDC session. Remove `benchmark.token` from existing
+  configurations and configure `management_ui` before restarting with this version.
 - Hardened public Compose defaults with a read-only root filesystem, dropped capabilities, and
   `no-new-privileges`.

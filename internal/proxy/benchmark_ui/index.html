@@ -18,9 +18,13 @@
       <div class="notice"><strong>Before you begin</strong><p>Runs generate inference traffic and may interfere with other users. Runtime settings and active inference are not independently verified.</p></div>
     </section>
     <section id="security-warning" class="warning" hidden>Use HTTPS through your trusted reverse proxy, or access this page on loopback. Do not enter credentials over an insecure connection.</section>
-    <section class="unlock panel" id="unlock-panel">
-      <div><p class="eyebrow">01 / ACCESS</p><h3>Unlock the lab</h3><p>Enter the dedicated benchmark token. It stays in this page's memory and is cleared on reload.</p></div>
-      <form id="unlock-form"><label for="token">Benchmark token</label><div class="inline"><input id="token" type="password" autocomplete="off" required><button type="submit">Unlock</button></div></form>
+    <section class="unlock panel" id="signin-panel">
+      <div><p class="eyebrow">01 / ACCESS</p><h3>Sign in to the lab</h3><p>Reads and runs use your administrator identity-provider session. No separate benchmark password exists.</p></div>
+      <div class="signin-state">
+        <a id="signin-link" class="signin-link" href="/admin/auth/login?next=benchmark">Sign in with the identity provider <span aria-hidden="true">→</span></a>
+        <p id="session-label" class="small-note" hidden></p>
+        <form id="signout-form" hidden><input type="hidden" id="csrf-signout"><button class="quiet" type="submit">Sign out</button></form>
+      </div>
     </section>
     <div id="workspace" hidden>
       <section class="workspace">
@@ -53,6 +57,7 @@
               </div>
             </div>
             <label class="consent"><input id="consent" type="checkbox" required><span>I accept that this run sends inference requests and may interfere with active users.</span></label>
+            <p id="operate-note" class="small-note" hidden>Your session has the view role only; the operate role is required to start or cancel runs.</p>
             <button type="submit" class="primary" id="start">Start benchmark</button>
           </form>
         </article>
@@ -70,7 +75,7 @@
       <section class="panel history">
         <div class="section-head"><div><p class="eyebrow">04 / HISTORY</p><h3>Saved runs</h3></div><button id="refresh" type="button">Refresh</button></div>
         <p id="history-note">Select a report to inspect it or choose two runs to compare.</p>
-        <p id="read-only-note" class="warning" hidden>Read-only public view. Anyone who can reach this listener can see saved run IDs, model names, times, and statuses; use only on a trusted network. Unlock with the benchmark token to inspect full reports or run benchmarks.</p>
+        <p id="read-only-note" class="warning" hidden>Read-only public view. Anyone who can reach this listener can see saved run IDs, model names, times, and statuses; use only on a trusted network. Sign in with the administrator identity provider to inspect full reports or run benchmarks.</p>
         <div class="table-wrap"><table><thead><tr><th>Started</th><th>Model</th><th>Status</th><th>Inspect</th><th class="comparison-column">Baseline</th><th class="comparison-column">Candidate</th></tr></thead><tbody id="runs"></tbody></table></div>
         <button id="compare" type="button" disabled>Compare selected runs</button>
       </section>

@@ -129,23 +129,74 @@ func TestAdminOIDCLoginSessionRolesAndLogout(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, state, nonce, challenge, stateCookie := loginStart(t, auth)
+	login := httptest.NewRequest(http.MethodGet, "https://catalog.example"+adminOIDCLoginPath, nil)
+	login.AddCookie(&http.Cookie{Name: adminSessionCookie, Value: "attacker-fixed-session"})
+	state, nonce, challenge, stateCookie := loginStart(t, auth, login)
 	idp.mu.Lock()
 	idp.nonce, idp.challenge = nonce, challenge
 	idp.mu.Unlock()
-	sessionCookie := oidcCallback(t, auth, stateCookie, state)
+	sessionCookie := oidcCallback(t, auth, stateCookie, state, "/admin/")
 	sessionRequest := httptest.NewRequest(http.MethodGet, "https://catalog.example"+adminSessionPath, nil)
 	csrf := checkSession(t, auth, sessionRequest, sessionCookie)
 	adminLogout(t, auth, sessionRequest, sessionCookie, csrf)
 }
 
+// TestAdminOIDCLoginNextBenchmarkInvalid verifies that the login endpoint
+// rejects invalid ?next= values (bare query, unknown, empty, duplicate, malformed,
+// and unrelated query) with HTTP 400 before redirecting to the IdP.
+func TestAdminOIDCLoginNextBenchmarkInvalid(t *testing.T) {
+	idp := newFakeOIDCProvider(t)
+	auth, err := newAdminAuth(&config.ManagementUIConfig{
+		IssuerURL: idp.server.URL, ClientID: "catalog-client", ClientSecret: strings.Repeat("c", 32),
+		RedirectURL: "https://catalog.example/admin/auth/callback", RoleGroups: map[string][]string{"view": {"operators"}},
+	}, discardLogger(), idp.server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, invalid := range []string{"?", "?next=admin", "?next=", "?next=benchmark&next=benchmark", "?next=benchmark&%ZZ=1", "?other=1"} {
+		request := httptest.NewRequest(http.MethodGet, "https://catalog.example/admin/auth/login"+invalid, nil)
+		response := httptest.NewRecorder()
+		auth.ServeHTTP(response, request)
+		if response.Code != http.StatusBadRequest {
+			t.Fatalf("login%s = %d, want 400", invalid, response.Code)
+		}
+	}
+}
+
+// TestAdminOIDCLoginNextBenchmarkFlow exercises the full login-to-callback
+// flow with ?next=benchmark: login initiates a protected state cookie, the
+// fake IdP is updated with the nonce and challenge, and the callback redirects
+// to /benchmark/ with a protected session cookie granting the view role.
+func TestAdminOIDCLoginNextBenchmarkFlow(t *testing.T) {
+	idp := newFakeOIDCProvider(t)
+	auth, err := newAdminAuth(&config.ManagementUIConfig{
+		IssuerURL: idp.server.URL, ClientID: "catalog-client", ClientSecret: strings.Repeat("c", 32),
+		RedirectURL: "https://catalog.example/admin/auth/callback", RoleGroups: map[string][]string{"view": {"operators"}},
+	}, discardLogger(), idp.server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	login := httptest.NewRequest(http.MethodGet, "https://catalog.example"+adminOIDCLoginPath+"?next=benchmark", nil)
+	state, nonce, challenge, stateCookie := loginStart(t, auth, login)
+	idp.mu.Lock()
+	idp.nonce, idp.challenge = nonce, challenge
+	idp.mu.Unlock()
+
+	sessionCookie := oidcCallback(t, auth, stateCookie, state, "/benchmark/")
+	sessionRequest := httptest.NewRequest(http.MethodGet, "https://catalog.example"+adminSessionPath, nil)
+	sessionRequest.AddCookie(sessionCookie)
+	if _, ok := auth.RequireRole(sessionRequest, "view"); !ok {
+		t.Fatal("benchmark return session lost the view role")
+	}
+}
+
 // loginStart performs the OIDC login initiation and asserts the redirect
 // carries state, nonce, and PKCE S256 challenge with a protected state cookie.
-// It returns the authorize URL, state, nonce, code_challenge, and state cookie.
-func loginStart(t *testing.T, auth *adminAuth) (*url.URL, string, string, string, *http.Cookie) {
+// It returns the state, nonce, code challenge, and state cookie.
+func loginStart(t *testing.T, auth *adminAuth, login *http.Request) (string, string, string, *http.Cookie) {
 	t.Helper()
-	login := httptest.NewRequest(http.MethodGet, "https://catalog.example/admin/auth/login", nil)
-	login.AddCookie(&http.Cookie{Name: adminSessionCookie, Value: "attacker-fixed-session"})
 	loginResponse := httptest.NewRecorder()
 	auth.ServeHTTP(loginResponse, login)
 	if loginResponse.Code != http.StatusFound {
@@ -169,19 +220,19 @@ func loginStart(t *testing.T, auth *adminAuth) (*url.URL, string, string, string
 	if stateCookie == nil || !stateCookie.Secure || !stateCookie.HttpOnly || stateCookie.SameSite != http.SameSiteLaxMode {
 		t.Fatalf("OIDC state cookie is not protected: %+v", stateCookie)
 	}
-	return u, state, nonce, challenge, stateCookie
+	return state, nonce, challenge, stateCookie
 }
 
 // oidcCallback performs the callback request with the state cookie and asserts
-// the issued session cookie is protected and not attacker-fixed.
-func oidcCallback(t *testing.T, auth *adminAuth, stateCookie *http.Cookie, state string) *http.Cookie {
+// the return path and that the session cookie is protected and not attacker-fixed.
+func oidcCallback(t *testing.T, auth *adminAuth, stateCookie *http.Cookie, state, returnPath string) *http.Cookie {
 	t.Helper()
 	callbackURL := "https://catalog.example" + adminOIDCCallbackPath + "?state=" + url.QueryEscape(state) + "&code=valid-code"
 	callback := httptest.NewRequest(http.MethodGet, callbackURL, nil)
 	callback.AddCookie(stateCookie)
 	callbackResponse := httptest.NewRecorder()
 	auth.ServeHTTP(callbackResponse, callback)
-	if callbackResponse.Code != http.StatusSeeOther || callbackResponse.Header().Get("Location") != "/admin/" {
+	if callbackResponse.Code != http.StatusSeeOther || callbackResponse.Header().Get("Location") != returnPath {
 		t.Fatalf("OIDC callback = %d %s", callbackResponse.Code, callbackResponse.Body.String())
 	}
 	var sessionCookie *http.Cookie

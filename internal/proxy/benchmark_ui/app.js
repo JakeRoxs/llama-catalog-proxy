@@ -1,7 +1,6 @@
 "use strict";
 
 const byId = (id) => document.getElementById(id);
-let token = "";
 let baseline = "";
 let candidate = "";
 let currentJob = "";
@@ -10,19 +9,38 @@ let catalog = null;
 let catalogError = "";
 let fragmentModel = "";
 let jobActive = false;
+let publicReadOnlyMode = false;
+// Admin OIDC session state: null when signed out, otherwise the
+// /admin/api/v1/session payload (subject, roles, csrf_token).
+let session = null;
+let sessionState = "loading";
+// Incremented on every auth-state transition so in-flight reads started
+// under a previous state cannot re-render protected UI afterwards.
+let authGeneration = 0;
+
+function publicReadOnlyFlagEnabled() {
+  return document.documentElement.dataset.publicReadOnly === "true";
+}
 
 function message(text) {
   byId("message").textContent = text;
 }
 
+function sessionRoles() {
+  return Array.isArray(session?.roles) ? session.roles : [];
+}
+
+function hasRole(role) {
+  return sessionRoles().includes(role);
+}
+
+// Reads (catalog, run history, job status) ride the same-origin admin
+// session cookie on the /benchmark/v1 routes; no bearer token exists.
 async function api(path, options = {}) {
-	const headers = {};
-	if (token) {
-		headers.Authorization = `Bearer ${token}`;
-	}
-	if (options.body !== undefined) {
-		headers["Content-Type"] = "application/json";
-	}
+  const headers = {};
+  if (options.body !== undefined) {
+    headers["Content-Type"] = "application/json";
+  }
   const response = await fetch(`/benchmark/v1${path}`, {
     method: options.method || "GET",
     headers,
@@ -39,11 +57,41 @@ async function api(path, options = {}) {
   return response.json();
 }
 
+// Comparison is a session-gated read; it posts to /benchmark/v1/compare
+// with the per-session CSRF token and never retries on failure.
+async function compareRequest(body) {
+  if (!session || !hasRole("view")) {
+    const error = new Error("An admin session with the view role is required to compare runs.");
+    error.status = 403;
+    throw error;
+  }
+  if (typeof session.csrf_token !== "string" || !session.csrf_token) {
+    const error = new Error("The admin session has no CSRF token; sign in again before comparing runs.");
+    error.status = 403;
+    throw error;
+  }
+  const response = await fetch("/benchmark/v1/compare", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Llama-Catalog-CSRF": session.csrf_token,
+    },
+    body: JSON.stringify(body),
+    credentials: "same-origin",
+    cache: "no-store",
+    redirect: "error",
+  });
+  if (!response.ok) {
+    const error = new Error(`Comparison request failed (${response.status}).`);
+    error.status = response.status;
+    throw error;
+  }
+  return response.json();
+}
+
 // Admin-session BFF for explicit job mutations only (start, cancel). Reads
-// (catalog, history, status) stay on the token-protected /benchmark/v1 helper
-// above. The benchmark bearer is injected server-side by the BFF and must
-// never appear in these requests; authentication rides on the same-origin
-// OIDC session cookie plus the per-session CSRF token.
+// stay on the session-gated /benchmark/v1 helper above. Authentication rides
+// on the same-origin OIDC session cookie plus the per-session CSRF token.
 async function loadAdminOperateSession() {
   const response = await fetch("/admin/api/v1/session", {
     credentials: "same-origin",
@@ -57,24 +105,24 @@ async function loadAdminOperateSession() {
     error.status = response.status;
     throw error;
   }
-  const session = await response.json();
-  const roles = Array.isArray(session.roles) ? session.roles : [];
+  const current = await response.json();
+  const roles = Array.isArray(current.roles) ? current.roles : [];
   if (!roles.includes("operate")) {
     const error = new Error("An admin session with the operate role is required to control benchmark jobs.");
     error.status = 403;
     throw error;
   }
-  if (typeof session.csrf_token !== "string" || !session.csrf_token) {
+  if (typeof current.csrf_token !== "string" || !current.csrf_token) {
     const error = new Error("The admin session has no CSRF token; sign in again before controlling benchmark jobs.");
     error.status = 403;
     throw error;
   }
-  return session;
+  return current;
 }
 
 async function adminBenchmarkRequest(path, body) {
-  const session = await loadAdminOperateSession();
-  const headers = { "X-Llama-Catalog-CSRF": session.csrf_token };
+  const current = await loadAdminOperateSession();
+  const headers = { "X-Llama-Catalog-CSRF": current.csrf_token };
   if (body !== undefined) headers["Content-Type"] = "application/json";
   let response;
   try {
@@ -314,7 +362,9 @@ function renderMetricsTable(content, workload) {
 }
 
 async function refreshRuns() {
+  const generation = authGeneration;
   const result = await api("/runs");
+  if (generation !== authGeneration) return;
   const rows = byId("runs");
   rows.replaceChildren();
   if (!result.runs.some((run) => run.run_id === baseline)) baseline = "";
@@ -324,18 +374,25 @@ async function refreshRuns() {
     cell(row, run.started_at);
     cell(row, `${run.backend} / ${run.model}`);
     cell(row, run.status);
-      const inspect = document.createElement("button");
-      inspect.type = "button";
-      inspect.textContent = publicReadOnlyMode && !token ? "Unlock to inspect" : "View";
-      inspect.addEventListener("click", async () => {
-        if (publicReadOnlyMode && !token) {
-          byId("unlock-panel").hidden = false;
-          message("Enter the benchmark token to inspect full reports or run a benchmark.");
-          byId("token").focus();
-          return;
-        }
-        try { displayRun(await api(`/runs/${encodeURIComponent(run.run_id)}`)); message(""); }
-        catch (error) { message(error.message); }
+    const inspect = document.createElement("button");
+    inspect.type = "button";
+    inspect.textContent = publicReadOnlyMode ? "Sign in to inspect" : "View";
+    inspect.addEventListener("click", async () => {
+      if (publicReadOnlyMode) {
+        byId("signin-panel").hidden = false;
+        message("Sign in with the administrator identity provider to inspect full reports or run benchmarks.");
+        return;
+      }
+      const generation = authGeneration;
+      try {
+        const record = await api(`/runs/${encodeURIComponent(run.run_id)}`);
+        if (generation !== authGeneration) return;
+        displayRun(record);
+        message("");
+      } catch (error) {
+        if (generation !== authGeneration) return;
+        handleSessionExpiry(error);
+      }
     });
     const action = document.createElement("td");
     action.appendChild(inspect);
@@ -371,14 +428,12 @@ async function refreshRuns() {
   byId("history-note").textContent = historyNote;
 }
 
-let publicReadOnlyMode = false;
-
 async function enterPublicReadOnlyView() {
   if (document.documentElement.dataset.publicReadOnly !== "true") return;
   publicReadOnlyMode = true;
   try {
     await refreshRuns();
-    byId("unlock-panel").hidden = true;
+    byId("signin-panel").hidden = true;
     byId("workspace").hidden = false;
     byId("workspace").classList.add("read-only");
     byId("run-panel").hidden = true;
@@ -386,7 +441,7 @@ async function enterPublicReadOnlyView() {
     byId("compare").hidden = true;
     byId("read-only-note").hidden = false;
     byId("connection").textContent = "READ ONLY";
-    byId("history-note").textContent = "Saved run summaries are visible without a token. Unlock to inspect full reports or compare runs.";
+    byId("history-note").textContent = "Saved run summaries are visible without a session. Sign in to inspect full reports or compare runs.";
   } catch (error) {
     publicReadOnlyMode = false;
     if (error.status !== 401) message(error.message);
@@ -395,11 +450,13 @@ async function enterPublicReadOnlyView() {
 
 async function refreshJob() {
   clearTimeout(timer);
+  const generation = authGeneration;
   let job;
   try {
     job = await api("/jobs/current");
   } catch (error) {
     if (error.status !== 404) throw error;
+    if (generation !== authGeneration) return;
     currentJob = "";
     jobActive = false;
     byId("job-state").textContent = "No active job";
@@ -407,6 +464,7 @@ async function refreshJob() {
     syncStartAvailability();
     return;
   }
+  if (generation !== authGeneration) return;
   currentJob = job.id;
   byId("job-state").textContent = job.state.toUpperCase();
   let jobDetail;
@@ -420,11 +478,15 @@ async function refreshJob() {
   byId("job-detail").textContent = jobDetail;
   const active = job.state === "running" || job.state === "canceling";
   jobActive = active;
-  byId("cancel").hidden = !active;
+  byId("cancel").hidden = !active || !hasRole("operate");
   byId("cancel").disabled = job.state === "canceling";
   syncStartAvailability();
   if (active) {
-    timer = setTimeout(() => refreshJob().catch((error) => message(error.message)), 2000);
+    const pollingGeneration = authGeneration;
+    timer = setTimeout(() => {
+      if (pollingGeneration !== authGeneration) return;
+      refreshJob().catch(handleSessionExpiry);
+    }, 2000);
   } else {
     await refreshRuns();
   }
@@ -544,10 +606,13 @@ function renderCatalogNote() {
 }
 
 async function loadCatalog() {
+  const generation = authGeneration;
   const previousBackend = byId("backend").value;
   const previousModel = byId("model").value;
   try {
-    catalog = await api("/catalog");
+    const loaded = await api("/catalog");
+    if (generation !== authGeneration) return false;
+    catalog = loaded;
     catalogError = "";
     populateBackendSelect(previousBackend);
     const selectedBackend = findBackend(byId("backend").value);
@@ -570,6 +635,7 @@ async function loadCatalog() {
     syncStartAvailability();
     return true;
   } catch (error) {
+    if (generation !== authGeneration) return false;
     catalog = null;
     catalogError = error.message;
     byId("backend").replaceChildren();
@@ -586,7 +652,8 @@ async function loadCatalog() {
 
 function syncStartAvailability() {
   const selected = modelsForBackend(findBackend(byId("backend").value)).some((model) => model.public_id === byId("model").value);
-  byId("start").disabled = jobActive || !catalog || !selected;
+  byId("start").disabled = jobActive || !catalog || !selected || !hasRole("operate");
+  byId("operate-note").hidden = sessionState !== "view-only";
 }
 
 byId("backend").addEventListener("change", () => {
@@ -609,31 +676,209 @@ function updateRetrievalControlsVisibility() {
 byId("workload-mode").addEventListener("change", updateRetrievalControlsVisibility);
 updateRetrievalControlsVisibility();
 
-byId("unlock-form").addEventListener("submit", async (event) => {
-  event.preventDefault();
-  if (!window.isSecureContext) return;
-  token = byId("token").value;
-  byId("token").value = "";
+async function loadSession() {
+  const response = await fetch("/admin/api/v1/session", {
+    credentials: "same-origin",
+    cache: "no-store",
+    redirect: "error",
+  });
+  authGeneration += 1;
+  if (response.status === 401) {
+    session = null;
+    sessionState = "anonymous";
+    return;
+  }
+  if (!response.ok) {
+    const error = new Error(`Admin session check failed (${response.status}).`);
+    error.status = response.status;
+    throw error;
+  }
+  session = await response.json();
+  if (!hasRole("view")) {
+    sessionState = "denied";
+    return;
+  }
+  sessionState = hasRole("operate") ? "operator" : "view-only";
+}
+
+// Clears rendered run evidence, history rows, and job detail so a state
+// transition never leaves stale protected data visible.
+function clearRenderedState() {
+  clearTimeout(timer);
+  timer = null;
+  baseline = "";
+  candidate = "";
+  currentJob = "";
+  jobActive = false;
+  catalog = null;
+  catalogError = "";
+  byId("runs").replaceChildren();
+  byId("evidence-content").replaceChildren();
+  byId("evidence").hidden = true;
+  byId("job-state").textContent = "No active job";
+  byId("job-detail").textContent = "Run status is available only during this proxy process. Saved reports persist separately.";
+  byId("cancel").hidden = true;
+  byId("backend").replaceChildren();
+  byId("model").replaceChildren();
+  byId("backend").disabled = true;
+  byId("model").disabled = true;
+  byId("model-count").textContent = "";
+}
+
+function showProtectedUi(show) {
+  byId("workspace").hidden = !show;
+  byId("run-panel").hidden = !show;
+  byId("job-panel").hidden = !show;
+  byId("compare").hidden = !show;
+}
+
+// Maps the session state to the role suffix shown in the session label.
+// Kept flat so no nested conditional chains appear in the label rendering.
+function sessionRoleLabel() {
+  if (sessionState === "operator") return "operator";
+  if (sessionState === "view-only") return "view";
+  return "no view role";
+}
+
+function applySessionState() {
+  const signedIn = session !== null;
+  const canRead = sessionState === "view-only" || sessionState === "operator";
+  byId("signin-link").hidden = sessionState !== "anonymous";
+  // Sign-out stays available for every signed-in state, including denied.
+  byId("signout-form").hidden = !signedIn;
+  const label = byId("session-label");
+  label.hidden = !signedIn;
+  if (signedIn) {
+    label.textContent = `${session.subject} · ${sessionRoleLabel()}`;
+    byId("csrf-signout").value = typeof session.csrf_token === "string" ? session.csrf_token : "";
+  }
+  if (sessionState === "denied") {
+    message("This account does not have the view role for the Benchmark Lab.");
+  }
+  if (!canRead) {
+    clearRenderedState();
+    showProtectedUi(false);
+  }
+}
+
+// Surfaces an expired or missing session without retrying the failed
+// request, and hides every protected surface behind it.
+function handleSessionExpiry(error) {
+  if (error.status === 401) {
+    authGeneration += 1;
+    session = null;
+    sessionState = "anonymous";
+    applySessionState();
+    message("The admin session expired. Sign in again to continue.");
+    return;
+  }
+  message(error.message);
+}
+
+async function refreshAfterSession() {
+  const generation = authGeneration;
   try {
     await refreshRuns();
-    await refreshJob();
-    publicReadOnlyMode = false;
-    byId("unlock-panel").hidden = true;
-    byId("workspace").hidden = false;
-    byId("workspace").classList.remove("read-only");
-    byId("run-panel").hidden = false;
-    byId("job-panel").hidden = false;
-    byId("compare").hidden = false;
-    byId("read-only-note").hidden = true;
-    byId("connection").textContent = "UNLOCKED";
-    message("");
-    // Discovery is token-gated and cache-only; it never runs in the public read-only view.
-    await loadCatalog();
   } catch (error) {
-    token = "";
-    message(error.message);
+    handleSessionExpiry(error);
+    return;
   }
+  if (generation !== authGeneration) return;
+  try {
+    await refreshJob();
+  } catch (error) {
+    handleSessionExpiry(error);
+    return;
+  }
+  if (generation !== authGeneration) return;
+  await loadCatalog();
+}
+
+async function initialize() {
+  // Probe the session first: a valid OIDC session reaches the protected UI
+  // regardless of the public-read-only flag. Only anonymous visitors (and
+  // signed-in accounts without the view role) fall back to the public
+  // summary view when that mode is enabled.
+  try {
+    await loadSession();
+  } catch (error) {
+    session = null;
+    sessionState = "anonymous";
+    message(error.message);
+    applySessionState();
+    if (publicReadOnlyFlagEnabled()) await enterPublicReadOnlyView();
+    return;
+  }
+  applySessionState();
+  if (sessionState === "view-only" || sessionState === "operator") {
+    showProtectedUi(true);
+    byId("workspace").classList.remove("read-only");
+    // A valid session supersedes the public read-only notice even when
+    // the public flag is enabled server-side.
+    byId("read-only-note").hidden = true;
+    await refreshAfterSession();
+    return;
+  }
+  if (sessionState === "denied") {
+    // Keep the friendly no-view state with its sign-out affordance visible;
+    // the public summary view is for anonymous visitors.
+    return;
+  }
+  if (publicReadOnlyFlagEnabled()) {
+    await enterPublicReadOnlyView();
+  } else {
+    message("Sign in with the administrator identity provider to use the Benchmark Lab.");
+  }
+}
+
+byId("signout-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (!session) return;
+  const csrf = byId("csrf-signout").value;
+  let response;
+  try {
+    response = await fetch("/admin/auth/logout", {
+      method: "POST",
+      headers: { "X-Llama-Catalog-CSRF": csrf },
+      credentials: "same-origin",
+      cache: "no-store",
+      redirect: "error",
+    });
+  } catch {
+    message("Sign-out failed. Your session may still be active; try again or close the page.");
+    return;
+  }
+  // 204 is the confirmed logout; 401 means the session was already gone
+  // server-side, which is equally a confirmed signed-out state.
+  if (response.status !== 204 && response.status !== 401) {
+    message(`Sign-out failed (${response.status}). Your session may still be active.`);
+    return;
+  }
+  authGeneration += 1;
+  session = null;
+  sessionState = "anonymous";
+  clearRenderedState();
+  applySessionState();
+  message("Signed out.");
 });
+
+// Reads, validates, and attaches the retrieval workload controls to the job
+// payload. Each check throws in declaration order before any control is
+// attached, so an invalid control never produces a partial payload.
+function applyRetrievalSettings(body) {
+  const target = Number(byId("prompt-target-tokens").value);
+  const position = Number(byId("needle-position").value);
+  const seed = Number(byId("seed").value);
+  const corpus = byId("corpus-style").value;
+  if (!Number.isInteger(target) || target < 256 || target > 32768) throw new Error("Prompt target tokens must be an integer between 256 and 32768.");
+  if (!Number.isFinite(position) || position < 0 || position > 1) throw new Error("Needle position must be between 0 and 1.");
+  if (!Number.isInteger(seed) || seed < 0 || seed > 999999999) throw new Error("Seed must be an integer between 0 and 999999999.");
+  if (!["repetitive", "technical", "code", "mixed"].includes(corpus)) throw new Error("Corpus style is not recognized.");
+  body.prompt_target_tokens = target;
+  body.needle_position = position;
+  body.corpus_style = corpus;
+  body.seed = seed;
+}
 
 byId("run-form").addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -645,6 +890,7 @@ byId("run-form").addEventListener("submit", async (event) => {
     return;
   }
   byId("start").disabled = true;
+  const generation = authGeneration;
   try {
     const mode = byId("workload-mode").value || "standard";
     const body = {
@@ -654,26 +900,15 @@ byId("run-form").addEventListener("submit", async (event) => {
       time_budget_seconds: Number(byId("time-budget").value), token_budget: Number(byId("token-budget").value),
       cache_state: byId("cache-state").value, workload_mode: mode, allow_interference: true,
     };
-    if (mode === "retrieval") {
-      const target = Number(byId("prompt-target-tokens").value);
-      const position = Number(byId("needle-position").value);
-      const seed = Number(byId("seed").value);
-      const corpus = byId("corpus-style").value;
-      if (!Number.isInteger(target) || target < 256 || target > 32768) throw new Error("Prompt target tokens must be an integer between 256 and 32768.");
-      if (!Number.isFinite(position) || position < 0 || position > 1) throw new Error("Needle position must be between 0 and 1.");
-      if (!Number.isInteger(seed) || seed < 0 || seed > 999999999) throw new Error("Seed must be an integer between 0 and 999999999.");
-      if (!["repetitive", "technical", "code", "mixed"].includes(corpus)) throw new Error("Corpus style is not recognized.");
-      body.prompt_target_tokens = target;
-      body.needle_position = position;
-      body.corpus_style = corpus;
-      body.seed = seed;
-    }
+    if (mode === "retrieval") applyRetrievalSettings(body);
     const job = await adminBenchmarkRequest("/jobs", body);
+    if (generation !== authGeneration) return;
     currentJob = job.id;
     byId("consent").checked = false;
     message("Run accepted. Readiness is checked before any inference request.");
     await refreshJob();
   } catch (error) {
+    if (generation !== authGeneration) return;
     syncStartAvailability();
     message(error.sent
       ? `${error.message} The outcome may be unknown; refresh job status before considering a retry.`
@@ -683,30 +918,45 @@ byId("run-form").addEventListener("submit", async (event) => {
 
 byId("cancel").addEventListener("click", async () => {
   if (!currentJob) return;
+  const generation = authGeneration;
   try {
     await adminBenchmarkRequest(`/jobs/${encodeURIComponent(currentJob)}/cancel`);
+    if (generation !== authGeneration) return;
     message("Cancellation requested. A partial report may be saved.");
     await refreshJob();
   } catch (error) {
+    if (generation !== authGeneration) return;
     message(error.sent
       ? `${error.message} The outcome may be unknown; refresh job status before retrying.`
       : error.message);
   }
 });
 
-byId("refresh").addEventListener("click", () => refreshRuns().catch((error) => message(error.message)));
-byId("refresh-job").addEventListener("click", () => refreshJob().then(() => message("Job status refreshed.")).catch((error) => message(error.message)));
-byId("compare").addEventListener("click", async () => {
+byId("refresh").addEventListener("click", () => refreshRuns().catch(handleSessionExpiry));
+byId("refresh-job").addEventListener("click", () => refreshJob().catch(handleSessionExpiry));
+
+async function runComparison() {
   if (!baseline || !candidate) return;
+  const generation = authGeneration;
   try {
-    displayComparison(await api("/compare", { method: "POST", body: { baseline, candidate } }));
+    const report = await compareRequest({ baseline, candidate });
+    if (generation !== authGeneration) return;
+    displayComparison(report);
     message("");
-  } catch (error) { message(error.message); }
-});
+  } catch (error) {
+    if (generation !== authGeneration) return;
+    message(error.message);
+  }
+}
+
+byId("compare").addEventListener("click", runComparison);
 
 if (!window.isSecureContext) {
   byId("security-warning").hidden = false;
-  byId("unlock-form").querySelector("button").disabled = true;
+  byId("signin-link").addEventListener("click", (event) => {
+    event.preventDefault();
+    message("Sign-in is unavailable over an insecure connection. Use HTTPS through your trusted reverse proxy, or loopback access.");
+  });
 } else {
-  await enterPublicReadOnlyView();
+  await initialize();
 }
