@@ -66,17 +66,17 @@ type adminOverview struct {
 	Updated             time.Time                    `json:"updated_at"`
 }
 
-type adminActivityEvent struct {
+type adminRecentRequestEvent struct {
 	Time       time.Time `json:"time"`
 	BackendID  string    `json:"backend_id"`
 	Status     string    `json:"status,omitempty"`
 	DurationMS *float64  `json:"duration_ms,omitempty"`
 }
 
-type adminActivity struct {
-	State   string               `json:"state"`
-	Events  []adminActivityEvent `json:"events"`
-	Updated time.Time            `json:"updated_at"`
+type adminRecentRequests struct {
+	State   string                    `json:"state"`
+	Events  []adminRecentRequestEvent `json:"events"`
+	Updated time.Time                 `json:"updated_at"`
 }
 
 // adminAPIGetGuard applies the shared read-only admin API guard. Cache-Control
@@ -319,21 +319,21 @@ func summarizeCRLTime(crls []*x509.RevocationList, maxAge time.Duration, now tim
 	return summary
 }
 
-func (r *Reloader) serveAdminActivity(w http.ResponseWriter, req *http.Request) {
+func (r *Reloader) serveAdminRecentRequests(w http.ResponseWriter, req *http.Request) {
 	if !r.adminAPIGetGuard(w, req) {
 		return
 	}
 	state := r.state.Load()
 	if state == nil {
-		http.Error(w, "activity data unavailable", http.StatusServiceUnavailable)
+		http.Error(w, "recent request data unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	handler, ok := state.handler.(*Handler)
 	if !ok {
-		http.Error(w, "activity data unavailable", http.StatusServiceUnavailable)
+		http.Error(w, "recent request data unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	result := adminActivity{State: "not_configured", Events: []adminActivityEvent{}, Updated: time.Now().UTC()}
+	result := adminRecentRequests{State: "not_configured", Events: []adminRecentRequestEvent{}, Updated: time.Now().UTC()}
 	if handler.history == nil {
 		writeJSON(r.logger, w, http.StatusOK, result)
 		return
@@ -345,17 +345,17 @@ func (r *Reloader) serveAdminActivity(w http.ResponseWriter, req *http.Request) 
 		if record == nil {
 			continue
 		}
-		result.Events = append(result.Events, adminActivityEventFromRecord(record))
+		result.Events = append(result.Events, adminRecentRequestEventFromRecord(record))
 	}
 	writeJSON(r.logger, w, http.StatusOK, result)
 }
 
-// adminActivityEventFromRecord projects a correlation record into a sanitized
-// admin activity event. Duration is taken from ProxyObservation.TotalDurationMs
-// with a Metadata["duration_ms"] int64 fallback. Private or raw metadata is
-// never copied into the output.
-func adminActivityEventFromRecord(record *correlation.CorrelationRecord) adminActivityEvent {
-	event := adminActivityEvent{
+// adminRecentRequestEventFromRecord projects a correlation record into a
+// sanitized admin recent-request event. Duration is taken from
+// ProxyObservation.TotalDurationMs with a Metadata["duration_ms"] int64
+// fallback. Private or raw metadata is never copied into the output.
+func adminRecentRequestEventFromRecord(record *correlation.CorrelationRecord) adminRecentRequestEvent {
+	event := adminRecentRequestEvent{
 		Time:      record.RequestTime,
 		BackendID: record.BackendID,
 		Status:    record.Status,

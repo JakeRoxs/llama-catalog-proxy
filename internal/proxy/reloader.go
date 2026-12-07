@@ -408,8 +408,8 @@ func (r *Reloader) serveAdminRoute(writer http.ResponseWriter, request *http.Req
 	case "/admin/api/v1/overview":
 		r.serveAdminOverview(writer, request)
 		return true
-	case "/admin/api/v1/activity":
-		r.serveAdminActivity(writer, request)
+	case "/admin/api/v1/recent-requests":
+		r.serveAdminRecentRequests(writer, request)
 		return true
 	case adminAuditPath:
 		r.serveAdminAuditEvents(writer, request)

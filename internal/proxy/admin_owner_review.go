@@ -16,6 +16,8 @@ import (
 // unknown outcome was reviewed.
 const adminOwnerReviewPath = adminManagementPath + "/owner"
 
+const delegatedStoresUnavailableMsg = "delegated stores unavailable"
+
 func (r *Reloader) serveAdminOwnerReview(w http.ResponseWriter, req *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -77,13 +79,13 @@ func (r *Reloader) adminOwnerListCleanupCandidates(w http.ResponseWriter, req *h
 	}
 	stores, ok := r.adminOwnerDelegatedStores(state)
 	if !ok {
-		http.Error(w, "delegated stores unavailable", http.StatusServiceUnavailable)
+		http.Error(w, delegatedStoresUnavailableMsg, http.StatusServiceUnavailable)
 		return
 	}
 	r.lifecycleMu.Lock()
 	defer r.lifecycleMu.Unlock()
 	if r.stopped || r.state.Load() != state {
-		http.Error(w, "management configuration changed", http.StatusServiceUnavailable)
+		http.Error(w, managementConfigChangedMsg, http.StatusServiceUnavailable)
 		return
 	}
 	tx, err := r.beginAdminAudit(req, "delegated.cleanup.list", "", "", "")
@@ -124,13 +126,13 @@ func (r *Reloader) adminOwnerCleanup(w http.ResponseWriter, req *http.Request, s
 	}
 	stores, ok := r.adminOwnerDelegatedStores(state)
 	if !ok {
-		http.Error(w, "delegated stores unavailable", http.StatusServiceUnavailable)
+		http.Error(w, delegatedStoresUnavailableMsg, http.StatusServiceUnavailable)
 		return
 	}
 	r.lifecycleMu.Lock()
 	defer r.lifecycleMu.Unlock()
 	if r.stopped || r.state.Load() != state {
-		http.Error(w, "management configuration changed", http.StatusServiceUnavailable)
+		http.Error(w, managementConfigChangedMsg, http.StatusServiceUnavailable)
 		return
 	}
 	tx, err := r.beginAdminAudit(req, "delegated.cleanup", "", "", "")
@@ -151,6 +153,59 @@ func (r *Reloader) adminOwnerCleanup(w http.ResponseWriter, req *http.Request, s
 	}{Removed: removed})
 }
 
+// adminOwnerReviewInput validates the review request body: both acknowledgements
+// must be present. It writes the error response and returns false when invalid.
+func adminOwnerReviewInput(w http.ResponseWriter, req *http.Request) bool {
+	var input struct {
+		AcknowledgeReview  bool `json:"acknowledge_review"`
+		AcknowledgeNoRetry bool `json:"acknowledge_no_retry"`
+	}
+	if err := decodeAdminManagementRequest(w, req, &input); err != nil ||
+		!input.AcknowledgeReview || !input.AcknowledgeNoRetry {
+		http.Error(w, "review and no-retry acknowledgements required", http.StatusBadRequest)
+		return false
+	}
+	return true
+}
+
+// adminOwnerOperationRequestOK enforces the method, body, and review-input
+// rules for the owner-side operation routes. It writes the failure response
+// and returns false when the request must be rejected.
+func adminOwnerOperationRequestOK(w http.ResponseWriter, req *http.Request, review bool) bool {
+	method := http.MethodGet
+	if review {
+		method = http.MethodPost
+	}
+	if req.Method != method {
+		w.Header().Set("Allow", method)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return false
+	}
+	if !review && (req.ContentLength != 0 || len(req.TransferEncoding) != 0) {
+		http.Error(w, "request body not allowed", http.StatusBadRequest)
+		return false
+	}
+	if review && !adminOwnerReviewInput(w, req) {
+		return false
+	}
+	return true
+}
+
+// adminOwnerLoadOrReviewOperation reads the exact operation for inspection or
+// records the review. For inspection it additionally requires the recorded
+// owner and operation IDs to match the request, mapping mismatches to
+// ErrProposalNotFound.
+func (r *Reloader) adminOwnerLoadOrReviewOperation(stores *config.DelegatedStoreConfig, review bool, proposalID, operationID string) (modelconfig.DelegatedOperation, error) {
+	if review {
+		return modelconfig.ReviewUnknownDelegatedOperation(stores.OperationDirectory, proposalID, operationID, r.peerNodeID, time.Now())
+	}
+	record, err := modelconfig.LoadDelegatedOperation(stores.OperationDirectory, proposalID)
+	if err == nil && (record.Owner.NodeID != r.peerNodeID || record.OperationID != operationID) {
+		err = modelconfig.ErrProposalNotFound
+	}
+	return record, err
+}
+
 // adminOwnerOperation serves the owner-side operation inspection and review.
 // GET inspects the exact operation; POST /review records the review only after
 // both acknowledgements. Neither path authorizes a retry, and an owner or
@@ -168,39 +223,18 @@ func (r *Reloader) adminOwnerOperation(w http.ResponseWriter, req *http.Request,
 		http.NotFound(w, req)
 		return
 	}
-	method := http.MethodGet
-	if review {
-		method = http.MethodPost
-	}
-	if req.Method != method {
-		w.Header().Set("Allow", method)
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	if !adminOwnerOperationRequestOK(w, req, review) {
 		return
-	}
-	if !review && (req.ContentLength != 0 || len(req.TransferEncoding) != 0) {
-		http.Error(w, "request body not allowed", http.StatusBadRequest)
-		return
-	}
-	if review {
-		var input struct {
-			AcknowledgeReview  bool `json:"acknowledge_review"`
-			AcknowledgeNoRetry bool `json:"acknowledge_no_retry"`
-		}
-		if err := decodeAdminManagementRequest(w, req, &input); err != nil ||
-			!input.AcknowledgeReview || !input.AcknowledgeNoRetry {
-			http.Error(w, "review and no-retry acknowledgements required", http.StatusBadRequest)
-			return
-		}
 	}
 	stores, ok := r.adminOwnerDelegatedStores(state)
 	if !ok {
-		http.Error(w, "delegated stores unavailable", http.StatusServiceUnavailable)
+		http.Error(w, delegatedStoresUnavailableMsg, http.StatusServiceUnavailable)
 		return
 	}
 	r.lifecycleMu.Lock()
 	defer r.lifecycleMu.Unlock()
 	if r.stopped || r.state.Load() != state {
-		http.Error(w, "management configuration changed", http.StatusServiceUnavailable)
+		http.Error(w, managementConfigChangedMsg, http.StatusServiceUnavailable)
 		return
 	}
 	action := "settings.operation.read"
@@ -212,15 +246,7 @@ func (r *Reloader) adminOwnerOperation(w http.ResponseWriter, req *http.Request,
 		http.Error(w, auditStoreUnavailableMsg, http.StatusServiceUnavailable)
 		return
 	}
-	var record modelconfig.DelegatedOperation
-	if review {
-		record, err = modelconfig.ReviewUnknownDelegatedOperation(stores.OperationDirectory, proposalID, operationID, r.peerNodeID, time.Now())
-	} else {
-		record, err = modelconfig.LoadDelegatedOperation(stores.OperationDirectory, proposalID)
-		if err == nil && (record.Owner.NodeID != r.peerNodeID || record.OperationID != operationID) {
-			err = modelconfig.ErrProposalNotFound
-		}
-	}
+	record, err := r.adminOwnerLoadOrReviewOperation(stores, review, proposalID, operationID)
 	if !r.finishAdminMutation(w, tx, err, record.TargetID, record.ModelID, operationID) {
 		return
 	}

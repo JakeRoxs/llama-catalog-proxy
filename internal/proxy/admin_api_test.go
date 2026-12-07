@@ -93,7 +93,7 @@ func TestAdminOverviewRequiresLocalViewRoleAndRedactsBackendFields(t *testing.T)
 	}
 }
 
-func TestAdminActivityRequiresViewAndReturnsSanitizedRecentEvents(t *testing.T) {
+func TestAdminRecentRequestsRequiresViewAndReturnsSanitizedRecentEvents(t *testing.T) {
 	now := time.Now()
 	history := correlation.New()
 	history.RegisterRequest("0123456789abcdef0123456789abcdef", "local", "", now.Add(-time.Minute))
@@ -112,14 +112,14 @@ func TestAdminActivityRequiresViewAndReturnsSanitizedRecentEvents(t *testing.T) 
 	reloader := &Reloader{logger: logger, adminAuth: admin}
 	reloader.state.Store(&reloaderState{handler: handler, peerCache: &peerCache{entries: map[string]peerCacheEntry{}}})
 
-	unauthenticated := httptest.NewRequest(http.MethodGet, "https://catalog.example/admin/api/v1/activity", nil)
+	unauthenticated := httptest.NewRequest(http.MethodGet, "https://catalog.example/admin/api/v1/recent-requests", nil)
 	unauthenticatedResponse := httptest.NewRecorder()
 	reloader.ServeHTTP(unauthenticatedResponse, unauthenticated)
 	if unauthenticatedResponse.Code != http.StatusUnauthorized {
-		t.Fatalf("unauthenticated activity status = %d", unauthenticatedResponse.Code)
+		t.Fatalf("unauthenticated recent-requests status = %d", unauthenticatedResponse.Code)
 	}
 
-	request := httptest.NewRequest(http.MethodGet, "https://catalog.example/admin/api/v1/activity", nil)
+	request := httptest.NewRequest(http.MethodGet, "https://catalog.example/admin/api/v1/recent-requests", nil)
 	request.AddCookie(&http.Cookie{Name: adminSessionCookie, Value: "view-session"})
 	response := httptest.NewRecorder()
 	reloader.ServeHTTP(response, request)
@@ -132,15 +132,15 @@ func TestAdminActivityRequiresViewAndReturnsSanitizedRecentEvents(t *testing.T) 
 		} `json:"events"`
 	}
 	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &result) != nil {
-		t.Fatalf("activity response = %d %s", response.Code, response.Body.String())
+		t.Fatalf("recent-requests response = %d %s", response.Code, response.Body.String())
 	}
 	if result.State != "available" || len(result.Events) != 1 || result.Events[0].BackendID != "local" ||
 		result.Events[0].Status != "http_success" || result.Events[0].DurationMS == nil || *result.Events[0].DurationMS != 25 {
-		t.Fatalf("unexpected activity summary: %s", response.Body.String())
+		t.Fatalf("unexpected recent-requests summary: %s", response.Body.String())
 	}
 	for _, forbidden := range []string{"request_id", "activity_id", "metadata", "prompt", "reasoning", "0123456789abcdef"} {
 		if strings.Contains(response.Body.String(), forbidden) {
-			t.Fatalf("activity BFF leaked %q: %s", forbidden, response.Body.String())
+			t.Fatalf("recent-requests BFF leaked %q: %s", forbidden, response.Body.String())
 		}
 	}
 }

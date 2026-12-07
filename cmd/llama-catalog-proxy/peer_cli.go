@@ -309,51 +309,30 @@ func parsePeerGrantCreateOptions(args []string, stderr io.Writer) (peerGrantCrea
 }
 
 // createOwnerGrant validates the owner grant scope and creates the grant. It is the
-// focused owner-grant creation/audit path extracted from runPeerGrantCreate.
+// focused owner-grant creation/audit path extracted from runPeerGrantCreate; the
+// scope, target, model and lifetime validations live in dedicated helpers.
 func createOwnerGrant(options peerGrantCreateOptions, out io.Writer) (string, string, string, error) {
 	grantConfig, store, err := openOwnerGrantConfig(options.configPath)
 	if err != nil {
 		return "", "", "", err
 	}
 	defer store.Close()
-	peerGrant, ok := grantConfig.Peer.Peers[options.requester]
-	if !ok || !peerGrant.ManageSettings || !containsPeerCLIString(grantConfig.Peer.LocalBackends, options.backend) {
-		return "", "", "", errors.New("requester lacks the static owner scope or backend is not locally owned")
+	if err := validateOwnerGrantRequester(grantConfig, store, options.requester, options.backend); err != nil {
+		return "", "", "", err
 	}
-	if !store.IsMember(options.requester) {
-		return "", "", "", errors.New("requester is not a paired node identity")
+	targetID, target, err := resolveOwnerGrantTarget(grantConfig, options.backend)
+	if err != nil {
+		return "", "", "", err
 	}
-	targetID, ok := grantConfig.Peer.ManagementTargets[options.backend]
-	if !ok || grantConfig.Management == nil {
-		return "", "", "", errors.New("backend has no local settings target")
-	}
-	target, ok := grantConfig.Management.Targets[targetID]
-	if !ok {
-		return "", "", "", errors.New("local management target is unavailable")
-	}
-	modelIDs := splitOwnerGrantModels(options.models)
-	if len(modelIDs) == 0 || len(modelIDs) > modelconfig.MaxOwnerGrantModels {
-		return "", "", "", errors.New("--models must name between one and 64 models")
-	}
-	if !modelconfig.OwnerGrantAllModelScope(modelconfig.OwnerGrant{ModelIDs: modelIDs}) {
-		for _, modelID := range modelIDs {
-			if modelID == modelconfig.OwnerGrantAllModels {
-				return "", "", "", errors.New("--models * must be the only model ID")
-			}
-			if _, err := modelconfig.ReadSettingsTarget(target.Directory, target.Filename, targetID, modelID); err != nil {
-				return "", "", "", errors.New("a requested model is not safely configurable on the target")
-			}
-		}
+	modelIDs, err := resolveOwnerGrantModels(target, targetID, options.models)
+	if err != nil {
+		return "", "", "", err
 	}
 	sort.Strings(modelIDs)
 	created := time.Now().UTC()
-	var expiresAt time.Time
-	if !options.untilRevoked {
-		lifetime, err := time.ParseDuration(strings.TrimSpace(options.expiresIn))
-		if err != nil || lifetime < 5*time.Minute || lifetime > modelconfig.MaxOwnerGrantLifetime {
-			return "", "", "", errors.New("--expires-in must be between 5m and 90d")
-		}
-		expiresAt = created.Add(lifetime)
+	expiresAt, err := ownerGrantExpiry(options, created)
+	if err != nil {
+		return "", "", "", err
 	}
 	id, err := randomCLIGrantID()
 	if err != nil {
@@ -367,6 +346,69 @@ func createOwnerGrant(options peerGrantCreateOptions, out io.Writer) (string, st
 		return "", "", "", err
 	}
 	return targetID, "", grant.ID, json.NewEncoder(out).Encode(grant)
+}
+
+// validateOwnerGrantRequester enforces the static owner scope for the requesting
+// peer and confirms the requester is a paired node identity.
+func validateOwnerGrantRequester(grantConfig config.Config, store *federation.PairingStore, requester, backend string) error {
+	peerGrant, ok := grantConfig.Peer.Peers[requester]
+	if !ok || !peerGrant.ManageSettings || !containsPeerCLIString(grantConfig.Peer.LocalBackends, backend) {
+		return errors.New("requester lacks the static owner scope or backend is not locally owned")
+	}
+	if !store.IsMember(requester) {
+		return errors.New("requester is not a paired node identity")
+	}
+	return nil
+}
+
+// resolveOwnerGrantTarget maps the backend to its local management target ID and
+// resolves the corresponding target configuration entry.
+func resolveOwnerGrantTarget(grantConfig config.Config, backend string) (string, config.ManagementTarget, error) {
+	targetID, ok := grantConfig.Peer.ManagementTargets[backend]
+	if !ok || grantConfig.Management == nil {
+		return "", config.ManagementTarget{}, errors.New("backend has no local settings target")
+	}
+	target, ok := grantConfig.Management.Targets[targetID]
+	if !ok {
+		return "", config.ManagementTarget{}, errors.New("local management target is unavailable")
+	}
+	return targetID, target, nil
+}
+
+// resolveOwnerGrantModels validates the requested model list: the count bound,
+// the wildcard-as-sole-entry rule, and the safe configurability of each model
+// on the resolved target.
+func resolveOwnerGrantModels(target config.ManagementTarget, targetID, models string) ([]string, error) {
+	modelIDs := splitOwnerGrantModels(models)
+	if len(modelIDs) == 0 || len(modelIDs) > modelconfig.MaxOwnerGrantModels {
+		return nil, errors.New("--models must name between one and 64 models")
+	}
+	if modelconfig.OwnerGrantAllModelScope(modelconfig.OwnerGrant{ModelIDs: modelIDs}) {
+		return modelIDs, nil
+	}
+	for _, modelID := range modelIDs {
+		if modelID == modelconfig.OwnerGrantAllModels {
+			return nil, errors.New("--models * must be the only model ID")
+		}
+		if _, err := modelconfig.ReadSettingsTarget(target.Directory, target.Filename, targetID, modelID); err != nil {
+			return nil, errors.New("a requested model is not safely configurable on the target")
+		}
+	}
+	return modelIDs, nil
+}
+
+// ownerGrantExpiry resolves the grant expiry from the validated options: an
+// until-revoked grant has a zero expiry, a finite grant expires within the
+// lifetime bound after creation.
+func ownerGrantExpiry(options peerGrantCreateOptions, created time.Time) (time.Time, error) {
+	if options.untilRevoked {
+		return time.Time{}, nil
+	}
+	lifetime, err := time.ParseDuration(strings.TrimSpace(options.expiresIn))
+	if err != nil || lifetime < 5*time.Minute || lifetime > modelconfig.MaxOwnerGrantLifetime {
+		return time.Time{}, errors.New("--expires-in must be between 5m and 90d")
+	}
+	return created.Add(lifetime), nil
 }
 
 func runPeerGrantList(args []string, stdout, stderr io.Writer) error {

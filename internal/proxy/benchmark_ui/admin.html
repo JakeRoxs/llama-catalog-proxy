@@ -32,411 +32,439 @@
 
     <section id="dashboard" hidden>
       <div class="page-heading">
-        <div><p class="eyebrow">FEDERATION / LOCAL VIEW</p><h1>Node overview</h1><p class="lede">Read-only catalog and peer status from this proxy.</p></div>
+        <div><p class="eyebrow">LOCAL CONTROL PLANE</p><h1>Node administration</h1><p class="lede">Manage and inspect this catalog proxy.</p></div>
         <div class="session"><span id="signed-in-as"></span><button id="refresh" class="button quiet" type="button">Refresh snapshot</button><form id="signout-form"><input type="hidden" id="csrf-signout"><button class="button quiet" type="submit">Sign out</button></form></div>
       </div>
 
-      <output id="load-error" class="notice" hidden></output>
-      <div class="metrics">
-        <article class="metric"><span class="eyebrow">LOCAL NODE</span><strong id="node-id">—</strong></article>
-        <article class="metric"><span class="eyebrow">MODELS VISIBLE</span><strong id="model-count">—</strong></article>
-        <article class="metric"><span class="eyebrow">PEERS REPORTED</span><strong id="peer-count">—</strong></article>
-        <article class="metric"><span class="eyebrow">SNAPSHOT</span><strong id="snapshot-at">—</strong></article>
-        <article class="metric"><span class="eyebrow">REQUESTS / 24H</span><strong id="request-count">Unknown</strong><small id="request-summary-state">Summary unavailable</small></article>
-        <article class="metric"><span class="eyebrow">P50 DURATION</span><strong id="request-p50">Unknown</strong><small id="duration-samples">Sample count unknown</small></article>
-      </div>
+      <nav class="admin-nav" aria-label="Admin sections">
+        <a id="admin-nav-overview" href="#overview" aria-current="page">Overview</a>
+        <a id="admin-nav-requests" href="#requests">Requests</a>
+        <a id="admin-nav-federation" href="#federation">Federation</a>
+        <a id="admin-nav-owner-review" href="#owner-review" hidden>Owner review</a>
+        <a id="admin-nav-model-settings" href="#model-settings" hidden>Model settings</a>
+        <a id="admin-nav-ingestion" href="#ingestion" hidden>GGUF ingestion</a>
+      </nav>
 
-      <div class="columns">
-        <section class="panel">
-          <div class="panel-heading"><div><p class="eyebrow">CATALOG</p><h2>Selectable models</h2></div></div>
-          <p class="small-note">Catalog presence is not a guarantee that a model is loaded or currently ready.</p>
-          <div class="table-wrap"><table><thead><tr><th>Public ID</th><th>Owner</th></tr></thead><tbody id="models"></tbody></table></div>
-          <p id="models-empty" class="empty" hidden>No model entries are currently available.</p>
+      <output id="load-error" class="notice" hidden></output>
+
+      <section id="admin-view-overview" aria-labelledby="admin-nav-overview">
+        <div class="metrics">
+          <article class="metric"><span class="eyebrow">LOCAL NODE</span><strong id="node-id">—</strong></article>
+          <article class="metric"><span class="eyebrow">MODELS VISIBLE</span><strong id="model-count">—</strong></article>
+          <article class="metric"><span class="eyebrow">PEERS REPORTED</span><strong id="peer-count">—</strong></article>
+          <article class="metric"><span class="eyebrow">SNAPSHOT</span><strong id="snapshot-at">—</strong></article>
+          <article class="metric"><span class="eyebrow">REQUESTS / 24H</span><strong id="request-count">Unknown</strong><small id="request-summary-state">Summary unavailable</small></article>
+          <article class="metric"><span class="eyebrow">P50 DURATION</span><strong id="request-p50">Unknown</strong><small id="duration-samples">Sample count unknown</small></article>
+        </div>
+
+        <div class="columns">
+          <section class="panel">
+            <div class="panel-heading"><div><p class="eyebrow">CATALOG</p><h2>Selectable models</h2></div></div>
+            <p class="small-note">Catalog presence is not a guarantee that a model is loaded or currently ready.</p>
+            <div class="table-wrap"><table><thead><tr><th>Public ID</th><th>Owner</th></tr></thead><tbody id="models"></tbody></table></div>
+            <p id="models-empty" class="empty" hidden>No model entries are currently available.</p>
+          </section>
+          <section class="panel">
+            <div class="panel-heading"><div><p class="eyebrow">TRUSTED CONNECTIONS</p><h2>Peer status</h2></div></div>
+            <div id="peers" class="peer-list"></div>
+            <p id="peers-empty" class="empty" hidden>No peers are configured.</p>
+            <p class="small-note">Report freshness is not current reachability. Identity membership, configured grants, and model readiness are shown separately; model readiness may be unknown.</p>
+          </section>
+        </div>
+      </section>
+
+      <section id="admin-view-requests" aria-labelledby="admin-nav-requests" hidden>
+        <section class="panel outcomes-panel">
+          <div class="panel-heading"><div><p class="eyebrow">OBSERVATIONS</p><h2>Request outcomes / last 24 hours</h2></div></div>
+          <div id="request-outcomes" class="outcome-list"><p class="empty">Unknown until request history is enabled.</p></div>
         </section>
-        <section class="panel">
-          <div class="panel-heading"><div><p class="eyebrow">TRUSTED CONNECTIONS</p><h2>Peer status</h2></div></div>
-          <div id="peers" class="peer-list"></div>
-          <p id="peers-empty" class="empty" hidden>No peers are configured.</p>
-          <p class="small-note">Report freshness is not current reachability. Identity membership, configured grants, and model readiness are shown separately; model readiness may be unknown.</p>
+        <section class="panel outcomes-panel">
+          <div class="panel-heading"><div><p class="eyebrow">ACTIVITY</p><h2>Recent proxy requests</h2></div><span class="small-note">last 24 hours · max 50 · manual refresh · not process logs</span></div>
+          <p id="activity-state" class="empty">Request history availability is unknown.</p>
+          <div class="table-wrap"><table><thead><tr><th>Time</th><th>Backend</th><th>HTTP outcome</th><th>Duration</th></tr></thead><tbody id="activity"></tbody></table></div>
         </section>
-      </div>
-      <section class="panel outcomes-panel">
-        <div class="panel-heading"><div><p class="eyebrow">OBSERVATIONS</p><h2>Request outcomes / last 24 hours</h2></div></div>
-        <div id="request-outcomes" class="outcome-list"><p class="empty">Unknown until request history is enabled.</p></div>
       </section>
-      <section class="panel outcomes-panel">
-        <div class="panel-heading"><div><p class="eyebrow">ACTIVITY</p><h2>Recent proxy requests</h2></div><span class="small-note">last 24 hours · max 50 · manual refresh · not process logs</span></div>
-        <p id="activity-state" class="empty">Request history availability is unknown.</p>
-        <div class="table-wrap"><table><thead><tr><th>Time</th><th>Backend</th><th>HTTP outcome</th><th>Duration</th></tr></thead><tbody id="activity"></tbody></table></div>
-      </section>
-      <section class="panel outcomes-panel">
-        <div class="panel-heading"><div><p class="eyebrow">FEDERATION POLICY</p><h2>Certificate revocation freshness</h2></div></div>
-        <p id="federation-policy-state" class="empty">No federation revocation policy is configured.</p>
-        <div class="table-wrap"><table><thead><tr><th>Direction</th><th>State</th><th>CRL updated</th><th>Expires</th><th>Max age</th></tr></thead><tbody id="federation-policy"></tbody></table></div>
-      </section>
-      <section id="pairing-panel" class="panel outcomes-panel" hidden>
-        <div class="panel-heading"><div><p class="eyebrow">IDENTITY / LOCAL APPROVAL</p><h2>Pair federation nodes</h2></div></div>
-        <p class="small-note">Pairing establishes identity membership only; it grants no operation scopes. Invitation codes are single-use and shown only when created. Pairing requires operator-CA mTLS on both nodes.</p>
-        <output id="pairing-notice" class="notice" hidden></output>
-        <div class="pairing-forms">
-          <form id="invite-form">
-            <h3>Create invitation</h3>
-            <label for="invite-node-id">Expected node ID</label>
-            <input id="invite-node-id" name="node_id" required autocomplete="off" pattern="[A-Za-z0-9._-]+">
-            <button class="button primary" type="submit">Create one-time code</button>
-          </form>
-          <form id="join-form">
-            <h3>Join another node</h3>
-            <label for="join-url">Approved peer HTTPS origin</label>
-            <input id="join-url" name="url" type="url" required placeholder="https://peer.example">
-            <label for="join-code">Invitation code</label>
-            <input id="join-code" name="invitation_code" required autocomplete="off" spellcheck="false">
-            <button class="button primary" type="submit">Join with invitation</button>
-          </form>
-        </div>
-        <div id="created-invitation" class="invite-result" hidden>
-          <strong>One-time invitation code</strong>
-          <code id="invitation-code"></code>
-          <span id="invitation-expiry" class="small-note"></span>
-          <button id="copy-invitation" class="button quiet" type="button">Copy code</button>
-        </div>
-        <div class="pairing-columns">
-          <div>
-            <h3>Paired identities</h3>
-            <div class="table-wrap"><table><thead><tr><th>Node ID</th><th>Certificate SHA-256</th><th>Paired</th><th></th></tr></thead><tbody id="paired-members"></tbody></table></div>
-            <p id="members-empty" class="empty" hidden>No paired identities.</p>
-          </div>
-          <div>
-            <h3>Pending invitations</h3>
-            <div class="table-wrap"><table><thead><tr><th>Expected node</th><th>Expires</th><th></th></tr></thead><tbody id="pending-invitations"></tbody></table></div>
-            <p id="invitations-empty" class="empty" hidden>No pending invitations.</p>
-          </div>
-        </div>
-        <div class="pairing-columns grant-section">
-          <div>
-            <h3>Explicit catalog-read grants</h3>
-            <p class="small-note">Pairing grants identity only. This separate grant authorizes catalog reports for the paired certificate fingerprint; it does not authorize inference, settings, or path services.</p>
-            <form id="catalog-read-form" class="grant-form">
-              <label for="catalog-read-node">Currently paired node ID</label>
-              <input id="catalog-read-node" required autocomplete="off">
-              <label class="confirm-row"><input id="catalog-read-confirm" type="checkbox" required> I approve catalog metadata access for this paired certificate.</label>
-              <button class="button primary" type="submit">Grant catalog read</button>
+
+      <section id="admin-view-federation" aria-labelledby="admin-nav-federation" hidden>
+        <section class="panel outcomes-panel">
+          <div class="panel-heading"><div><p class="eyebrow">FEDERATION POLICY</p><h2>Certificate revocation freshness</h2></div></div>
+          <p id="federation-policy-state" class="empty">No federation revocation policy is configured.</p>
+          <div class="table-wrap"><table><thead><tr><th>Direction</th><th>State</th><th>CRL updated</th><th>Expires</th><th>Max age</th></tr></thead><tbody id="federation-policy"></tbody></table></div>
+        </section>
+        <section id="pairing-panel" class="panel outcomes-panel" hidden>
+          <div class="panel-heading"><div><p class="eyebrow">IDENTITY / LOCAL APPROVAL</p><h2>Pair federation nodes</h2></div></div>
+          <p class="small-note">Pairing establishes identity membership only; it grants no operation scopes. Invitation codes are single-use and shown only when created. Pairing requires operator-CA mTLS on both nodes.</p>
+          <output id="pairing-notice" class="notice" hidden></output>
+          <div class="pairing-forms">
+            <form id="invite-form">
+              <h3>Create invitation</h3>
+              <label for="invite-node-id">Expected node ID</label>
+              <input id="invite-node-id" name="node_id" required autocomplete="off" pattern="[A-Za-z0-9._-]+">
+              <button class="button primary" type="submit">Create one-time code</button>
+            </form>
+            <form id="join-form">
+              <h3>Join another node</h3>
+              <label for="join-url">Approved peer HTTPS origin</label>
+              <input id="join-url" name="url" type="url" required placeholder="https://peer.example">
+              <label for="join-code">Invitation code</label>
+              <input id="join-code" name="invitation_code" required autocomplete="off" spellcheck="false">
+              <button class="button primary" type="submit">Join with invitation</button>
             </form>
           </div>
-          <div>
-            <h3>Current catalog-read grants</h3>
-            <p id="catalog-grants-unavailable" class="small-note" hidden>Catalog grant store is not configured.</p>
-            <div class="table-wrap"><table><thead><tr><th>Node ID</th><th>Certificate SHA-256</th><th>State</th><th></th></tr></thead><tbody id="catalog-read-grants"></tbody></table></div>
-            <p id="catalog-grants-empty" class="empty" hidden>No catalog-read grants.</p>
+          <div id="created-invitation" class="invite-result" hidden>
+            <strong>One-time invitation code</strong>
+            <code id="invitation-code"></code>
+            <span id="invitation-expiry" class="small-note"></span>
+            <button id="copy-invitation" class="button quiet" type="button">Copy code</button>
           </div>
-        </div>
-        <div class="pairing-columns grant-section">
-          <div>
-            <h3>Independent inference grants</h3>
-            <p class="small-note">Allowing inbound inference and routing outbound inference are separate per-peer approvals. Outbound routing also requires a current catalog-read grant to discover model IDs. Neither permission is implied by pairing or catalog access.</p>
-            <form id="inference-grant-form" class="grant-form">
-              <label for="inference-grant-node">Currently paired node ID</label>
-              <input id="inference-grant-node" required autocomplete="off">
-              <label class="confirm-row"><input id="inference-grant-incoming" type="checkbox"> Allow this node to invoke local inference.</label>
-              <label class="confirm-row"><input id="inference-grant-outgoing" type="checkbox"> Allow this node's models for outbound inference routing.</label>
-              <label class="confirm-row"><input id="inference-grant-confirm" type="checkbox" required> I approve these inference permissions.</label>
-              <button class="button primary" type="submit">Save inference grants</button>
-            </form>
+          <div class="pairing-columns">
+            <div>
+              <h3>Paired identities</h3>
+              <div class="table-wrap"><table><thead><tr><th>Node ID</th><th>Certificate SHA-256</th><th>Paired</th><th></th></tr></thead><tbody id="paired-members"></tbody></table></div>
+              <p id="members-empty" class="empty" hidden>No paired identities.</p>
+            </div>
+            <div>
+              <h3>Pending invitations</h3>
+              <div class="table-wrap"><table><thead><tr><th>Expected node</th><th>Expires</th><th></th></tr></thead><tbody id="pending-invitations"></tbody></table></div>
+              <p id="invitations-empty" class="empty" hidden>No pending invitations.</p>
+            </div>
           </div>
-          <div>
-            <h3>Current inference grants</h3>
-            <p id="inference-grants-unavailable" class="small-note" hidden>Inference grant store is not configured.</p>
-            <div class="table-wrap"><table><thead><tr><th>Node ID</th><th>Certificate SHA-256</th><th>Incoming</th><th>Outgoing</th><th>State</th><th></th></tr></thead><tbody id="inference-grants"></tbody></table></div>
-            <p id="inference-grants-empty" class="empty" hidden>No inference grants.</p>
+          <div class="pairing-columns grant-section">
+            <div>
+              <h3>Explicit catalog-read grants</h3>
+              <p class="small-note">Pairing grants identity only. This separate grant authorizes catalog reports for the paired certificate fingerprint; it does not authorize inference, settings, or path services.</p>
+              <form id="catalog-read-form" class="grant-form">
+                <label for="catalog-read-node">Currently paired node ID</label>
+                <input id="catalog-read-node" required autocomplete="off">
+                <label class="confirm-row"><input id="catalog-read-confirm" type="checkbox" required> I approve catalog metadata access for this paired certificate.</label>
+                <button class="button primary" type="submit">Grant catalog read</button>
+              </form>
+            </div>
+            <div>
+              <h3>Current catalog-read grants</h3>
+              <p id="catalog-grants-unavailable" class="small-note" hidden>Catalog grant store is not configured.</p>
+              <div class="table-wrap"><table><thead><tr><th>Node ID</th><th>Certificate SHA-256</th><th>State</th><th></th></tr></thead><tbody id="catalog-read-grants"></tbody></table></div>
+              <p id="catalog-grants-empty" class="empty" hidden>No catalog-read grants.</p>
+            </div>
           </div>
-        </div>
-        <div class="pairing-columns grant-section">
-          <div>
-            <h3>Owner-approved settings grants</h3>
-            <p class="small-note">The static `ManageSettings` peer flag is a hard ceiling. Grants below narrow it to named target/model pairs and never authorize inference. An all-model grant covers every model that exists on that target when requested, not models that do not exist; it still stays within the selected requester/backend/target tuple. An until-revoked grant has no expiry and remains active until manually revoked.</p>
-            <form id="owner-grant-form" class="grant-form">
-              <label for="grant-requester">Paired requester node ID</label>
-              <input id="grant-requester" required autocomplete="off">
-              <label for="grant-backend">Locally owned backend ID</label>
-              <input id="grant-backend" required autocomplete="off">
-              <label class="confirm-row"><input id="grant-all-models" type="checkbox"> All models on this target (scope: model_ids ["*"]). Leave unchecked for an explicit model list.</label>
-              <label for="grant-models">Model IDs, comma-separated</label>
-              <input id="grant-models" required autocomplete="off" placeholder="repo/model-a">
-              <label class="confirm-row"><input id="grant-until-revoked" type="checkbox"> Until revoked (no expiry; stays active until manually revoked).</label>
-              <label for="grant-expiry">Grant lifetime</label>
-              <input id="grant-expiry" required value="30d" autocomplete="off">
-              <label class="confirm-row"><input id="grant-permanent-confirm" type="checkbox"> I acknowledge this until-revoked grant remains active until I revoke it manually.</label>
-              <label class="confirm-row"><input id="grant-confirm" type="checkbox" required> I approve this target-scoped settings grant.</label>
-              <button class="button primary" type="submit">Approve settings grant</button>
-            </form>
+          <div class="pairing-columns grant-section">
+            <div>
+              <h3>Independent inference grants</h3>
+              <p class="small-note">Allowing inbound inference and routing outbound inference are separate per-peer approvals. Outbound routing also requires a current catalog-read grant to discover model IDs. Neither permission is implied by pairing or catalog access.</p>
+              <form id="inference-grant-form" class="grant-form">
+                <label for="inference-grant-node">Currently paired node ID</label>
+                <input id="inference-grant-node" required autocomplete="off">
+                <label class="confirm-row"><input id="inference-grant-incoming" type="checkbox"> Allow this node to invoke local inference.</label>
+                <label class="confirm-row"><input id="inference-grant-outgoing" type="checkbox"> Allow this node's models for outbound inference routing.</label>
+                <label class="confirm-row"><input id="inference-grant-confirm" type="checkbox" required> I approve these inference permissions.</label>
+                <button class="button primary" type="submit">Save inference grants</button>
+              </form>
+            </div>
+            <div>
+              <h3>Current inference grants</h3>
+              <p id="inference-grants-unavailable" class="small-note" hidden>Inference grant store is not configured.</p>
+              <div class="table-wrap"><table><thead><tr><th>Node ID</th><th>Certificate SHA-256</th><th>Incoming</th><th>Outgoing</th><th>State</th><th></th></tr></thead><tbody id="inference-grants"></tbody></table></div>
+              <p id="inference-grants-empty" class="empty" hidden>No inference grants.</p>
+            </div>
           </div>
-          <div>
-            <h3>Current owner grants</h3>
-            <p id="owner-grants-unavailable" class="small-note" hidden>Owner grant store is not configured.</p>
-            <div class="table-wrap"><table><thead><tr><th>Requester</th><th>Target / models</th><th>Expires</th><th></th></tr></thead><tbody id="owner-grants"></tbody></table></div>
-            <p id="owner-grants-empty" class="empty" hidden>No owner grants.</p>
+          <div class="pairing-columns grant-section">
+            <div>
+              <h3>Owner-approved settings grants</h3>
+              <p class="small-note">The static `ManageSettings` peer flag is a hard ceiling. Grants below narrow it to named target/model pairs and never authorize inference. An all-model grant covers every model that exists on that target when requested, not models that do not exist; it still stays within the selected requester/backend/target tuple. An until-revoked grant has no expiry and remains active until manually revoked.</p>
+              <form id="owner-grant-form" class="grant-form">
+                <label for="grant-requester">Paired requester node ID</label>
+                <input id="grant-requester" required autocomplete="off">
+                <label for="grant-backend">Locally owned backend ID</label>
+                <input id="grant-backend" required autocomplete="off">
+                <label class="confirm-row"><input id="grant-all-models" type="checkbox"> All models on this target (scope: model_ids ["*"]). Leave unchecked for an explicit model list.</label>
+                <label for="grant-models">Model IDs, comma-separated</label>
+                <input id="grant-models" required autocomplete="off" placeholder="repo/model-a">
+                <label class="confirm-row"><input id="grant-until-revoked" type="checkbox"> Until revoked (no expiry; stays active until manually revoked).</label>
+                <label for="grant-expiry">Grant lifetime</label>
+                <input id="grant-expiry" required value="30d" autocomplete="off">
+                <label class="confirm-row"><input id="grant-permanent-confirm" type="checkbox"> I acknowledge this until-revoked grant remains active until I revoke it manually.</label>
+                <label class="confirm-row"><input id="grant-confirm" type="checkbox" required> I approve this target-scoped settings grant.</label>
+                <button class="button primary" type="submit">Approve settings grant</button>
+              </form>
+            </div>
+            <div>
+              <h3>Current owner grants</h3>
+              <p id="owner-grants-unavailable" class="small-note" hidden>Owner grant store is not configured.</p>
+              <div class="table-wrap"><table><thead><tr><th>Requester</th><th>Target / models</th><th>Expires</th><th></th></tr></thead><tbody id="owner-grants"></tbody></table></div>
+              <p id="owner-grants-empty" class="empty" hidden>No owner grants.</p>
+            </div>
           </div>
-        </div>
-        <div class="audit-section">
-          <h3>Local audit trail</h3>
-          <p class="small-note">Local verified OIDC subjects are recorded. Peer-side human identity remains unknown; no user assertion is forwarded between nodes.</p>
-          <p id="audit-state" class="empty">Audit availability is unknown.</p>
-          <div class="table-wrap"><table><thead><tr><th>Time</th><th>Actor</th><th>Action</th><th>Target</th><th>Outcome</th></tr></thead><tbody id="audit-events"></tbody></table></div>
-        </div>
+          <div class="audit-section">
+            <h3>Local audit trail</h3>
+            <p class="small-note">Local verified OIDC subjects are recorded. Peer-side human identity remains unknown; no user assertion is forwarded between nodes.</p>
+            <p id="audit-state" class="empty">Audit availability is unknown.</p>
+            <div class="table-wrap"><table><thead><tr><th>Time</th><th>Actor</th><th>Action</th><th>Target</th><th>Outcome</th></tr></thead><tbody id="audit-events"></tbody></table></div>
+          </div>
+        </section>
+        <section id="onboarding-panel" class="panel outcomes-panel" hidden>
+          <div class="panel-heading"><div><p class="eyebrow">FEDERATION ONBOARDING</p><h2>Guided new-node onboarding</h2></div><button id="onboarding-discover" class="button quiet" type="button">Discover peer nodes</button></div>
+          <p class="small-note">Read-only guidance. Discovery candidates are untrusted mDNS hints, not authenticated peers; pairing still requires the explicit invitation/join flow in the pairing panel and the configured peer origin allowlist. This wizard never pairs, grants, or writes configuration. CA/CSR issuance, private-key generation and installation, CRL refresh, and remote service restart remain manual checkpoints on both nodes; nothing here automates host PKI.</p>
+          <output id="onboarding-notice" class="notice" hidden></output>
+          <h3>Discovered candidates (untrusted)</h3>
+          <p id="onboarding-truncated" class="small-note" hidden>The discovery result was truncated; more candidates may exist beyond those shown.</p>
+          <div class="table-wrap"><table><thead><tr><th>Node ID</th><th>Federation</th><th>Advertised URL</th><th>Trust</th><th></th></tr></thead><tbody id="onboarding-candidates"></tbody></table></div>
+          <p id="onboarding-candidates-empty" class="empty" hidden>No peer candidates discovered.</p>
+          <div id="onboarding-selection" class="invite-result" hidden>
+            <strong>Selected candidate (unauthenticated)</strong>
+            <span id="onboarding-selection-summary" class="small-note"></span>
+            <p class="small-note">Not authenticated until mTLS pairing completes. Use the invitation/join flow in the pairing panel; the configured peer origin allowlist still applies.</p>
+            <button id="onboarding-plan-fill" class="button quiet" type="button">Use this node for the handoff plan</button>
+          </div>
+          <h3>Handoff plan for a configured peer</h3>
+          <div class="grant-form">
+            <label for="onboarding-plan-node">Peer node ID</label><input id="onboarding-plan-node" required autocomplete="off" pattern="[A-Za-z0-9._~-]+">
+            <button id="onboarding-plan-load" class="button quiet" type="button">Load handoff plan</button>
+          </div>
+          <p id="onboarding-plan-missing" class="small-note" hidden>No handoff plan exists for this node yet. It becomes available after the peer configuration is prepared; plan data is never inferred.</p>
+          <div id="onboarding-plan" hidden>
+            <strong id="onboarding-plan-title" class="small-note"></strong>
+            <div id="onboarding-plan-content"></div>
+          </div>
+        </section>
       </section>
-      <section id="owner-review-panel" class="panel outcomes-panel" hidden>
-        <div class="panel-heading"><div><p class="eyebrow">DELEGATED REVIEW</p><h2>Owner-side delegated operation review</h2></div><button id="owner-review-load" class="button quiet" type="button">Load cleanup candidates</button></div>
-        <p class="small-note">Owner-side view of this node's delegated settings store. Reviewing an operation records that an unknown outcome was reviewed; it never resolves the outcome, authorizes a retry, or re-sends the mutation. Cleanup removes only expired orphan reviews with no operation record.</p>
-        <output id="owner-review-notice" class="notice" hidden></output>
-        <h3>Expired orphan cleanup candidates</h3>
-        <div class="table-wrap"><table><thead><tr><th></th><th>Proposal</th><th>Requester</th><th>Backend</th><th>Model</th><th>Expired</th></tr></thead><tbody id="owner-review-candidates"></tbody></table></div>
-        <p id="owner-review-candidates-empty" class="empty" hidden>No expired orphan reviews.</p>
-        <div class="grant-form">
-          <label class="confirm-row"><input id="owner-review-cleanup-confirm" type="checkbox"> I confirm removing exactly the selected expired orphan reviews. Nothing is retried or re-sent.</label>
-          <button id="owner-review-cleanup" class="button quiet" type="button">Clean up selected candidates</button>
-        </div>
-        <h3>Inspect a delegated operation</h3>
-        <div class="grant-form">
-          <label for="owner-review-proposal-id">Proposal ID (32 lowercase hex characters)</label><input id="owner-review-proposal-id" autocomplete="off" pattern="[0-9a-f]{32}">
-          <label for="owner-review-operation-id">Operation ID (32 lowercase hex characters)</label><input id="owner-review-operation-id" autocomplete="off" pattern="[0-9a-f]{32}">
-          <button id="owner-review-inspect" class="button quiet" type="button">Inspect operation</button>
-        </div>
-        <div id="owner-review-operation" hidden>
-          <strong id="owner-review-operation-title" class="small-note"></strong>
-          <div id="owner-review-operation-content"></div>
-          <div id="owner-review-review-controls" hidden>
-            <label class="confirm-row"><input id="owner-review-ack-review" type="checkbox"> I reviewed this operation and its recorded unknown outcome.</label>
-            <label class="confirm-row"><input id="owner-review-ack-no-retry" type="checkbox"> I acknowledge the outcome stays unknown; no retry or re-send is authorized or possible here.</label>
-            <button id="owner-review-submit" class="button primary" type="button">Record review</button>
+
+      <section id="admin-view-owner-review" aria-labelledby="admin-nav-owner-review" hidden>
+        <section id="owner-review-panel" class="panel outcomes-panel" hidden>
+          <div class="panel-heading"><div><p class="eyebrow">DELEGATED REVIEW</p><h2>Owner-side delegated operation review</h2></div><button id="owner-review-load" class="button quiet" type="button">Load cleanup candidates</button></div>
+          <p class="small-note">Owner-side view of this node's delegated settings store. Reviewing an operation records that an unknown outcome was reviewed; it never resolves the outcome, authorizes a retry, or re-sends the mutation. Cleanup removes only expired orphan reviews with no operation record.</p>
+          <output id="owner-review-notice" class="notice" hidden></output>
+          <h3>Expired orphan cleanup candidates</h3>
+          <div class="table-wrap"><table><thead><tr><th></th><th>Proposal</th><th>Requester</th><th>Backend</th><th>Model</th><th>Expired</th></tr></thead><tbody id="owner-review-candidates"></tbody></table></div>
+          <p id="owner-review-candidates-empty" class="empty" hidden>No expired orphan reviews.</p>
+          <div class="grant-form">
+            <label class="confirm-row"><input id="owner-review-cleanup-confirm" type="checkbox"> I confirm removing exactly the selected expired orphan reviews. Nothing is retried or re-sent.</label>
+            <button id="owner-review-cleanup" class="button quiet" type="button">Clean up selected candidates</button>
           </div>
-        </div>
+          <h3>Inspect a delegated operation</h3>
+          <div class="grant-form">
+            <label for="owner-review-proposal-id">Proposal ID (32 lowercase hex characters)</label><input id="owner-review-proposal-id" autocomplete="off" pattern="[0-9a-f]{32}">
+            <label for="owner-review-operation-id">Operation ID (32 lowercase hex characters)</label><input id="owner-review-operation-id" autocomplete="off" pattern="[0-9a-f]{32}">
+            <button id="owner-review-inspect" class="button quiet" type="button">Inspect operation</button>
+          </div>
+          <div id="owner-review-operation" hidden>
+            <strong id="owner-review-operation-title" class="small-note"></strong>
+            <div id="owner-review-operation-content"></div>
+            <div id="owner-review-review-controls" hidden>
+              <label class="confirm-row"><input id="owner-review-ack-review" type="checkbox"> I reviewed this operation and its recorded unknown outcome.</label>
+              <label class="confirm-row"><input id="owner-review-ack-no-retry" type="checkbox"> I acknowledge the outcome stays unknown; no retry or re-send is authorized or possible here.</label>
+              <button id="owner-review-submit" class="button primary" type="button">Record review</button>
+            </div>
+          </div>
+        </section>
       </section>
-      <section id="onboarding-panel" class="panel outcomes-panel" hidden>
-        <div class="panel-heading"><div><p class="eyebrow">FEDERATION ONBOARDING</p><h2>Guided new-node onboarding</h2></div><button id="onboarding-discover" class="button quiet" type="button">Discover peer nodes</button></div>
-        <p class="small-note">Read-only guidance. Discovery candidates are untrusted mDNS hints, not authenticated peers; pairing still requires the explicit invitation/join flow in the pairing panel and the configured peer origin allowlist. This wizard never pairs, grants, or writes configuration. CA/CSR issuance, private-key generation and installation, CRL refresh, and remote service restart remain manual checkpoints on both nodes; nothing here automates host PKI.</p>
-        <output id="onboarding-notice" class="notice" hidden></output>
-        <h3>Discovered candidates (untrusted)</h3>
-        <p id="onboarding-truncated" class="small-note" hidden>The discovery result was truncated; more candidates may exist beyond those shown.</p>
-        <div class="table-wrap"><table><thead><tr><th>Node ID</th><th>Federation</th><th>Advertised URL</th><th>Trust</th><th></th></tr></thead><tbody id="onboarding-candidates"></tbody></table></div>
-        <p id="onboarding-candidates-empty" class="empty" hidden>No peer candidates discovered.</p>
-        <div id="onboarding-selection" class="invite-result" hidden>
-          <strong>Selected candidate (unauthenticated)</strong>
-          <span id="onboarding-selection-summary" class="small-note"></span>
-          <p class="small-note">Not authenticated until mTLS pairing completes. Use the invitation/join flow in the pairing panel; the configured peer origin allowlist still applies.</p>
-          <button id="onboarding-plan-fill" class="button quiet" type="button">Use this node for the handoff plan</button>
-        </div>
-        <h3>Handoff plan for a configured peer</h3>
-        <div class="grant-form">
-          <label for="onboarding-plan-node">Peer node ID</label><input id="onboarding-plan-node" required autocomplete="off" pattern="[A-Za-z0-9._~-]+">
-          <button id="onboarding-plan-load" class="button quiet" type="button">Load handoff plan</button>
-        </div>
-        <p id="onboarding-plan-missing" class="small-note" hidden>No handoff plan exists for this node yet. It becomes available after the peer configuration is prepared; plan data is never inferred.</p>
-        <div id="onboarding-plan" hidden>
-          <strong id="onboarding-plan-title" class="small-note"></strong>
-          <div id="onboarding-plan-content"></div>
-        </div>
-      </section>
-      <section id="remote-settings-panel" class="panel outcomes-panel" hidden>
-        <div class="panel-heading"><div><p class="eyebrow">DELEGATED SETTINGS</p><h2>Review remote model settings</h2></div></div>
-        <p class="small-note">Only owner-granted typed settings are available. No raw YAML, secrets, trust roots, peer scopes, inference, or arbitrary commands are exposed.</p>
-        <output id="remote-settings-notice" class="notice" hidden></output>
-        <form id="remote-grant-load" class="grant-form">
-          <label for="remote-owner-id">Owner node ID</label>
-          <input id="remote-owner-id" required autocomplete="off">
-          <button class="button quiet" type="submit">Load my owner grants</button>
-        </form>
-        <div id="remote-grant-selection" class="grant-form" hidden>
-          <label for="remote-grant-select">Owner-approved backend / target grant</label>
-          <select id="remote-grant-select"></select>
-          <label for="remote-model-select">Approved model</label>
-          <select id="remote-model-select"></select>
-          <label for="remote-model-id">Model ID covered by this all-model grant</label>
-          <input id="remote-model-id" hidden autocomplete="off" placeholder="repo/model-a">
-          <p id="remote-model-note" class="small-note" hidden>Enter the exact model ID you want to review. The all-model wildcard itself is never submitted; the grant still only covers models that exist on this target.</p>
-          <button id="remote-load-snapshot" class="button quiet" type="button">Load typed settings snapshot</button>
-        </div>
-        <p id="remote-settings-current" class="small-note" hidden></p>
-        <form id="remote-settings-form" class="grant-form" hidden>
-          <h3>Request changes (blank means unchanged)</h3>
-          <label for="setting-context">Context size</label><input id="setting-context" type="number" min="0" max="2147483647" step="1">
-          <label for="setting-fit">Fit</label><select id="setting-fit"><option value="">Unchanged</option><option value="on">On</option><option value="off">Off</option></select>
-          <label for="setting-fit-context">Fit context</label><input id="setting-fit-context" type="number" min="0" max="2147483647" step="1">
-          <label for="setting-fit-target">Fit target</label><input id="setting-fit-target" type="number" min="0" max="2147483647" step="1">
-          <label for="setting-cache-ram">Cache RAM</label><input id="setting-cache-ram" type="number" min="0" max="2147483647" step="1">
-          <button class="button primary" type="submit">Preview exact changes</button>
-        </form>
-        <div id="remote-settings-preview" class="invite-result" hidden>
-          <strong>Owner-generated preview</strong>
-          <span id="remote-preview-revision" class="small-note"></span>
-          <div class="table-wrap"><table><thead><tr><th>Setting</th><th>Before</th><th>After</th></tr></thead><tbody id="remote-preview-changes"></tbody></table></div>
-          <button id="remote-create-proposal" class="button primary" type="button">Create review proposal</button>
-          <button id="remote-recover-proposal" class="button quiet" type="button">Recover prior proposal after uncertain response</button>
-        </div>
-        <div id="remote-settings-review" class="invite-result" hidden>
-          <strong>Review before apply</strong>
-          <span id="remote-review-expiry" class="small-note"></span>
-          <label class="confirm-row"><input id="ack-review" type="checkbox"> I reviewed the exact diff.</label>
-          <label class="confirm-row"><input id="ack-disruption" type="checkbox"> I acknowledge possible inference disruption.</label>
-          <label class="confirm-row"><input id="ack-exclusive" type="checkbox"> I acknowledge an exclusive maintenance window.</label>
-          <button id="remote-apply" class="button primary" type="button">Apply reviewed proposal once</button>
-        </div>
-        <div id="remote-operation" class="invite-result" hidden>
-          <strong>Operation status</strong>
-          <code id="remote-operation-id"></code>
-          <span id="remote-operation-state" class="small-note"></span>
-          <button id="remote-check-operation" class="button quiet" type="button">Check this operation; do not retry automatically</button>
-        </div>
-      </section>
-      <section id="ab-panel" class="panel outcomes-panel" hidden>
-        <div class="panel-heading"><div><p class="eyebrow">A/B VARIANTS</p><h2>Variant configuration workflows</h2></div><button id="ab-load" class="button quiet" type="button">Load A/B state</button></div>
-        <p class="small-note">Each workflow configures one variant; a comparison pairs two workflows under one comparison ID and each variant is confirmed independently. Operator confirmation records that you confirmed the activation; it never verifies effective runtime settings, which remain unknown. Recording a measurement links existing run report IDs; it does not launch benchmark jobs. Nothing applies, measures, or restores until you act.</p>
-        <output id="ab-notice" class="notice" hidden></output>
-        <form id="ab-create-form" class="grant-form">
-          <h3>Create workflow</h3>
-          <label for="ab-target">Target ID</label><input id="ab-target" required autocomplete="off">
-          <label for="ab-model">Model ID</label><input id="ab-model" required autocomplete="off">
-          <label for="ab-comparison">Comparison ID (optional, pairs two variants)</label><input id="ab-comparison" autocomplete="off" placeholder="abc-…">
-          <button class="button primary" type="submit">Create workflow</button>
-        </form>
-        <div class="table-wrap"><table><thead><tr><th>Workflow</th><th>Phase</th><th>Review</th><th></th></tr></thead><tbody id="ab-workflows"></tbody></table></div>
-        <p id="ab-workflows-empty" class="empty" hidden>No A/B workflows.</p>
-        <div id="ab-detail" hidden>
-          <strong id="ab-detail-title" class="small-note"></strong>
-          <div id="ab-detail-content"></div>
-          <form id="ab-propose-form" class="grant-form" hidden>
-            <h3>Propose typed change</h3>
-            <p class="small-note">Target and model are fixed by the workflow's persisted identity and are not re-entered here.</p>
-            <label for="ab-setting-context">Context size</label><input id="ab-setting-context" type="number" min="0" max="2147483647" step="1">
-            <label for="ab-setting-fit">Fit</label><select id="ab-setting-fit"><option value="">Unchanged</option><option value="on">On</option><option value="off">Off</option></select>
-            <label for="ab-setting-fit-context">Fit context</label><input id="ab-setting-fit-context" type="number" min="0" max="2147483647" step="1">
-            <label for="ab-setting-fit-target">Fit target</label><input id="ab-setting-fit-target" type="number" min="0" max="2147483647" step="1">
-            <label for="ab-setting-cache-ram">Cache RAM</label><input id="ab-setting-cache-ram" type="number" min="-1" max="2147483647" step="1">
-            <label for="ab-setting-batch">Batch size (1–4096)</label><input id="ab-setting-batch" type="number" min="1" max="4096" step="1">
-            <label for="ab-setting-ubatch">Ubatch size (1–4096)</label><input id="ab-setting-ubatch" type="number" min="1" max="4096" step="1">
-            <label for="ab-setting-parallel">Parallel slots (-1 auto, or 1 or more)</label><input id="ab-setting-parallel" type="number" min="-1" max="2147483647" step="1">
-            <label for="ab-setting-flash-attn">Flash attention</label><select id="ab-setting-flash-attn"><option value="">Unchanged</option><option value="on">On</option><option value="off">Off</option><option value="auto">Auto</option></select>
-            <label for="ab-setting-cache-type-k">Cache type K</label><select id="ab-setting-cache-type-k"><option value="">Unchanged</option><option value="f32">f32</option><option value="f16">f16</option><option value="bf16">bf16</option><option value="q8_0">q8_0</option><option value="q4_0">q4_0</option><option value="q4_1">q4_1</option><option value="iq4_nl">iq4_nl</option><option value="q5_0">q5_0</option><option value="q5_1">q5_1</option></select>
-            <label for="ab-setting-cache-type-v">Cache type V</label><select id="ab-setting-cache-type-v"><option value="">Unchanged</option><option value="f32">f32</option><option value="f16">f16</option><option value="bf16">bf16</option><option value="q8_0">q8_0</option><option value="q4_0">q4_0</option><option value="q4_1">q4_1</option><option value="iq4_nl">iq4_nl</option><option value="q5_0">q5_0</option><option value="q5_1">q5_1</option></select>
-            <label for="ab-setting-gpu-offload">GPU offload (auto, all, or a layer count of -1 or more)</label><input id="ab-setting-gpu-offload" autocomplete="off" placeholder="auto, all, or e.g. 48">
-            <button class="button primary" type="submit">Propose typed change</button>
+
+      <section id="admin-view-model-settings" aria-labelledby="admin-nav-model-settings" hidden>
+        <section id="remote-settings-panel" class="panel outcomes-panel" hidden>
+          <div class="panel-heading"><div><p class="eyebrow">DELEGATED SETTINGS</p><h2>Review remote model settings</h2></div></div>
+          <p class="small-note">Only owner-granted typed settings are available. No raw YAML, secrets, trust roots, peer scopes, inference, or arbitrary commands are exposed.</p>
+          <output id="remote-settings-notice" class="notice" hidden></output>
+          <form id="remote-grant-load" class="grant-form">
+            <label for="remote-owner-id">Owner node ID</label>
+            <input id="remote-owner-id" required autocomplete="off">
+            <button class="button quiet" type="submit">Load my owner grants</button>
           </form>
-          <div id="ab-apply-controls" hidden>
-            <label class="confirm-row"><input id="ab-ack-review" type="checkbox"> I reviewed the exact typed diff and proposal for this variant.</label>
-            <label class="confirm-row"><input id="ab-ack-disruption" type="checkbox"> I acknowledge possible configuration disruption.</label>
-            <label class="confirm-row"><input id="ab-ack-exclusive" type="checkbox"> I acknowledge an exclusive window with no other changes in flight.</label>
-            <button id="ab-apply" class="button primary" type="button">Apply once</button>
+          <div id="remote-grant-selection" class="grant-form" hidden>
+            <label for="remote-grant-select">Owner-approved backend / target grant</label>
+            <select id="remote-grant-select"></select>
+            <label for="remote-model-select">Approved model</label>
+            <select id="remote-model-select"></select>
+            <label for="remote-model-id">Model ID covered by this all-model grant</label>
+            <input id="remote-model-id" hidden autocomplete="off" placeholder="repo/model-a">
+            <p id="remote-model-note" class="small-note" hidden>Enter the exact model ID you want to review. The all-model wildcard itself is never submitted; the grant still only covers models that exist on this target.</p>
+            <button id="remote-load-snapshot" class="button quiet" type="button">Load typed settings snapshot</button>
           </div>
-          <div id="ab-confirm-controls" hidden>
-            <label class="confirm-row"><input id="ab-confirm-check" type="checkbox"> I confirm this variant's activation as operator confirmed. Effective runtime settings are not verified and remain unknown.</label>
-            <button id="ab-confirm" class="button primary" type="button">Confirm activation</button>
+          <p id="remote-settings-current" class="small-note" hidden></p>
+          <form id="remote-settings-form" class="grant-form" hidden>
+            <h3>Request changes (blank means unchanged)</h3>
+            <label for="setting-context">Context size</label><input id="setting-context" type="number" min="0" max="2147483647" step="1">
+            <label for="setting-fit">Fit</label><select id="setting-fit"><option value="">Unchanged</option><option value="on">On</option><option value="off">Off</option></select>
+            <label for="setting-fit-context">Fit context</label><input id="setting-fit-context" type="number" min="0" max="2147483647" step="1">
+            <label for="setting-fit-target">Fit target</label><input id="setting-fit-target" type="number" min="0" max="2147483647" step="1">
+            <label for="setting-cache-ram">Cache RAM</label><input id="setting-cache-ram" type="number" min="0" max="2147483647" step="1">
+            <button class="button primary" type="submit">Preview exact changes</button>
+          </form>
+          <div id="remote-settings-preview" class="invite-result" hidden>
+            <strong>Owner-generated preview</strong>
+            <span id="remote-preview-revision" class="small-note"></span>
+            <div class="table-wrap"><table><thead><tr><th>Setting</th><th>Before</th><th>After</th></tr></thead><tbody id="remote-preview-changes"></tbody></table></div>
+            <button id="remote-create-proposal" class="button primary" type="button">Create review proposal</button>
+            <button id="remote-recover-proposal" class="button quiet" type="button">Recover prior proposal after uncertain response</button>
           </div>
-          <div id="ab-measure-controls" hidden>
-            <label for="ab-baseline-run">Baseline run ID</label><input id="ab-baseline-run" required autocomplete="off">
-            <label for="ab-candidate-run">Candidate run ID</label><input id="ab-candidate-run" required autocomplete="off">
-            <button id="ab-measure" class="button primary" type="button">Record measurement</button>
-            <p class="small-note">This links existing run reports. No benchmark jobs are launched.</p>
+          <div id="remote-settings-review" class="invite-result" hidden>
+            <strong>Review before apply</strong>
+            <span id="remote-review-expiry" class="small-note"></span>
+            <label class="confirm-row"><input id="ack-review" type="checkbox"> I reviewed the exact diff.</label>
+            <label class="confirm-row"><input id="ack-disruption" type="checkbox"> I acknowledge possible inference disruption.</label>
+            <label class="confirm-row"><input id="ack-exclusive" type="checkbox"> I acknowledge an exclusive maintenance window.</label>
+            <button id="remote-apply" class="button primary" type="button">Apply reviewed proposal once</button>
           </div>
-          <div id="ab-restore-controls" hidden>
-            <label class="confirm-row"><input id="ab-restore-review" type="checkbox"> I reviewed the restore plan and backup for this variant.</label>
-            <label class="confirm-row"><input id="ab-restore-disruption" type="checkbox"> I acknowledge possible configuration disruption from restoring.</label>
-            <label class="confirm-row"><input id="ab-restore-exclusive" type="checkbox"> I acknowledge an exclusive window for the restore.</label>
-            <button id="ab-restore" class="button primary" type="button">Restore once</button>
+          <div id="remote-operation" class="invite-result" hidden>
+            <strong>Operation status</strong>
+            <code id="remote-operation-id"></code>
+            <span id="remote-operation-state" class="small-note"></span>
+            <button id="remote-check-operation" class="button quiet" type="button">Check this operation; do not retry automatically</button>
           </div>
-          <button id="ab-cancel" class="button quiet" type="button" hidden>Cancel workflow</button>
-        </div>
+        </section>
+        <section id="ab-panel" class="panel outcomes-panel" hidden>
+          <div class="panel-heading"><div><p class="eyebrow">A/B VARIANTS</p><h2>Variant configuration workflows</h2></div><button id="ab-load" class="button quiet" type="button">Load A/B state</button></div>
+          <p class="small-note">Each workflow configures one variant; a comparison pairs two workflows under one comparison ID and each variant is confirmed independently. Operator confirmation records that you confirmed the activation; it never verifies effective runtime settings, which remain unknown. Recording a measurement links existing run report IDs; it does not launch benchmark jobs. Nothing applies, measures, or restores until you act.</p>
+          <output id="ab-notice" class="notice" hidden></output>
+          <form id="ab-create-form" class="grant-form">
+            <h3>Create workflow</h3>
+            <label for="ab-target">Target ID</label><input id="ab-target" required autocomplete="off">
+            <label for="ab-model">Model ID</label><input id="ab-model" required autocomplete="off">
+            <label for="ab-comparison">Comparison ID (optional, pairs two variants)</label><input id="ab-comparison" autocomplete="off" placeholder="abc-…">
+            <button class="button primary" type="submit">Create workflow</button>
+          </form>
+          <div class="table-wrap"><table><thead><tr><th>Workflow</th><th>Phase</th><th>Review</th><th></th></tr></thead><tbody id="ab-workflows"></tbody></table></div>
+          <p id="ab-workflows-empty" class="empty" hidden>No A/B workflows.</p>
+          <div id="ab-detail" hidden>
+            <strong id="ab-detail-title" class="small-note"></strong>
+            <div id="ab-detail-content"></div>
+            <form id="ab-propose-form" class="grant-form" hidden>
+              <h3>Propose typed change</h3>
+              <p class="small-note">Target and model are fixed by the workflow's persisted identity and are not re-entered here.</p>
+              <label for="ab-setting-context">Context size</label><input id="ab-setting-context" type="number" min="0" max="2147483647" step="1">
+              <label for="ab-setting-fit">Fit</label><select id="ab-setting-fit"><option value="">Unchanged</option><option value="on">On</option><option value="off">Off</option></select>
+              <label for="ab-setting-fit-context">Fit context</label><input id="ab-setting-fit-context" type="number" min="0" max="2147483647" step="1">
+              <label for="ab-setting-fit-target">Fit target</label><input id="ab-setting-fit-target" type="number" min="0" max="2147483647" step="1">
+              <label for="ab-setting-cache-ram">Cache RAM</label><input id="ab-setting-cache-ram" type="number" min="-1" max="2147483647" step="1">
+              <label for="ab-setting-batch">Batch size (1–4096)</label><input id="ab-setting-batch" type="number" min="1" max="4096" step="1">
+              <label for="ab-setting-ubatch">Ubatch size (1–4096)</label><input id="ab-setting-ubatch" type="number" min="1" max="4096" step="1">
+              <label for="ab-setting-parallel">Parallel slots (-1 auto, or 1 or more)</label><input id="ab-setting-parallel" type="number" min="-1" max="2147483647" step="1">
+              <label for="ab-setting-flash-attn">Flash attention</label><select id="ab-setting-flash-attn"><option value="">Unchanged</option><option value="on">On</option><option value="off">Off</option><option value="auto">Auto</option></select>
+              <label for="ab-setting-cache-type-k">Cache type K</label><select id="ab-setting-cache-type-k"><option value="">Unchanged</option><option value="f32">f32</option><option value="f16">f16</option><option value="bf16">bf16</option><option value="q8_0">q8_0</option><option value="q4_0">q4_0</option><option value="q4_1">q4_1</option><option value="iq4_nl">iq4_nl</option><option value="q5_0">q5_0</option><option value="q5_1">q5_1</option></select>
+              <label for="ab-setting-cache-type-v">Cache type V</label><select id="ab-setting-cache-type-v"><option value="">Unchanged</option><option value="f32">f32</option><option value="f16">f16</option><option value="bf16">bf16</option><option value="q8_0">q8_0</option><option value="q4_0">q4_0</option><option value="q4_1">q4_1</option><option value="iq4_nl">iq4_nl</option><option value="q5_0">q5_0</option><option value="q5_1">q5_1</option></select>
+              <label for="ab-setting-gpu-offload">GPU offload (auto, all, or a layer count of -1 or more)</label><input id="ab-setting-gpu-offload" autocomplete="off" placeholder="auto, all, or e.g. 48">
+              <button class="button primary" type="submit">Propose typed change</button>
+            </form>
+            <div id="ab-apply-controls" hidden>
+              <label class="confirm-row"><input id="ab-ack-review" type="checkbox"> I reviewed the exact typed diff and proposal for this variant.</label>
+              <label class="confirm-row"><input id="ab-ack-disruption" type="checkbox"> I acknowledge possible configuration disruption.</label>
+              <label class="confirm-row"><input id="ab-ack-exclusive" type="checkbox"> I acknowledge an exclusive window with no other changes in flight.</label>
+              <button id="ab-apply" class="button primary" type="button">Apply once</button>
+            </div>
+            <div id="ab-confirm-controls" hidden>
+              <label class="confirm-row"><input id="ab-confirm-check" type="checkbox"> I confirm this variant's activation as operator confirmed. Effective runtime settings are not verified and remain unknown.</label>
+              <button id="ab-confirm" class="button primary" type="button">Confirm activation</button>
+            </div>
+            <div id="ab-measure-controls" hidden>
+              <label for="ab-baseline-run">Baseline run ID</label><input id="ab-baseline-run" required autocomplete="off">
+              <label for="ab-candidate-run">Candidate run ID</label><input id="ab-candidate-run" required autocomplete="off">
+              <button id="ab-measure" class="button primary" type="button">Record measurement</button>
+              <p class="small-note">This links existing run reports. No benchmark jobs are launched.</p>
+            </div>
+            <div id="ab-restore-controls" hidden>
+              <label class="confirm-row"><input id="ab-restore-review" type="checkbox"> I reviewed the restore plan and backup for this variant.</label>
+              <label class="confirm-row"><input id="ab-restore-disruption" type="checkbox"> I acknowledge possible configuration disruption from restoring.</label>
+              <label class="confirm-row"><input id="ab-restore-exclusive" type="checkbox"> I acknowledge an exclusive window for the restore.</label>
+              <button id="ab-restore" class="button primary" type="button">Restore once</button>
+            </div>
+            <button id="ab-cancel" class="button quiet" type="button" hidden>Cancel workflow</button>
+          </div>
+        </section>
+        <section id="macros-panel" class="panel outcomes-panel" hidden>
+          <div class="panel-heading"><div><p class="eyebrow">MACROS</p><h2>Macro dependencies and use sites</h2></div></div>
+          <p class="small-note">Read-only viewer for macro dependencies and path-only use sites covering the shared root and the selected model: names, scopes, declared types, declaration and effective order, global overrides, self and forward reference hints, macro reference names, and use-site paths. Macro values, raw YAML, raw mapping keys, and resolved env values are not displayed. This is not an all-model impact analysis. Nothing is fetched until you explicitly load.</p>
+          <output id="macros-notice" class="notice" hidden></output>
+          <form id="macros-load-form" class="grant-form">
+            <h3>Request macro metadata</h3>
+            <label for="macros-target">Target ID</label><input id="macros-target" required autocomplete="off">
+            <label for="macros-model">Model ID</label><input id="macros-model" required autocomplete="off">
+            <button class="button primary" type="submit">Load macro metadata</button>
+          </form>
+          <div id="macros-result" hidden>
+            <span id="macros-meta" class="small-note"></span>
+            <div class="table-wrap"><table><thead><tr><th>Name</th><th>Scope</th><th>Type</th><th>Declaration order (scope)</th><th>Effective order</th><th>Overrides global</th><th>Self reference</th><th>Forward references</th><th>Env references</th><th>References</th></tr></thead><tbody id="macros-definitions"></tbody></table></div>
+            <p id="macros-empty" class="empty" hidden>No macro definitions declared for this target and model.</p>
+            <div id="macros-use-sites-section" hidden>
+              <h3>Use-site paths (shared root and selected model only)</h3>
+              <div class="table-wrap"><table><thead><tr><th>Macro</th><th>Scope</th><th>Path</th><th>References</th><th>Env references</th></tr></thead><tbody id="macros-use-sites"></tbody></table></div>
+              <p id="macros-use-sites-empty" class="empty" hidden>No use-site paths were returned for these definitions.</p>
+            </div>
+          </div>
+        </section>
       </section>
-      <section id="ingestion-panel" class="panel outcomes-panel" hidden>
-        <div class="panel-heading"><div><p class="eyebrow">INGESTION</p><h2>Local GGUF ingestion</h2></div><button id="ingestion-load-records" class="button quiet" type="button">Load records</button></div>
-        <p class="small-note">Starting a job is explicit and launches one download, replacement, or adoption; nothing runs or retries automatically. Records are historical evidence, not current artifact state; an interrupted or uncertain record must be acknowledged before new jobs.</p>
-        <output id="ingestion-notice" class="notice" hidden></output>
-        <form id="ingestion-start-form" class="grant-form">
-          <h3>Start ingestion job</h3>
-          <label for="ingestion-url">Artifact URL</label><input id="ingestion-url" autocomplete="off" placeholder="https://example.com/model.gguf">
-          <label for="ingestion-repository">Repository (owner/name)</label><input id="ingestion-repository" autocomplete="off">
-          <label for="ingestion-filename">GGUF filename</label><input id="ingestion-filename" required autocomplete="off">
-          <label for="ingestion-revision">Revision (optional)</label><input id="ingestion-revision" autocomplete="off">
-          <label for="ingestion-policy">Existing-file policy</label>
-          <select id="ingestion-policy">
-            <option value="">Select a policy</option>
-            <option value="reject">Reject — fail when the file exists</option>
-            <option value="replace">Replace — re-download over an existing file; the previous artifact is not retained</option>
-            <option value="adopt">Reuse — adopt an existing local file (unverified)</option>
-          </select>
-          <p class="small-note">Reuse adopts an existing local file without verifying its source identity, integrity, or loadability. Replace overwrites the previous artifact and retains no backup of it.</p>
-          <label class="confirm-row"><input id="ingestion-allow-download" type="checkbox"> Authorize downloading this artifact.</label>
-          <label class="confirm-row"><input id="ingestion-ack-adopt" type="checkbox"> I acknowledge the adopted file is unverified.</label>
-          <label class="confirm-row"><input id="ingestion-allow-replace" type="checkbox"> Authorize replacing an existing file.</label>
-          <label class="confirm-row"><input id="ingestion-ack-window" type="checkbox"> I acknowledge an exclusive window; a replaced artifact is not retained.</label>
-          <button class="button primary" type="submit">Start job</button>
-        </form>
-        <div id="ingestion-job" hidden>
-          <strong id="ingestion-job-title" class="small-note"></strong>
-          <div id="ingestion-job-content"></div>
-          <button id="ingestion-refresh-job" class="button quiet" type="button">Refresh job status</button>
-          <button id="ingestion-cancel-job" class="button quiet" type="button" hidden>Cancel job</button>
-        </div>
-        <h3>Record history</h3>
-        <label class="confirm-row"><input id="ingestion-ack-uncertain" type="checkbox"> Acknowledge the uncertain or interrupted outcome of the selected record.</label>
-        <div class="table-wrap"><table><thead><tr><th>Record</th><th>State</th><th>Review</th><th>Acknowledged</th><th></th></tr></thead><tbody id="ingestion-records"></tbody></table></div>
-        <p id="ingestion-records-empty" class="empty" hidden>No ingestion records.</p>
-        <form id="ingestion-preview-form" class="grant-form">
-          <h3>Preview registration from a record</h3>
-          <label for="ingestion-target">Target ID</label><input id="ingestion-target" required autocomplete="off">
-          <label for="ingestion-model">Model ID</label><input id="ingestion-model" required autocomplete="off">
-          <label for="ingestion-template">Template model ID (optional)</label><input id="ingestion-template" autocomplete="off">
-          <label for="ingestion-record">Artifact record ID (ingest-…)</label><input id="ingestion-record" required autocomplete="off">
-          <label for="ingestion-executable">Server executable (optional)</label><input id="ingestion-executable" autocomplete="off">
-          <button class="button primary" type="submit">Preview registration</button>
-        </form>
-        <div id="ingestion-preview" class="invite-result" hidden>
-          <strong>Preview</strong>
-          <span id="ingestion-preview-summary" class="small-note"></span>
-          <div id="ingestion-preview-content"></div>
-          <button id="ingestion-create-proposal" class="button primary" type="button">Create review proposal</button>
-        </div>
-        <div id="ingestion-proposal" class="invite-result" hidden>
-          <strong>Proposal review</strong>
-          <span id="ingestion-proposal-summary" class="small-note"></span>
-          <button id="ingestion-verify-proposal" class="button quiet" type="button">Re-verify proposal</button>
-          <label for="ingestion-backend">Backend ID for the post-apply catalog check</label><input id="ingestion-backend" autocomplete="off">
-          <button id="ingestion-check-catalog" class="button quiet" type="button">Check catalog exposure after apply</button>
-          <span id="ingestion-catalog-state" class="small-note"></span>
-          <a id="ingestion-benchmark-link" class="button quiet" hidden rel="noopener">Open in Benchmark Lab (prefill only)</a>
-          <label class="confirm-row"><input id="ingestion-ack-review" type="checkbox"> I reviewed the exact proposal.</label>
-          <label class="confirm-row"><input id="ingestion-ack-disruption" type="checkbox"> I acknowledge possible configuration disruption.</label>
-          <label class="confirm-row"><input id="ingestion-ack-exclusive" type="checkbox"> I acknowledge an exclusive window with no other changes in flight.</label>
-          <button id="ingestion-apply" class="button primary" type="button">Apply once</button>
-        </div>
-        <div id="ingestion-rollback-panel" class="invite-result" hidden>
-          <strong>Roll back a previous apply</strong>
-          <label for="ingestion-backup">Backup ID</label><input id="ingestion-backup" autocomplete="off">
-          <label class="confirm-row"><input id="ingestion-rb-review" type="checkbox"> I reviewed the backup and rollback plan.</label>
-          <label class="confirm-row"><input id="ingestion-rb-disruption" type="checkbox"> I acknowledge possible configuration disruption.</label>
-          <label class="confirm-row"><input id="ingestion-rb-exclusive" type="checkbox"> I acknowledge an exclusive window.</label>
-          <button id="ingestion-rollback" class="button primary" type="button">Roll back once</button>
-        </div>
-      </section>
-      <section id="macros-panel" class="panel outcomes-panel" hidden>
-        <div class="panel-heading"><div><p class="eyebrow">MACROS</p><h2>Macro dependencies and use sites</h2></div></div>
-        <p class="small-note">Read-only viewer for macro dependencies and path-only use sites covering the shared root and the selected model: names, scopes, declared types, declaration and effective order, global overrides, self and forward reference hints, macro reference names, and use-site paths. Macro values, raw YAML, raw mapping keys, and resolved env values are not displayed. This is not an all-model impact analysis. Nothing is fetched until you explicitly load.</p>
-        <output id="macros-notice" class="notice" hidden></output>
-        <form id="macros-load-form" class="grant-form">
-          <h3>Request macro metadata</h3>
-          <label for="macros-target">Target ID</label><input id="macros-target" required autocomplete="off">
-          <label for="macros-model">Model ID</label><input id="macros-model" required autocomplete="off">
-          <button class="button primary" type="submit">Load macro metadata</button>
-        </form>
-        <div id="macros-result" hidden>
-          <span id="macros-meta" class="small-note"></span>
-          <div class="table-wrap"><table><thead><tr><th>Name</th><th>Scope</th><th>Type</th><th>Declaration order (scope)</th><th>Effective order</th><th>Overrides global</th><th>Self reference</th><th>Forward references</th><th>Env references</th><th>References</th></tr></thead><tbody id="macros-definitions"></tbody></table></div>
-          <p id="macros-empty" class="empty" hidden>No macro definitions declared for this target and model.</p>
-          <div id="macros-use-sites-section" hidden>
-            <h3>Use-site paths (shared root and selected model only)</h3>
-            <div class="table-wrap"><table><thead><tr><th>Macro</th><th>Scope</th><th>Path</th><th>References</th><th>Env references</th></tr></thead><tbody id="macros-use-sites"></tbody></table></div>
-            <p id="macros-use-sites-empty" class="empty" hidden>No use-site paths were returned for these definitions.</p>
+
+      <section id="admin-view-ingestion" aria-labelledby="admin-nav-ingestion" hidden>
+        <section id="ingestion-panel" class="panel outcomes-panel" hidden>
+          <div class="panel-heading"><div><p class="eyebrow">INGESTION</p><h2>Local GGUF ingestion</h2></div><button id="ingestion-load-records" class="button quiet" type="button">Load records</button></div>
+          <p class="small-note">Starting a job is explicit and launches one download, replacement, or adoption; nothing runs or retries automatically. Records are historical evidence, not current artifact state; an interrupted or uncertain record must be acknowledged before new jobs.</p>
+          <output id="ingestion-notice" class="notice" hidden></output>
+          <form id="ingestion-start-form" class="grant-form">
+            <h3>Start ingestion job</h3>
+            <label for="ingestion-url">Artifact URL</label><input id="ingestion-url" autocomplete="off" placeholder="https://example.com/model.gguf">
+            <label for="ingestion-repository">Repository (owner/name)</label><input id="ingestion-repository" autocomplete="off">
+            <label for="ingestion-filename">GGUF filename</label><input id="ingestion-filename" required autocomplete="off">
+            <label for="ingestion-revision">Revision (optional)</label><input id="ingestion-revision" autocomplete="off">
+            <label for="ingestion-policy">Existing-file policy</label>
+            <select id="ingestion-policy">
+              <option value="">Select a policy</option>
+              <option value="reject">Reject — fail when the file exists</option>
+              <option value="replace">Replace — re-download over an existing file; the previous artifact is not retained</option>
+              <option value="adopt">Reuse — adopt an existing local file (unverified)</option>
+            </select>
+            <p class="small-note">Reuse adopts an existing local file without verifying its source identity, integrity, or loadability. Replace overwrites the previous artifact and retains no backup of it.</p>
+            <label class="confirm-row"><input id="ingestion-allow-download" type="checkbox"> Authorize downloading this artifact.</label>
+            <label class="confirm-row"><input id="ingestion-ack-adopt" type="checkbox"> I acknowledge the adopted file is unverified.</label>
+            <label class="confirm-row"><input id="ingestion-allow-replace" type="checkbox"> Authorize replacing an existing file.</label>
+            <label class="confirm-row"><input id="ingestion-ack-window" type="checkbox"> I acknowledge an exclusive window; a replaced artifact is not retained.</label>
+            <button class="button primary" type="submit">Start job</button>
+          </form>
+          <div id="ingestion-job" hidden>
+            <strong id="ingestion-job-title" class="small-note"></strong>
+            <div id="ingestion-job-content"></div>
+            <button id="ingestion-refresh-job" class="button quiet" type="button">Refresh job status</button>
+            <button id="ingestion-cancel-job" class="button quiet" type="button" hidden>Cancel job</button>
           </div>
-        </div>
+          <h3>Record history</h3>
+          <label class="confirm-row"><input id="ingestion-ack-uncertain" type="checkbox"> Acknowledge the uncertain or interrupted outcome of the selected record.</label>
+          <div class="table-wrap"><table><thead><tr><th>Record</th><th>State</th><th>Review</th><th>Acknowledged</th><th></th></tr></thead><tbody id="ingestion-records"></tbody></table></div>
+          <p id="ingestion-records-empty" class="empty" hidden>No ingestion records.</p>
+          <form id="ingestion-preview-form" class="grant-form">
+            <h3>Preview registration from a record</h3>
+            <label for="ingestion-target">Target ID</label><input id="ingestion-target" required autocomplete="off">
+            <label for="ingestion-model">Model ID</label><input id="ingestion-model" required autocomplete="off">
+            <label for="ingestion-template">Template model ID (optional)</label><input id="ingestion-template" autocomplete="off">
+            <label for="ingestion-record">Artifact record ID (ingest-…)</label><input id="ingestion-record" required autocomplete="off">
+            <label for="ingestion-executable">Server executable (optional)</label><input id="ingestion-executable" autocomplete="off">
+            <button class="button primary" type="submit">Preview registration</button>
+          </form>
+          <div id="ingestion-preview" class="invite-result" hidden>
+            <strong>Preview</strong>
+            <span id="ingestion-preview-summary" class="small-note"></span>
+            <div id="ingestion-preview-content"></div>
+            <button id="ingestion-create-proposal" class="button primary" type="button">Create review proposal</button>
+          </div>
+          <div id="ingestion-proposal" class="invite-result" hidden>
+            <strong>Proposal review</strong>
+            <span id="ingestion-proposal-summary" class="small-note"></span>
+            <button id="ingestion-verify-proposal" class="button quiet" type="button">Re-verify proposal</button>
+            <label for="ingestion-backend">Backend ID for the post-apply catalog check</label><input id="ingestion-backend" autocomplete="off">
+            <button id="ingestion-check-catalog" class="button quiet" type="button">Check catalog exposure after apply</button>
+            <span id="ingestion-catalog-state" class="small-note"></span>
+            <a id="ingestion-benchmark-link" class="button quiet" hidden rel="noopener">Open in Benchmark Lab (prefill only)</a>
+            <label class="confirm-row"><input id="ingestion-ack-review" type="checkbox"> I reviewed the exact proposal.</label>
+            <label class="confirm-row"><input id="ingestion-ack-disruption" type="checkbox"> I acknowledge possible configuration disruption.</label>
+            <label class="confirm-row"><input id="ingestion-ack-exclusive" type="checkbox"> I acknowledge an exclusive window with no other changes in flight.</label>
+            <button id="ingestion-apply" class="button primary" type="button">Apply once</button>
+          </div>
+          <div id="ingestion-rollback-panel" class="invite-result" hidden>
+            <strong>Roll back a previous apply</strong>
+            <label for="ingestion-backup">Backup ID</label><input id="ingestion-backup" autocomplete="off">
+            <label class="confirm-row"><input id="ingestion-rb-review" type="checkbox"> I reviewed the backup and rollback plan.</label>
+            <label class="confirm-row"><input id="ingestion-rb-disruption" type="checkbox"> I acknowledge possible configuration disruption.</label>
+            <label class="confirm-row"><input id="ingestion-rb-exclusive" type="checkbox"> I acknowledge an exclusive window.</label>
+            <button id="ingestion-rollback" class="button primary" type="button">Roll back once</button>
+          </div>
+        </section>
       </section>
+
       <footer>Catalog-read and named model-settings grants are explicit local approvals; pairing never grants them implicitly. Inference and path-service access remain separately scoped.</footer>
     </section>
   </main>

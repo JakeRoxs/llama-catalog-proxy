@@ -12,6 +12,7 @@ class Element {
     this.value = "";
     this.textContent = "";
     this.listeners = {};
+    this.attributes = {};
     this.classList = { toggle() {} };
   }
   addEventListener(name, callback) { this.listeners[name] = callback; }
@@ -19,9 +20,12 @@ class Element {
   replaceChildren(...children) { this.children = children; }
   querySelector() { return new Element("input"); }
   querySelectorAll() { return []; }
+  setAttribute(name, value) { this.attributes[name] = String(value); }
+  removeAttribute(name) { delete this.attributes[name]; }
+  getAttribute(name) { return name in this.attributes ? this.attributes[name] : null; }
 }
 
-async function createDashboard(fetchImpl) {
+async function createDashboard(fetchImpl, options = {}) {
   const elements = new Map();
   const document = {
     getElementById(id) {
@@ -31,13 +35,24 @@ async function createDashboard(fetchImpl) {
     createElement(tag) { return new Element(tag); },
     createTextNode(text) { const node = new Element("text"); node.textContent = text; return node; },
   };
+  const hashListeners = [];
+  const location = { hash: options.initialHash ?? "" };
+  const window = {
+    addEventListener(name, callback) { if (name === "hashchange") hashListeners.push(callback); },
+    confirm: () => true,
+  };
   const context = {
-    document, fetch: fetchImpl, Date, encodeURIComponent, console, URLSearchParams,
+    document, fetch: fetchImpl, Date, encodeURIComponent, console, URLSearchParams, location, window,
     crypto: { getRandomValues(bytes) { bytes.fill(0x2a); return bytes; } },
   };
   const source = fs.readFileSync(path.join(__dirname, "admin.js"), "utf8");
   await vm.runInNewContext(`(async () => {\n${source}\n})()`, context, { filename: path.join(__dirname, "admin.js") });
-  return { context, elements };
+  const navigate = async (hash) => {
+    location.hash = hash;
+    for (const callback of hashListeners) callback();
+    await new Promise((resolve) => setImmediate(resolve));
+  };
+  return { context, elements, navigate };
 }
 
 function textOf(node) {
@@ -87,7 +102,7 @@ test("admin dashboard uses OIDC session and renders only the safe overview field
       request_summary_state: "available",
       request_summary: { count: 4, outcomes: { "200": 3, "503": 1 }, duration_ms: { p50: 20, sample_count: 4 } },
     },
-    "/admin/api/v1/activity": { state: "available", events: [
+    "/admin/api/v1/recent-requests": { state: "available", events: [
       { time: "2026-11-16T00:00:00Z", backend_id: "local", status: "http_success", duration_ms: 12 },
     ] },
     "/admin/api/v1/federation/members": { state: "available", members: [{ node_id: "peer-b", certificate_sha256: "a".repeat(64), paired_at: "2026-11-16T00:00:00Z" }] },
@@ -103,7 +118,7 @@ test("admin dashboard uses OIDC session and renders only the safe overview field
   };
   const { elements } = await createDashboard(fetchImpl);
   await new Promise((resolve) => setImmediate(resolve));
-  assert.deepEqual(calls.map((call) => call.url), ["/admin/api/v1/session", "/admin/api/v1/overview", "/admin/api/v1/activity", "/admin/api/v1/federation/members", "/admin/api/v1/federation/invitations", "/admin/api/v1/federation/grants", "/admin/api/v1/federation/catalog-grants", "/admin/api/v1/federation/inference-grants", "/admin/api/v1/audit/events?limit=50"]);
+  assert.deepEqual(calls.map((call) => call.url), ["/admin/api/v1/session", "/admin/api/v1/overview", "/admin/api/v1/recent-requests", "/admin/api/v1/federation/members", "/admin/api/v1/federation/invitations", "/admin/api/v1/federation/grants", "/admin/api/v1/federation/catalog-grants", "/admin/api/v1/federation/inference-grants", "/admin/api/v1/audit/events?limit=50"]);
   assert.ok(calls.every((call) => call.options.credentials === "same-origin"));
   assert.ok(calls.every((call) => call.options.headers === undefined || call.options.headers.Authorization === undefined));
   assert.equal(elements.get("dashboard").hidden, false);
@@ -126,7 +141,7 @@ test("admin dashboard uses OIDC session and renders only the safe overview field
   assert.match(textOf(elements.get("catalog-read-grants")), /peer-b.*Fingerprint matches current paired identity/);
   assert.match(textOf(elements.get("inference-grants")), /peer-b.*Allowed.*Off/);
   await elements.get("refresh").listeners.click();
-  assert.equal(calls.length, 18, "manual refresh reloads overview, activity, pairing, catalog and inference grants, owner grants and audit events");
+  assert.equal(calls.length, 18, "manual refresh reloads overview, recent requests, pairing, catalog and inference grants, owner grants and audit events");
 });
 
 test("admin dashboard does not query sensitive endpoints", async () => {
@@ -141,12 +156,226 @@ test("admin dashboard does not query sensitive endpoints", async () => {
   };
   const { elements } = await createDashboard(fetchImpl);
   await new Promise((resolve) => setImmediate(resolve));
-  assert.deepEqual(calls.map((call) => call.url), ["/admin/api/v1/session", "/admin/api/v1/overview", "/admin/api/v1/activity"]);
+  assert.deepEqual(calls.map((call) => call.url), ["/admin/api/v1/session", "/admin/api/v1/overview", "/admin/api/v1/recent-requests"]);
   assert.ok(calls.every((call) => !/config|logs|benchmark|management|federation\/grants/i.test(call.url)));
   assert.equal(elements.get("pairing-panel").hidden, true);
   assert.ok(calls.every((call) => !call.url.includes("/federation/")), "view-only users do not query pairing APIs");
   assert.equal(elements.get("request-summary-state").textContent, "Diagnostics API not configured");
   assert.match(textOf(elements.get("request-outcomes")), /Unknown until diagnostics API and bounded request history are enabled/);
+});
+
+// The recent-requests panel is optional: when the fetch rejects at the
+// network layer (the uBlock-style failure this objective calls out), the
+// dashboard still initializes from session and overview and only the panel
+// shows its local unavailable state.
+test("recent-requests rejection keeps the dashboard initialized", async () => {
+  const calls = [];
+  const responses = {
+    "/admin/api/v1/session": { subject: "local-user", roles: ["view"], csrf_token: "csrf" },
+    "/admin/api/v1/overview": {
+      node_id: "udms", updated_at: "2026-11-16T00:00:00Z",
+      models: [{ id: "bigboi/comfyui_auto", owned_by: "bigboi" }],
+      peers: [],
+      request_summary_state: "not_configured",
+    },
+  };
+  const fetchImpl = async (url, options) => {
+    calls.push({ url, options });
+    if (url === "/admin/api/v1/recent-requests") throw new TypeError("Failed to fetch");
+    return { ok: true, status: 200, json: async () => responses[url] };
+  };
+  const { elements } = await createDashboard(fetchImpl);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(elements.get("dashboard").hidden, false);
+  assert.equal(elements.get("node-id").textContent, "udms");
+  assert.equal(elements.get("model-count").textContent, "1");
+  assert.equal(elements.get("load-error").hidden, true);
+  assert.ok(calls.some((call) => call.url === "/admin/api/v1/recent-requests"));
+  assert.equal(elements.get("activity-state").textContent, "Recent requests unavailable.");
+  assert.equal(elements.get("activity").children.length, 0);
+});
+
+test("a pending recent-requests response does not hold up the dashboard", async () => {
+  const calls = [];
+  let releaseRecent;
+  const pendingRecent = new Promise((resolve) => { releaseRecent = resolve; });
+  const responses = {
+    "/admin/api/v1/session": { subject: "local-user", roles: ["view"], csrf_token: "csrf" },
+    "/admin/api/v1/overview": { node_id: "udms", updated_at: "2026-11-16T00:00:00Z", models: [], peers: [], request_summary_state: "not_configured" },
+  };
+  const fetchImpl = async (url, options) => {
+    calls.push({ url, options });
+    if (url === "/admin/api/v1/recent-requests") return pendingRecent;
+    return { ok: true, status: 200, json: async () => responses[url] };
+  };
+  const { elements } = await createDashboard(fetchImpl);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(elements.get("dashboard").hidden, false);
+  assert.equal(elements.get("node-id").textContent, "udms");
+  assert.equal(calls.filter((call) => call.url === "/admin/api/v1/recent-requests").length, 1);
+  releaseRecent({ ok: true, status: 200, json: async () => ({ state: "available", events: [{ time: "2026-11-16T00:00:00Z", backend_id: "local", status: "http_success", duration_ms: 12 }] }) });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.match(textOf(elements.get("activity")), /local.*http_success.*12 ms/);
+});
+
+test("an overlapping refresh discards the superseded recent-requests response", async () => {
+  const calls = [];
+  let releaseFirst;
+  const firstRecent = new Promise((resolve) => { releaseFirst = resolve; });
+  let recentRequests = 0;
+  const responses = {
+    "/admin/api/v1/session": { subject: "local-user", roles: ["view"], csrf_token: "csrf" },
+    "/admin/api/v1/overview": { node_id: "udms", updated_at: "2026-11-16T00:00:00Z", models: [], peers: [], request_summary_state: "not_configured" },
+  };
+  const fetchImpl = async (url, options) => {
+    calls.push({ url, options });
+    if (url === "/admin/api/v1/recent-requests") {
+      recentRequests += 1;
+      return recentRequests === 1 ? firstRecent
+        : { ok: true, status: 200, json: async () => ({ state: "available", events: [] }) };
+    }
+    return { ok: true, status: 200, json: async () => responses[url] };
+  };
+  const { elements } = await createDashboard(fetchImpl);
+  await new Promise((resolve) => setImmediate(resolve));
+  await elements.get("refresh").listeners.click();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(recentRequests, 2);
+  assert.equal(elements.get("activity-state").textContent, "No requests recorded in this window.");
+  releaseFirst({ ok: true, status: 200, json: async () => ({ state: "available", events: [{ time: "2026-11-16T00:00:00Z", backend_id: "stale", status: "http_error", duration_ms: 99 }] }) });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(elements.get("activity-state").textContent, "No requests recorded in this window.");
+  assert.equal(elements.get("activity").children.length, 0);
+});
+
+test("a failed recent-requests refresh clears previously rendered activity", async () => {
+  const responses = {
+    "/admin/api/v1/session": { subject: "local-user", roles: ["view"], csrf_token: "csrf" },
+    "/admin/api/v1/overview": { node_id: "udms", updated_at: "2026-11-16T00:00:00Z", models: [], peers: [], request_summary_state: "not_configured" },
+  };
+  let failRecent = false;
+  const fetchImpl = async (url, options) => {
+    if (url === "/admin/api/v1/recent-requests") {
+      if (failRecent) throw new TypeError("Failed to fetch");
+      return { ok: true, status: 200, json: async () => ({ state: "available", events: [{ time: "2026-11-16T00:00:00Z", backend_id: "local", status: "http_success", duration_ms: 12 }] }) };
+    }
+    return { ok: true, status: 200, json: async () => responses[url] };
+  };
+  const { elements } = await createDashboard(fetchImpl);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.match(textOf(elements.get("activity")), /local.*http_success.*12 ms/);
+  failRecent = true;
+  await elements.get("refresh").listeners.click();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(elements.get("activity-state").textContent, "Recent requests unavailable.");
+  assert.equal(elements.get("activity").children.length, 0);
+});
+
+// Navigation regressions: exactly one view is visible, the active link is the
+// only one carrying aria-current="page", role-gated links stay hidden, and
+// hash changes never refetch panel data.
+function navVisibleViews(elements) {
+  return ["overview", "requests", "federation", "owner-review", "model-settings", "ingestion"]
+    .filter((key) => elements.get(`admin-view-${key}`).hidden === false);
+}
+
+function navCurrentLinks(elements) {
+  return ["overview", "requests", "federation", "owner-review", "model-settings", "ingestion"]
+    .filter((key) => elements.get(`admin-nav-${key}`).getAttribute("aria-current") === "page");
+}
+
+const navSession = { subject: "operator", roles: ["view", "administer_federation", "configure_models"], csrf_token: "csrf" };
+const navOverviewBody = { node_id: "udms", updated_at: "2026-11-16T00:00:00Z", models: [], peers: [], request_summary_state: "not_configured" };
+const navRecentBody = { state: "not_configured", events: [] };
+
+function navFetch(calls) {
+  return async (url) => {
+    calls.push(url);
+    if (url === "/admin/api/v1/session") return { ok: true, status: 200, json: async () => navSession };
+    if (url === "/admin/api/v1/overview") return { ok: true, status: 200, json: async () => navOverviewBody };
+    if (url === "/admin/api/v1/recent-requests") return { ok: true, status: 200, json: async () => navRecentBody };
+    return { ok: true, status: 200, json: async () => ({ state: "available", members: [], invitations: [], grants: [] }) };
+  };
+}
+
+test("admin nav defaults to overview, marks one current link, and follows hash changes without refetching", async () => {
+  const calls = [];
+  const { elements, navigate } = await createDashboard(navFetch(calls));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(navVisibleViews(elements), ["overview"]);
+  assert.deepEqual(navCurrentLinks(elements), ["overview"]);
+  for (const key of ["requests", "federation", "owner-review", "model-settings", "ingestion"]) {
+    assert.equal(elements.get(`admin-nav-${key}`).hidden, false, `${key} link is visible for a fully-roled operator`);
+  }
+  elements.set("invite-node-id", new Element("input"));
+  elements.get("invite-node-id").value = "peer-kept";
+  const callsBefore = calls.length;
+  await navigate("#requests");
+  assert.deepEqual(navVisibleViews(elements), ["requests"]);
+  assert.deepEqual(navCurrentLinks(elements), ["requests"]);
+  await navigate("#federation");
+  assert.deepEqual(navVisibleViews(elements), ["federation"]);
+  assert.equal(elements.get("invite-node-id").value, "peer-kept", "switching views preserves form state");
+  await navigate("#owner-review");
+  assert.deepEqual(navVisibleViews(elements), ["owner-review"]);
+  await navigate("#overview");
+  assert.deepEqual(navVisibleViews(elements), ["overview"]);
+  assert.deepEqual(navCurrentLinks(elements), ["overview"]);
+  assert.equal(calls.length, callsBefore, "hash navigation issues no fetches");
+});
+
+test("admin nav resolves empty, unknown, and unauthorized hashes to overview", async () => {
+  const calls = [];
+  const { elements, navigate } = await createDashboard(navFetch(calls), { initialHash: "#requests" });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(navVisibleViews(elements), ["requests"], "a deep link loads its view on first paint");
+  await navigate("#bogus");
+  assert.deepEqual(navVisibleViews(elements), ["overview"]);
+  await navigate("");
+  assert.deepEqual(navVisibleViews(elements), ["overview"]);
+  const { elements: deniedElements, navigate: deniedNavigate } = await createDashboard(async (url) => {
+    return { ok: true, status: 200, json: async () => url === "/admin/api/v1/session"
+      ? { subject: "viewer", roles: ["view"], csrf_token: "csrf" }
+      : url === "/admin/api/v1/overview" ? navOverviewBody : navRecentBody };
+  }, { initialHash: "#owner-review" });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(navVisibleViews(deniedElements), ["overview"], "an unauthorized deep link falls back to overview");
+  assert.deepEqual(navCurrentLinks(deniedElements), ["overview"]);
+  await deniedNavigate("#requests");
+  assert.deepEqual(navVisibleViews(deniedElements), ["requests"]);
+});
+
+test("admin nav hides role-gated links and keeps per-panel gates independent", async () => {
+  const federationOnly = { subject: "operator", roles: ["view", "administer_federation"], csrf_token: "csrf" };
+  const { elements } = await createDashboard(async (url) => ({
+    ok: true, status: 200,
+    json: async () => url === "/admin/api/v1/session" ? federationOnly
+      : url === "/admin/api/v1/overview" ? navOverviewBody : navRecentBody,
+  }));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(elements.get("admin-nav-owner-review").hidden, false);
+  assert.equal(elements.get("admin-nav-model-settings").hidden, true);
+  assert.equal(elements.get("admin-nav-ingestion").hidden, true);
+  assert.equal(elements.get("owner-review-panel").hidden, false, "the per-panel gate still opens for federation admins");
+  assert.equal(elements.get("remote-settings-panel").hidden, true);
+  assert.equal(elements.get("ingestion-panel").hidden, true);
+  const { elements: modelsOnly, navigate } = await createDashboard(async (url) => ({
+    ok: true, status: 200,
+    json: async () => url === "/admin/api/v1/session"
+      ? { subject: "operator", roles: ["view", "configure_models"], csrf_token: "csrf" }
+      : url === "/admin/api/v1/overview" ? navOverviewBody : navRecentBody,
+  }));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(modelsOnly.get("admin-nav-owner-review").hidden, true);
+  assert.equal(modelsOnly.get("admin-nav-model-settings").hidden, false);
+  assert.equal(modelsOnly.get("admin-nav-ingestion").hidden, false);
+  assert.equal(modelsOnly.get("owner-review-panel").hidden, true);
+  assert.equal(modelsOnly.get("remote-settings-panel").hidden, false);
+  assert.equal(modelsOnly.get("ingestion-panel").hidden, false);
+  await navigate("#ingestion");
+  assert.deepEqual(navVisibleViews(modelsOnly), ["ingestion"], "configure_models operators reach the ingestion view");
+  await navigate("#owner-review");
+  assert.deepEqual(navVisibleViews(modelsOnly), ["overview"], "an unauthorized hash cannot open owner-review");
 });
 
 test("catalog-read grant UI requires explicit confirmation and uses CSRF-protected API", async () => {
@@ -194,7 +423,7 @@ test("federation administrator creates a one-time invitation through the protect
   const responses = {
     "/admin/api/v1/session": { subject: "operator", roles: ["view", "administer_federation"], csrf_token: "csrf-token" },
     "/admin/api/v1/overview": { node_id: "node-a", updated_at: "2026-11-16T00:00:00Z", models: [], peers: [], request_summary_state: "not_configured" },
-    "/admin/api/v1/activity": { state: "not_configured", events: [] },
+    "/admin/api/v1/recent-requests": { state: "not_configured", events: [] },
     "/admin/api/v1/federation/members": { state: "available", members: [] },
     "/admin/api/v1/federation/invitations": { state: "available", invitations: [] },
     "/admin/api/v1/federation/grants": { state: "available", grants: [] },
@@ -265,7 +494,7 @@ test("configure_models user reviews typed remote settings and inspects an operat
     let status = 200;
     if (url === "/admin/api/v1/session") body = { subject: "operator", roles: ["view", "configure_models"], csrf_token: "csrf-models" };
     else if (url === "/admin/api/v1/overview") body = { node_id: "node-a", updated_at: "2026-11-16T00:00:00Z", models: [], peers: [], request_summary_state: "not_configured" };
-    else if (url === "/admin/api/v1/activity") body = { state: "not_configured", events: [] };
+    else if (url === "/admin/api/v1/recent-requests") body = { state: "not_configured", events: [] };
     else if (url.startsWith("/admin/api/v1/management/grants?")) body = { owner, grants: [grant] };
     else if (url === "/admin/api/v1/management/settings/snapshot") body = { owner, snapshot: { target_id: "target-a", model_id: "repo/model-a", revision: preview.revision, validation: preview.validation, settings: { context_size: 2048 } } };
     else if (url === "/admin/api/v1/management/settings/preview") body = { owner, preview };
@@ -306,7 +535,7 @@ test("configure_models user reviews typed remote settings and inspects an operat
   assert.equal(proposalRequest.target_id, "target-a");
 });
 
-// A/B workflow test harness: session with configure_models, overview/activity,
+// A/B workflow test harness: session with configure_models, overview/recent-requests,
 // and a mutable workflow list served for the A/B route. POST actions are keyed
 // by the workflow action segment and answered from `actionResponses`.
 function abFetch(calls, session, workflows, actionResponses) {
@@ -314,7 +543,7 @@ function abFetch(calls, session, workflows, actionResponses) {
     calls.push({ url, options });
     if (url === "/admin/api/v1/session") return { ok: true, status: 200, json: async () => session };
     if (url === "/admin/api/v1/overview") return { ok: true, status: 200, json: async () => ({ node_id: "node-a", updated_at: "2026-11-16T00:00:00Z", models: [], peers: [], request_summary_state: "not_configured" }) };
-    if (url === "/admin/api/v1/activity") return { ok: true, status: 200, json: async () => ({ state: "not_configured", events: [] }) };
+    if (url === "/admin/api/v1/recent-requests") return { ok: true, status: 200, json: async () => ({ state: "not_configured", events: [] }) };
     if (url === "/admin/api/v1/management/ab/workflows") {
       if (options.method === "POST") {
         const response = actionResponses.create;
@@ -788,7 +1017,7 @@ test("A/B rendering uses textContent only and never injects HTML", async () => {
   assert.match(textOf(content), /<img src=x onerror=alert\(1\)>/, "the hostile value is rendered as inert text");
 });
 
-// Ingestion test harness: session with configure_models plus overview/activity,
+// Ingestion test harness: session with configure_models plus overview/recent-requests,
 // and a route table for the ingestion management endpoints. Unknown URLs throw
 // so an unexpected request surfaces as a test failure.
 function ingestionFetch(calls, session, routes) {
@@ -796,7 +1025,7 @@ function ingestionFetch(calls, session, routes) {
     calls.push({ url, options });
     if (url === "/admin/api/v1/session") return { ok: true, status: 200, json: async () => session };
     if (url === "/admin/api/v1/overview") return { ok: true, status: 200, json: async () => ({ node_id: "node-a", updated_at: "2026-11-16T00:00:00Z", models: [], peers: [], request_summary_state: "not_configured" }) };
-    if (url === "/admin/api/v1/activity") return { ok: true, status: 200, json: async () => ({ state: "not_configured", events: [] }) };
+    if (url === "/admin/api/v1/recent-requests") return { ok: true, status: 200, json: async () => ({ state: "not_configured", events: [] }) };
     const route = routes[url];
     if (!route) throw new Error(`unexpected request: ${url}`);
     const response = typeof route === "function" ? route(options) : route;
@@ -1416,7 +1645,7 @@ test("macro viewer handles empty results and failures without breaking the panel
 });
 
 // Owner-review panel test harness: session with administer_federation plus
-// overview/activity. Route table serves the owner-side BFF endpoints; unknown
+// overview/recent-requests. Route table serves the owner-side BFF endpoints; unknown
 // URLs throw so an unexpected request surfaces as a failure.
 const ownerReviewSession = { subject: "operator", roles: ["view", "administer_federation"], csrf_token: "csrf-owner" };
 
@@ -1693,7 +1922,7 @@ test("onboarding rendering is textContent-only and never injects HTML", async ()
 });
 
 // Owner-grant scope/duration test harness: session with administer_federation
-// plus overview/activity and the owner-grant routes. POST to the grants route
+// plus overview/recent-requests and the owner-grant routes. POST to the grants route
 // records the exact body for assertions.
 async function createGrantScopeDashboard(grants) {
   const calls = [];
@@ -1701,7 +1930,7 @@ async function createGrantScopeDashboard(grants) {
     calls.push({ url, options });
     if (url === "/admin/api/v1/session") return { ok: true, status: 200, json: async () => ({ subject: "operator", roles: ["view", "administer_federation"], csrf_token: "csrf-grants" }) };
     if (url === "/admin/api/v1/overview") return { ok: true, status: 200, json: async () => ({ node_id: "node-a", updated_at: "2026-11-16T00:00:00Z", models: [], peers: [], request_summary_state: "not_configured" }) };
-    if (url === "/admin/api/v1/activity") return { ok: true, status: 200, json: async () => ({ state: "not_configured", events: [] }) };
+    if (url === "/admin/api/v1/recent-requests") return { ok: true, status: 200, json: async () => ({ state: "not_configured", events: [] }) };
     if (url === "/admin/api/v1/federation/invitations") return { ok: true, status: 200, json: async () => ({ state: "available", invitations: [] }) };
     if (url === "/admin/api/v1/federation/members") return { ok: true, status: 200, json: async () => ({ state: "available", members: [] }) };
     if (url === "/admin/api/v1/federation/grants") {
@@ -1801,7 +2030,7 @@ test("remote settings panel uses a typed model ID for wildcard grants and the dr
     let body = {};
     if (url === "/admin/api/v1/session") body = { subject: "operator", roles: ["view", "configure_models"], csrf_token: "csrf-models" };
     else if (url === "/admin/api/v1/overview") body = { node_id: "node-a", updated_at: "2026-11-16T00:00:00Z", models: [], peers: [], request_summary_state: "not_configured" };
-    else if (url === "/admin/api/v1/activity") body = { state: "not_configured", events: [] };
+    else if (url === "/admin/api/v1/recent-requests") body = { state: "not_configured", events: [] };
     else if (url.startsWith("/admin/api/v1/management/grants?")) body = { owner, grants: [wildcardGrant] };
     else if (url === "/admin/api/v1/management/settings/snapshot") body = { owner, snapshot: { target_id: "target-a", model_id: JSON.parse(options.body).model_id, revision: "r".repeat(64), validation: "yaml_syntax_and_supported_command_only", settings: { context_size: 2048 } } };
     else throw new Error(`unexpected request: ${url}`);

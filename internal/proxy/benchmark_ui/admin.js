@@ -200,7 +200,7 @@ function renderFederationPolicy(policy) {
   for (const peer of policy.peer_crls || []) addRow(`Outbound: ${peer.node_id}`, peer);
 }
 
-function renderActivity(data) {
+function renderRecentRequests(data) {
   const list = byId("activity");
   list.replaceChildren();
   const state = byId("activity-state");
@@ -228,10 +228,81 @@ function renderActivity(data) {
   }
 }
 
+// Panel-local failure state for the optional recent-requests call. It replaces
+// any previously rendered rows so a failed refresh never shows stale activity.
+function renderRecentRequestsUnavailable() {
+  byId("activity").replaceChildren();
+  byId("activity-state").textContent = "Recent requests unavailable.";
+}
+
+// Recent requests is optional: the dashboard must render overview and the
+// remaining panels without waiting for it, and a rejection or a pending
+// response must never fail the dashboard. Each loadDashboard assigns a
+// generation; only the newest generation may render, so overlapping refreshes
+// and post-signout stragglers are discarded.
+let recentRequestsGeneration = 0;
+
+async function loadRecentRequests(generation) {
+  try {
+    const data = await adminApi("/admin/api/v1/recent-requests");
+    if (generation !== recentRequestsGeneration) return;
+    renderRecentRequests(data);
+  } catch {
+    if (generation !== recentRequestsGeneration) return;
+    renderRecentRequestsUnavailable();
+  }
+}
+
+// Section navigation. Each admin view is a wrapper section with id
+// `admin-view-<key>` plus a nav link `admin-nav-<key>` whose href is
+// `#<key>`. Exactly one view is visible; the active link carries
+// aria-current="page". Role gates mirror the per-panel gates and the
+// backend contract: owner-review needs administer_federation, model-settings
+// and ingestion need configure_models, and the remaining sections need the
+// baseline view role. Empty, unknown, or unauthorized hashes fall back to
+// overview. Navigation only toggles visibility; it never refetches, so
+// back/forward, deep links, and bookmarks preserve form state.
+const adminViewKeys = ["overview", "requests", "federation", "owner-review", "model-settings", "ingestion"];
+const adminViewRoles = {
+  overview: ["view"],
+  requests: ["view"],
+  federation: ["view"],
+  "owner-review": ["administer_federation"],
+  "model-settings": ["configure_models"],
+  ingestion: ["configure_models"],
+};
+let adminViewRolesActive = [];
+
+function adminViewAllowed(key, roles) {
+  return (adminViewRoles[key] || []).every((role) => roles.includes(role));
+}
+
+function adminViewFromHash(roles) {
+  const key = (location.hash || "").replace(/^#/, "");
+  if (adminViewKeys.includes(key) && adminViewAllowed(key, roles)) return key;
+  return adminViewAllowed("overview", roles) ? "overview" : "";
+}
+
+function applyAdminViewNavigation() {
+  const roles = adminViewRolesActive;
+  const active = adminViewFromHash(roles);
+  for (const key of adminViewKeys) {
+    const link = byId(`admin-nav-${key}`);
+    const view = byId(`admin-view-${key}`);
+    link.hidden = !adminViewAllowed(key, roles);
+    if (key === active) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
+    view.hidden = key !== active;
+  }
+}
+
 async function loadDashboard() {
   byId("load-error").hidden = true;
+  recentRequestsGeneration += 1;
+  const generation = recentRequestsGeneration;
   const session = await adminApi("/admin/api/v1/session");
   if (!session.roles.includes("view")) {
+    adminViewRolesActive = [];
     byId("login-panel").hidden = true;
     byId("dashboard").hidden = true;
     byId("denied-panel").hidden = false;
@@ -245,11 +316,11 @@ async function loadDashboard() {
   byId("signed-in-as").textContent = session.subject;
   csrfToken = session.csrf_token;
   byId("csrf-signout").value = session.csrf_token;
-  const [overview, activity] = await Promise.all([
-    adminApi("/admin/api/v1/overview"), adminApi("/admin/api/v1/activity"),
-  ]);
+  adminViewRolesActive = session.roles;
+  applyAdminViewNavigation();
+  const overview = await adminApi("/admin/api/v1/overview");
   renderOverview(overview);
-  renderActivity(activity);
+  void loadRecentRequests(generation);
   await loadPairing(session.roles);
   loadOwnerReview(session.roles);
   loadOnboarding(session.roles);
@@ -409,9 +480,10 @@ function renderOwnerReviewOperation() {
   const record = ownerReviewOperation;
   if (!record) return;
   byId("owner-review-operation").hidden = false;
+  const reviewStatus = record.reviewed_at ? `recorded ${ownerReviewTime(record.reviewed_at)}` : "not reviewed";
   byId("owner-review-operation-title").textContent =
     `Operation ${record.operation_id || "unknown"} · proposal ${record.proposal_id || "unknown"} · outcome ${record.outcome || "unknown"} · ` +
-    `review ${record.reviewed_at ? `recorded ${ownerReviewTime(record.reviewed_at)}` : "not reviewed"}`;
+    `review ${reviewStatus}`;
   const content = byId("owner-review-operation-content");
   content.replaceChildren();
   smallNoteParagraph(content, `Requester ${record.requester_node_id || "unknown"}; caller scope ${record.caller_scope || "unknown"}; backend ${record.backend_id || "unknown"}; target ${record.target_id || "unknown"}; model ${record.model_id || "unknown"}; review revision ${record.review_revision || "unknown"}.`);
@@ -2151,6 +2223,14 @@ async function joinWithInvitation(event) {
   }
 }
 
+function ownerGrantApprovedNotice(untilRevoked, allModels) {
+  if (untilRevoked) {
+    const scope = allModels ? " (all models on this target)" : "";
+    return `Settings grant approved${scope}; it stays active until revoked manually.`;
+  }
+  return "Target-scoped settings grant approved. Pairing did not grant this scope.";
+}
+
 async function createOwnerGrant(event) {
   event.preventDefault();
   const confirmed = byId("grant-confirm").checked;
@@ -2187,9 +2267,7 @@ async function createOwnerGrant(event) {
     byId("grant-all-models").checked = false;
     byId("grant-until-revoked").checked = false;
     byId("grant-permanent-confirm").checked = false;
-    pairingNotice(untilRevoked
-      ? `Settings grant approved${allModels ? " (all models on this target)" : ""}; it stays active until revoked manually.`
-      : "Target-scoped settings grant approved. Pairing did not grant this scope.");
+    pairingNotice(ownerGrantApprovedNotice(untilRevoked, allModels));
     await refreshDashboard();
   } catch {
     pairingNotice("Owner grant outcome may be unknown. Refresh the grant list before retrying.", true);
@@ -2209,6 +2287,7 @@ async function refreshDashboard() {
   try {
     await loadDashboard();
   } catch (error) {
+    adminViewRolesActive = [];
     byId("dashboard").hidden = true;
     byId("created-invitation").hidden = true;
     byId("invitation-code").textContent = "";
@@ -2238,6 +2317,11 @@ async function signOut(event) {
 byId("signout-form").addEventListener("submit", signOut);
 byId("logout-form").addEventListener("submit", signOut);
 byId("refresh").addEventListener("click", refreshDashboard);
+// Hash changes cover anchor clicks, bookmarks, deep links, and back/forward.
+// Navigation only re-applies visibility; it never refetches panel data.
+window.addEventListener("hashchange", () => {
+  if (adminViewRolesActive.length > 0) applyAdminViewNavigation();
+});
 byId("invite-form").addEventListener("submit", createInvitation);
 byId("join-form").addEventListener("submit", joinWithInvitation);
 byId("copy-invitation").addEventListener("click", copyInvitation);
