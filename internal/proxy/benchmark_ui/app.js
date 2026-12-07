@@ -5,6 +5,9 @@ let baseline = "";
 let candidate = "";
 let currentJob = "";
 let timer = null;
+// Generation the pending poll timer was scheduled under; a stale-generation
+// timer is replaced instead of stacked so only one timer is ever pending.
+let timerGeneration = -1;
 let catalog = null;
 let catalogError = "";
 let fragmentModel = "";
@@ -17,13 +20,38 @@ let sessionState = "loading";
 // Incremented on every auth-state transition so in-flight reads started
 // under a previous state cannot re-render protected UI afterwards.
 let authGeneration = 0;
+// Job polling is a bounded read loop: a fixed cadence, transient read
+// failures retried at most MAX_TRANSIENT_FAILURES consecutive times, and no
+// mutation ever retried on this path.
+let pollIntervalMs = 2000;
+let transientFailures = 0;
+const MAX_TRANSIENT_FAILURES = 5;
+// Notices are transient: each one auto-clears after NOTICE_TIMEOUT_MS and
+// carries an explicit dismiss control.
+let noticeTimeoutMs = 12000;
+let noticeTimer = null;
 
 function publicReadOnlyFlagEnabled() {
   return document.documentElement.dataset.publicReadOnly === "true";
 }
 
+// Renders a notice in the live region. Every notice is transient: it clears
+// automatically after NOTICE_TIMEOUT_MS and can be dismissed explicitly.
+// Empty text hides the notice bar entirely.
 function message(text) {
+  clearTimeout(noticeTimer);
+  noticeTimer = null;
   byId("message").textContent = text;
+  const bar = byId("message-bar");
+  bar.hidden = !text;
+  if (text) noticeTimer = setTimeout(dismissNotice, noticeTimeoutMs);
+}
+
+function dismissNotice() {
+  clearTimeout(noticeTimer);
+  noticeTimer = null;
+  byId("message").textContent = "";
+  byId("message-bar").hidden = true;
 }
 
 function sessionRoles() {
@@ -450,6 +478,7 @@ async function enterPublicReadOnlyView() {
 
 async function refreshJob() {
   clearTimeout(timer);
+  timer = null;
   const generation = authGeneration;
   let job;
   try {
@@ -482,14 +511,82 @@ async function refreshJob() {
   byId("cancel").disabled = job.state === "canceling";
   syncStartAvailability();
   if (active) {
-    const pollingGeneration = authGeneration;
-    timer = setTimeout(() => {
-      if (pollingGeneration !== authGeneration) return;
-      refreshJob().catch(handleSessionExpiry);
-    }, 2000);
+    transientFailures = 0;
+    scheduleJobPoll();
   } else {
+    // Terminal state: refresh the persisted report list so a completed or
+    // failed run appears without a manual refresh. A failing history read
+    // re-enters the shared bounded retry policy; the counter is deliberately
+    // NOT reset here so persistent failures stop after MAX attempts.
     await refreshRuns();
   }
+}
+
+// Classifies a failed job-status or history read taken by the poll loop.
+// 401 expires the session without retry; other explicit client errors are
+// reported once without retry; transport failures and 5xx re-enter the
+// bounded cadence. The budget resets on any successful active read.
+function handlePollReadFailure(error) {
+  if (error.status === 401) {
+    transientFailures = 0;
+    handleSessionExpiry(error);
+    return;
+  }
+  if (!isTransientReadFailure(error)) {
+    transientFailures = 0;
+    message(error.message);
+    return;
+  }
+  transientFailures += 1;
+  if (transientFailures > MAX_TRANSIENT_FAILURES) {
+    transientFailures = 0;
+    message(`Job status polling stopped: ${error.message} Use Refresh status to retry.`);
+    return;
+  }
+  scheduleJobPoll();
+}
+
+function isTransientReadFailure(error) {
+  if (error.status === undefined) return true;
+  return error.status === 408 || error.status === 429 || error.status >= 500;
+}
+
+// Reads the job status once after an accepted mutation (start or cancel).
+// A failed read re-enters the shared bounded retry policy instead of
+// surfacing a hard error: the job was already accepted, and the mutation
+// itself is never retried here.
+async function refreshJobAfterMutation() {
+  const generation = authGeneration;
+  try {
+    await refreshJob();
+  } catch (error) {
+    if (generation !== authGeneration) return;
+    handlePollReadFailure(error);
+  }
+}
+
+// Schedules the next job-status poll. The cadence is fixed; a transient read
+// failure is retried up to MAX_TRANSIENT_FAILURES consecutive times before
+// giving up. Only reads are retried; mutations never take this path. At most
+// one timer is ever pending: a second schedule for the current generation is
+// dropped and a stale-generation timer is replaced, so overlapping manual and
+// automatic reads cannot stack timers.
+function scheduleJobPoll() {
+  if (timer !== null && timerGeneration === authGeneration) return;
+  if (timer !== null) clearTimeout(timer);
+  timerGeneration = authGeneration;
+  const pollingGeneration = authGeneration;
+  timer = setTimeout(async () => {
+    timer = null;
+    if (pollingGeneration !== authGeneration) return;
+    if (sessionState !== "view-only" && sessionState !== "operator") return;
+    try {
+      await refreshJob();
+    } catch (error) {
+      if (pollingGeneration !== authGeneration) return;
+      handlePollReadFailure(error);
+    }
+  }, pollIntervalMs);
 }
 
 // Returns the raw (still percent-encoded) value carried by a `model` part,
@@ -706,6 +803,8 @@ async function loadSession() {
 function clearRenderedState() {
   clearTimeout(timer);
   timer = null;
+  transientFailures = 0;
+  dismissNotice();
   baseline = "";
   candidate = "";
   currentJob = "";
@@ -752,12 +851,14 @@ function applySessionState() {
     label.textContent = `${session.subject} · ${sessionRoleLabel()}`;
     byId("csrf-signout").value = typeof session.csrf_token === "string" ? session.csrf_token : "";
   }
-  if (sessionState === "denied") {
-    message("This account does not have the view role for the Benchmark Lab.");
-  }
   if (!canRead) {
+    // Clear first so the dismissible notice below is not wiped by the
+    // state transition.
     clearRenderedState();
     showProtectedUi(false);
+  }
+  if (sessionState === "denied") {
+    message("This account does not have the view role for the Benchmark Lab.");
   }
 }
 
@@ -906,7 +1007,9 @@ byId("run-form").addEventListener("submit", async (event) => {
     currentJob = job.id;
     byId("consent").checked = false;
     message("Run accepted. Readiness is checked before any inference request.");
-    await refreshJob();
+    // The write is accepted; a failed status read re-enters the bounded
+    // read-retry policy instead of surfacing a hard error.
+    await refreshJobAfterMutation();
   } catch (error) {
     if (generation !== authGeneration) return;
     syncStartAvailability();
@@ -923,7 +1026,9 @@ byId("cancel").addEventListener("click", async () => {
     await adminBenchmarkRequest(`/jobs/${encodeURIComponent(currentJob)}/cancel`);
     if (generation !== authGeneration) return;
     message("Cancellation requested. A partial report may be saved.");
-    await refreshJob();
+    // The cancel is accepted; a failed status read re-enters the bounded
+    // read-retry policy instead of surfacing a hard error.
+    await refreshJobAfterMutation();
   } catch (error) {
     if (generation !== authGeneration) return;
     message(error.sent
@@ -933,7 +1038,11 @@ byId("cancel").addEventListener("click", async () => {
 });
 
 byId("refresh").addEventListener("click", () => refreshRuns().catch(handleSessionExpiry));
-byId("refresh-job").addEventListener("click", () => refreshJob().catch(handleSessionExpiry));
+byId("refresh-job").addEventListener("click", () => {
+  transientFailures = 0;
+  refreshJob().catch(handleSessionExpiry);
+});
+byId("message-dismiss").addEventListener("click", dismissNotice);
 
 async function runComparison() {
   if (!baseline || !candidate) return;

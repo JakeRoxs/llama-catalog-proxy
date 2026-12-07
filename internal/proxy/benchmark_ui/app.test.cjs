@@ -59,6 +59,13 @@ function createUI(publicReadOnly = false, fragmentHash = undefined, uiOptions = 
     fetch: async (url, options) => {
       requests.push({ url, options });
       if (url.endsWith("/jobs/current")) {
+        if (uiOptions.jobScript && uiOptions.jobScript.length > 0) {
+          const next = uiOptions.jobScript.shift();
+          if (next === "none") return { ok: false, status: 404, json: async () => ({}) };
+          if (next === "network") throw new Error("network disconnected");
+          if (typeof next === "number") return { ok: false, status: next, json: async () => ({}) };
+          return { ok: true, json: async () => next };
+        }
         return { ok: false, status: 404, json: async () => ({}) };
       }
       if (url === "/admin/api/v1/session") {
@@ -111,13 +118,23 @@ function createUI(publicReadOnly = false, fragmentHash = undefined, uiOptions = 
             hold.release = () => resolve({ ok: true, json: async () => ({ runs: [{ run_id: "stale", started_at: "t", backend: "b", model: "m", status: "completed" }], truncated: false }) });
           });
         }
+        if (uiOptions.runsFailureAfter !== undefined && runsCalls > uiOptions.runsFailureAfter) {
+          return { ok: false, status: uiOptions.runsFailure ?? 503, json: async () => ({}) };
+        }
         if (uiOptions.runsFailure) return { ok: false, status: uiOptions.runsFailure, json: async () => ({}) };
         return { ok: true, json: async () => uiOptions.runsFixture ?? { runs: [], truncated: false } };
       }
       return { ok: true, json: async () => ({}) };
     },
   });
-  const source = readFileSync(join(__dirname, "app.js"), "utf8");
+  // Patch the 12s production notice timeout down so a pending auto-clear
+  // timer cannot keep the test process alive for 12s after the suite ends.
+  const rawSource = readFileSync(join(__dirname, "app.js"), "utf8");
+  const source = rawSource.replace(
+    "let noticeTimeoutMs = 12000;",
+    `let noticeTimeoutMs = ${uiOptions.noticeTimeoutMs ?? 200};`,
+  );
+  assert.notEqual(source, rawSource, "the harness must patch the notice timeout default");
   const ready = vm.runInContext(`(async function () {
     globalThis.api = api;
     globalThis.displayRun = displayRun;
@@ -128,6 +145,10 @@ function createUI(publicReadOnly = false, fragmentHash = undefined, uiOptions = 
     globalThis.getFragmentModel = () => fragmentModel;
     globalThis.setJobForTest = (id) => { currentJob = id; };
     globalThis.setComparisonForTest = (b, c) => { baseline = b; candidate = c; };
+    globalThis.setPollIntervalForTest = (ms) => { pollIntervalMs = ms; };
+    globalThis.setNoticeTimeoutForTest = (ms) => { noticeTimeoutMs = ms; };
+    globalThis.pendingPollTimerForTest = () => timer;
+    globalThis.scheduleJobPollForTest = () => scheduleJobPoll();
     ${source}
   })()`, context, { filename: join(__dirname, "app.js") });
   return { context, content: document.getElementById("evidence-content"), requests, ready, hold };
@@ -837,4 +858,171 @@ test("run detail labels absent proxy observation evidence as unknown", async () 
   const output = text(content);
   assert.ok(output.includes("Requested mode: unknown"));
   assert.ok(output.includes("unknown"));
+});
+
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const runningJob = { id: "job-0123456789abcdef0123456789abcdef", state: "running" };
+const completedJob = { id: "job-0123456789abcdef0123456789abcdef", state: "completed", run_id: "run-9" };
+const jobsCurrent = (requests) => requests.filter((r) => r.url.endsWith("/jobs/current"));
+
+test("notices auto-clear after the transient timeout", async () => {
+  const { context, ready } = createUI();
+  await ready;
+  context.setNoticeTimeoutForTest(20);
+  const refresh = context.document.getElementById("refresh-catalog").listeners.find((l) => l.type === "click").fn;
+  await refresh();
+  const bar = context.document.getElementById("message-bar");
+  assert.equal(bar.hidden, false, "the notice bar is visible while a notice is shown");
+  assert.match(context.document.getElementById("message").textContent, /Cached catalog refreshed/);
+  await wait(60);
+  assert.equal(context.document.getElementById("message").textContent, "", "the notice auto-clears");
+  assert.equal(bar.hidden, true, "the notice bar hides after auto-clear");
+});
+
+test("a notice can be dismissed explicitly before it times out", async () => {
+  const { context, ready } = createUI();
+  await ready;
+  const refresh = context.document.getElementById("refresh-catalog").listeners.find((l) => l.type === "click").fn;
+  await refresh();
+  const bar = context.document.getElementById("message-bar");
+  const dismiss = context.document.getElementById("message-dismiss").listeners.find((l) => l.type === "click").fn;
+  assert.ok(dismiss, "the dismiss control has a click handler");
+  dismiss();
+  assert.equal(context.document.getElementById("message").textContent, "");
+  assert.equal(bar.hidden, true);
+  await wait(40);
+  assert.equal(bar.hidden, true, "dismissing cancels the pending auto-clear timer");
+});
+
+test("an active job refreshes persisted reports automatically at a terminal state", async () => {
+  const { context, requests, ready } = createUI(false, undefined, {
+    jobScript: ["none", runningJob, completedJob],
+    runsFixture: { runs: [{ run_id: "run-9", started_at: "t", backend: "b", model: "m", status: "completed" }], truncated: false },
+  });
+  await ready;
+  context.setPollIntervalForTest(10);
+  fillRunForm(context);
+  await submitRunForm(context);
+  assert.equal(context.document.getElementById("job-state").textContent, "RUNNING");
+  await wait(80);
+  assert.equal(context.document.getElementById("job-state").textContent, "COMPLETED", "polling observes the terminal state");
+  const runs = context.document.getElementById("runs");
+  assert.equal(runs.children.length, 1, "the persisted report list refreshed without a manual click");
+  assert.equal(runs.children[0].children[1].textContent, "b / m");
+  assert.ok(jobsCurrent(requests).length >= 2);
+  assert.equal(requests.filter((r) => r.url === "/benchmark/v1/runs").length >= 2, true, "the run history was re-read");
+});
+
+test("a transient read failure while active retries at the poll cadence and recovers", async () => {
+  const { context, requests, ready } = createUI(false, undefined, {
+    jobScript: ["none", runningJob, "network", 503, completedJob],
+    runsFixture: { runs: [{ run_id: "run-9", started_at: "t", backend: "b", model: "m", status: "completed" }], truncated: false },
+  });
+  await ready;
+  context.setPollIntervalForTest(10);
+  fillRunForm(context);
+  await submitRunForm(context);
+  await wait(150);
+  assert.equal(context.document.getElementById("job-state").textContent, "COMPLETED", "transient failures do not end polling");
+  assert.doesNotMatch(context.document.getElementById("message").textContent, /polling stopped/);
+  const current = context.document.getElementById("runs");
+  assert.equal(current.children.length, 1, "the terminal refresh still happens after transient failures");
+  assert.equal(requests.filter((r) => r.url.startsWith("/admin/api/v1/benchmark")).length, 1, "no write is retried on the read path");
+});
+
+test("persistent transient failures stop polling with a bounded-retry notice", async () => {
+  const { context, requests, ready } = createUI(false, undefined, {
+    jobScript: ["none", runningJob, 503, 503, 503, 503, 503, 503],
+  });
+  await ready;
+  context.setPollIntervalForTest(10);
+  fillRunForm(context);
+  await submitRunForm(context);
+  await wait(150);
+  assert.match(context.document.getElementById("message").textContent, /polling stopped/);
+  // 1 page-load read + 1 submit read + 6 poll reads, then the budget is exhausted.
+  assert.equal(jobsCurrent(requests).length, 8, "polling stops after MAX_TRANSIENT_FAILURES consecutive failures");
+  await wait(50);
+  assert.equal(jobsCurrent(requests).length, 8, "no further reads after the budget is exhausted");
+});
+
+test("an accepted start whose first status read fails keeps polling without retrying the write", async () => {
+  const { context, requests, ready } = createUI(false, undefined, {
+    jobScript: ["none", "network", runningJob, completedJob],
+    runsFixture: { runs: [{ run_id: "run-9", started_at: "t", backend: "b", model: "m", status: "completed" }], truncated: false },
+  });
+  await ready;
+  context.setPollIntervalForTest(10);
+  fillRunForm(context);
+  await submitRunForm(context);
+  // The post-start read failed transiently; the bounded policy must re-enter
+  // polling instead of surfacing a hard error or re-posting the start.
+  await wait(120);
+  assert.equal(context.document.getElementById("job-state").textContent, "COMPLETED", "polling resumed and observed the terminal state");
+  assert.doesNotMatch(context.document.getElementById("message").textContent, /polling stopped/);
+  assert.equal(requests.filter((r) => r.url === "/admin/api/v1/benchmark/jobs").length, 1, "the accepted start is never re-posted");
+  const runs = context.document.getElementById("runs");
+  assert.equal(runs.children.length, 1, "the terminal history refresh still happens after the failed first read");
+});
+
+test("persistent terminal-history failures stop after the bounded retry budget", async () => {
+  const { context, requests, ready } = createUI(false, undefined, {
+    // The page-load history read succeeds; every later history read fails 503.
+    // The job stays terminal so each poll iteration re-reads history.
+    jobScript: ["none", runningJob, completedJob, completedJob, completedJob, completedJob, completedJob, completedJob],
+    runsFailureAfter: 1,
+  });
+  await ready;
+  context.setPollIntervalForTest(10);
+  fillRunForm(context);
+  await submitRunForm(context);
+  await wait(150);
+  assert.match(context.document.getElementById("message").textContent, /polling stopped/, "persistent history failures surface the bounded-retry notice");
+  const historyReads = requests.filter((r) => r.url === "/benchmark/v1/runs").length;
+  // 1 page-load read + 6 failed terminal reads (budget of 5, stop on the 6th).
+  assert.equal(historyReads, 7, "the history read is bounded, not retried forever");
+  assert.equal(requests.filter((r) => r.url === "/admin/api/v1/benchmark/jobs").length, 1, "no write is retried on the history path");
+  await wait(60);
+  assert.equal(requests.filter((r) => r.url === "/benchmark/v1/runs").length, 7, "no history read after the budget is exhausted");
+});
+
+test("overlapping poll schedules keep a single pending timer", async () => {
+  const { context, ready } = createUI(false, undefined, { jobScript: ["none", runningJob] });
+  await ready;
+  context.setPollIntervalForTest(50);
+  fillRunForm(context);
+  await submitRunForm(context);
+  const pending = context.pendingPollTimerForTest();
+  assert.ok(pending, "a poll timer is pending after the active read");
+  // Manual and automatic reads can overlap; duplicate schedules for the same
+  // generation must be dropped rather than stacked.
+  context.scheduleJobPollForTest();
+  context.scheduleJobPollForTest();
+  assert.equal(context.pendingPollTimerForTest(), pending, "duplicate schedules do not replace or stack timers");
+});
+
+test("a confirmed sign-out stops background job polling", async () => {
+  const { context, requests, ready } = createUI(false, undefined, {
+    jobScript: ["none", runningJob, runningJob, runningJob, runningJob, runningJob],
+  });
+  await ready;
+  context.setPollIntervalForTest(10);
+  fillRunForm(context);
+  await submitRunForm(context);
+  await wait(60);
+  const beforeSignOut = jobsCurrent(requests).length;
+  assert.ok(beforeSignOut >= 2, "polling is active before sign-out");
+  const submit = context.document.getElementById("signout-form").listeners.find((l) => l.type === "submit").fn;
+  await submit({ preventDefault() {} });
+  await wait(80);
+  assert.equal(jobsCurrent(requests).length, beforeSignOut, "no poll read fires after sign-out");
+  assert.equal(context.document.getElementById("job-state").textContent, "No active job");
+});
+
+test("anonymous state performs no background job polling reads", async () => {
+  const { context, requests, ready } = createUI(true, undefined, { sessionFailure: 401 });
+  await ready;
+  await wait(50);
+  assert.equal(jobsCurrent(requests).length, 0, "no job status read happens while signed out");
+  assert.equal(requests.filter((r) => r.url === "/benchmark/v1/runs").length, 1, "only the single public summary read happens");
 });

@@ -54,8 +54,9 @@ table { width: 100%; border-collapse: collapse; text-align: left; font-size: .85
 th { color: var(--muted); font: .68rem monospace; text-transform: uppercase; }
 th, td { padding: .7rem .6rem; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
 td button { padding: .35rem .6rem; font-size: .8rem; }
-.message { position: sticky; bottom: 1rem; margin-top: 1rem; color: var(--amber); }
-.message:not(:empty) { background: #29251d; border: 1px solid #756344; padding: 1rem; }
+.message-bar { position: sticky; bottom: 1rem; margin-top: 1rem; display: flex; align-items: flex-start; gap: .75rem; }
+.message-bar:not([hidden]) { background: #29251d; border: 1px solid #756344; padding: 1rem; }
+.message { color: var(--amber); flex: 1; }
 .evidence h4 { margin: 1.5rem 0 .6rem; color: var(--accent); }
 .evidence p + p { margin-top: .5rem; }
 [hidden] { display: none !important; }

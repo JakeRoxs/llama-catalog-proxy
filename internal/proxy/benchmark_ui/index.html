@@ -31,6 +31,7 @@
         <article class="panel" id="run-panel">
           <div class="panel-title"><span>02</span><div><p class="eyebrow">CONTROLLED RUN</p><h3>Configure a benchmark</h3></div></div>
           <p>Use a public model ID uniquely observed ready on the selected backend. Standard is the default and unchanged; retrieval is a bounded synthetic workload with explicit, deterministic settings.</p>
+          <p class="small-note">This lab lists only backends attached directly to this proxy. For federated models, open Benchmark Lab on the owning node.</p>
           <p id="catalog-note" class="small-note" aria-live="polite"></p>
           <div class="catalog-refresh"><button type="button" id="refresh-catalog" class="quiet">Refresh cached catalog</button><span class="small-note">Re-reads the proxy's cached catalog only; no backend fetch or inference happens here.</span></div>
           <form id="run-form">
@@ -84,7 +85,10 @@
         <div id="evidence-content"></div>
       </section>
     </div>
-    <output id="message" class="message" aria-live="polite"></output>
+    <div id="message-bar" class="message-bar" hidden>
+      <output id="message" class="message" aria-live="polite"></output>
+      <button type="button" id="message-dismiss" class="quiet" aria-label="Dismiss notice">Dismiss</button>
+    </div>
   </main>
 </body>
 </html>
