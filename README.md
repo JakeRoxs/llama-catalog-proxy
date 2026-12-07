@@ -163,7 +163,6 @@ The embedded web UIs use plain JavaScript, HTML, and CSS.
 | [`internal/diagnostics/`](internal/diagnostics/), [`internal/correlation/`](internal/correlation/), and [`internal/timing/`](internal/timing/) | Bounded diagnostic evidence and request observations |
 | [`internal/federation/`](internal/federation/) and [`internal/nodecontract/`](internal/nodecontract/) | Peer trust, grants, and report validation |
 | [`internal/modelconfig/`](internal/modelconfig/) and [`internal/ingestion/`](internal/ingestion/) | Protected configuration changes and GGUF artifact handling |
-| [`.github/workflows/`](.github/workflows/) | CI and image publishing |
 
 ### Testing
 
@@ -182,28 +181,6 @@ For a local container build, use
 `docker compose -f compose.yaml -f compose.dev.yaml up --build`. The
 [opt-in llama-swap config-watch test](https://github.com/JakeRoxs/llama-catalog-proxy/wiki/Management#experimental-reviewed-apply-and-rollback)
 has separate Linux, namespace, and reference binary prerequisites.
-
-### Contributing and releases
-
-- Follow [`AGENTS.md`](AGENTS.md): keep changes in this repository, use supported upstream APIs,
-  and report unavailable request identity or lifecycle evidence as unknown or unsupported.
-- Format edited Go files with `gofmt` and add tests near the code they cover. See
-  [`internal/proxy/server_test.go`](internal/proxy/server_test.go) for routing tests and
-  [`internal/config/config_test.go`](internal/config/config_test.go) for config validation tests.
-  Keep request handling bounded and credentials and inference content out of diagnostic output.
-- Run the relevant checks before opening a pull request. [CI](.github/workflows/ci.yml) runs
-  formatting, vet, coverage, race checks, secret scanning, and a container build. Update the
-  example config and [changelog](CHANGELOG.md) when public behavior changes.
-
-### Container image publishing
-
-Push a semantic-version tag such as `v0.1.0` to run the [publish workflow](.github/workflows/release.yml).
-It publishes Linux `amd64` and `arm64` images to `ghcr.io/jakeroxs/llama-catalog-proxy` with version,
-major.minor, commit-SHA, and (for non-prereleases) `latest` tags, plus an SBOM, provenance, and a
-registry attestation. It does not create a GitHub Release or attach source archives.
-
-For a manual publish, choose the source branch or ref in Actions and enter an image version such as
-`0.3.0` or `v0.3.0`. The workflow builds that ref without requiring or creating a Git tag.
 
 ## License
 
