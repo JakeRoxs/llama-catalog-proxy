@@ -262,7 +262,7 @@ async function loadRecentRequests(generation) {
 // baseline view role. Empty, unknown, or unauthorized hashes fall back to
 // overview. Navigation only toggles visibility; it never refetches, so
 // back/forward, deep links, and bookmarks preserve form state.
-const adminViewKeys = ["overview", "requests", "federation", "owner-review", "model-settings", "ingestion"];
+const adminViewKeys = new Set(["overview", "requests", "federation", "owner-review", "model-settings", "ingestion"]);
 const adminViewRoles = {
   overview: ["view"],
   requests: ["view"],
@@ -279,7 +279,7 @@ function adminViewAllowed(key, roles) {
 
 function adminViewFromHash(roles) {
   const key = (location.hash || "").replace(/^#/, "");
-  if (adminViewKeys.includes(key) && adminViewAllowed(key, roles)) return key;
+  if (adminViewKeys.has(key) && adminViewAllowed(key, roles)) return key;
   return adminViewAllowed("overview", roles) ? "overview" : "";
 }
 
