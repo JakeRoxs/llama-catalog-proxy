@@ -97,7 +97,7 @@ Client ──► llama-catalog-proxy ───┤
 
 The reverse proxy streams responses, including SSE, and supports WebSocket upgrades. The default
 JSON request inspection limit is 64 MiB; requests over that limit return `413` when inspection is
-required. Opt-in federation applies [additional routing and request rules](operator-guide/federation.md#peer-routing-and-request-limits).
+required. Opt-in federation applies [additional routing and request rules](https://github.com/JakeRoxs/llama-catalog-proxy/wiki/Federation#peer-routing-and-request-limits).
 
 ## Configuration
 
@@ -120,7 +120,7 @@ must be unique. The default file is `/config/config.yaml`; use `--config` to sel
 The proxy polls config contents every two seconds, keeps the last valid config after a rejected
 edit, and clears local catalog caches on reload. Mount the **directory**, not a single file, so
 replacements are visible inside a container. Listener address changes require a restart; some
-optional features have their own restart rules. See the [configuration reference](operator-guide/configuration.md#configuration-reference)
+optional features have their own restart rules. See the [configuration reference](https://github.com/JakeRoxs/llama-catalog-proxy/wiki/Configuration#configuration-reference)
 for environment overrides and path routing details.
 
 **Protect the client listener.** Core catalog, health, and routing endpoints do not authenticate
@@ -131,17 +131,17 @@ it to untrusted clients. Keep runtime credentials out of source control. See the
 
 ## Optional features
 
-These features are not needed for standalone routing.
+These features are not needed for standalone routing. See the [operator guide on the GitHub Wiki](https://github.com/JakeRoxs/llama-catalog-proxy/wiki) for setup, troubleshooting, and recovery procedures.
 
 | Feature | What it adds |
 | --- | --- |
-| [Ollama enrichment](operator-guide/ollama.md#ollama-catalog-enrichment) | Adds model details from Ollama's `/api/show` to catalog entries when available. |
-| [Diagnostics and observability](operator-guide/diagnostics.md) | Bounded proxy timing and request history, and a protected read-only API. The [`--diagnostics` CLI mode](operator-guide/diagnostics.md#on-demand-diagnostics) collects supported backend metadata; the [stdio MCP adapter](operator-guide/diagnostics.md#agent-facing-mcp-diagnostics) exposes fixed diagnostic queries. |
-| [Peer federation](operator-guide/federation.md) | Direct HTTPS catalog exchange and separately authorized inference or path forwarding. No recursive re-export; stale peer entries cannot be routed. See the [node-agent contract](NODE-AGENT-CONTRACT.md) for report and identity semantics. |
-| [Management and administrator UI](operator-guide/management.md) | Typed model-setting previews, durable proposals, and separately authorized writes and rollback. Optional [OIDC admin UI](operator-guide/management.md#experimental-administrator-web-ui) for local users. File replacement can disrupt a backend watching its config; it does not prove settings became effective. |
-| [GGUF ingestion](operator-guide/gguf-ingestion.md) | Linux-only Hugging Face downloads and local artifact adoption with durable records. Does not automatically register or load a model. |
-| [Synthetic benchmarks](operator-guide/benchmarks.md) | Bounded CLI and optional web runs against a ready model. Runs send real inference and require explicit acknowledgement of possible interference. |
-| [ComfyUI integration](operator-guide/comfyui.md) | Path forwarding, selected direct-service routes, and optional request admission for proxy-mediated GPU sharing. Not a host-wide GPU lock. |
+| [Ollama enrichment](https://github.com/JakeRoxs/llama-catalog-proxy/wiki/Ollama#ollama-catalog-enrichment) | Adds model details from Ollama's `/api/show` to catalog entries when available. |
+| [Diagnostics and observability](https://github.com/JakeRoxs/llama-catalog-proxy/wiki/Diagnostics) | Bounded proxy timing and request history, and a protected read-only API. The [`--diagnostics` CLI mode](https://github.com/JakeRoxs/llama-catalog-proxy/wiki/Diagnostics#on-demand-diagnostics) collects supported backend metadata; the [stdio MCP adapter](https://github.com/JakeRoxs/llama-catalog-proxy/wiki/Diagnostics#agent-facing-mcp-diagnostics) exposes fixed diagnostic queries. |
+| [Peer federation](https://github.com/JakeRoxs/llama-catalog-proxy/wiki/Federation) | Direct HTTPS catalog exchange and separately authorized inference or path forwarding. No recursive re-export; stale peer entries cannot be routed. See the [node-agent contract](NODE-AGENT-CONTRACT.md) for report and identity semantics. |
+| [Management and administrator UI](https://github.com/JakeRoxs/llama-catalog-proxy/wiki/Management) | Typed model-setting previews, durable proposals, and separately authorized writes and rollback. Optional [OIDC admin UI](https://github.com/JakeRoxs/llama-catalog-proxy/wiki/Management#experimental-administrator-web-ui) for local users. File replacement can disrupt a backend watching its config; it does not prove settings became effective. |
+| [GGUF ingestion](https://github.com/JakeRoxs/llama-catalog-proxy/wiki/GGUF-Ingestion) | Linux-only Hugging Face downloads and local artifact adoption with durable records. Does not automatically register or load a model. |
+| [Synthetic benchmarks](https://github.com/JakeRoxs/llama-catalog-proxy/wiki/Benchmarks) | Bounded CLI and optional web runs against a ready model. Runs send real inference and require explicit acknowledgement of possible interference. |
+| [ComfyUI integration](https://github.com/JakeRoxs/llama-catalog-proxy/wiki/ComfyUI) | Path forwarding, selected direct-service routes, and optional request admission for proxy-mediated GPU sharing. Not a host-wide GPU lock. |
 
 Federated model IDs use `@peer/<node>/<backend>/<model>`; the backend and local model ID segments
 encode the exact UTF-8 IDs using unpadded base64url. Copy the public ID from the catalog rather than
@@ -163,7 +163,7 @@ The embedded web UIs use plain JavaScript, HTML, and CSS.
 | [`internal/diagnostics/`](internal/diagnostics/), [`internal/correlation/`](internal/correlation/), and [`internal/timing/`](internal/timing/) | Bounded diagnostic evidence and request observations |
 | [`internal/federation/`](internal/federation/) and [`internal/nodecontract/`](internal/nodecontract/) | Peer trust, grants, and report validation |
 | [`internal/modelconfig/`](internal/modelconfig/) and [`internal/ingestion/`](internal/ingestion/) | Protected configuration changes and GGUF artifact handling |
-| [`OPERATOR-GUIDE.md`](OPERATOR-GUIDE.md) and [`.github/workflows/`](.github/workflows/) | Operator documentation, CI, and image publishing |
+| [`.github/workflows/`](.github/workflows/) | CI and image publishing |
 
 ### Testing
 
@@ -180,7 +180,7 @@ node --test internal/proxy/benchmark_ui/*.test.cjs
 
 For a local container build, use
 `docker compose -f compose.yaml -f compose.dev.yaml up --build`. The
-[opt-in llama-swap config-watch test](operator-guide/management.md#experimental-reviewed-apply-and-rollback)
+[opt-in llama-swap config-watch test](https://github.com/JakeRoxs/llama-catalog-proxy/wiki/Management#experimental-reviewed-apply-and-rollback)
 has separate Linux, namespace, and reference binary prerequisites.
 
 ### Contributing and releases
