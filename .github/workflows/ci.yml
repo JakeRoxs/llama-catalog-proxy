@@ -1,8 +1,9 @@
+---
 name: CI
 
-on:
-  push:
-  pull_request:
+"on":
+  push: {}
+  pull_request: {}
 
 permissions:
   contents: read
@@ -19,12 +20,16 @@ jobs:
           fetch-depth: 0
 
       - name: Scan for secrets
-        uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3
+        uses: >-
+          gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e
+        # v3
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set up Node
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        uses: >-
+          actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        # v7.2.0
         with:
           node-version: '22'
           cache: 'npm'
@@ -37,7 +42,9 @@ jobs:
           cache: true
 
       - name: Check formatting
-        run: test -z "$(gofmt -l ./cmd/llama-catalog-proxy/*.go ./internal/*/*.go)"
+        run: >-
+          test -z "$(gofmt -l
+          ./cmd/llama-catalog-proxy/*.go ./internal/*/*.go)"
 
       - name: Vet
         run: go vet ./...
@@ -53,7 +60,11 @@ jobs:
         working-directory: internal/proxy/benchmark_ui
 
       - name: Run benchmark UI tests with LCOV coverage
-        run: internal/proxy/benchmark_ui/node_modules/.bin/c8 --reporter=lcov --reporter=text --output-dir=coverage node --test internal/proxy/benchmark_ui/admin.test.cjs internal/proxy/benchmark_ui/app.test.cjs
+        run: >-
+          internal/proxy/benchmark_ui/node_modules/.bin/c8
+          --reporter=lcov --reporter=text --output-dir=coverage node --test
+          internal/proxy/benchmark_ui/admin.test.cjs
+          internal/proxy/benchmark_ui/app.test.cjs
 
       - name: Upload coverage reports
         uses: actions/upload-artifact@v7
@@ -67,13 +78,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: >-
+          actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        # v7.0.1
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        uses: >-
+          docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+        # v4.4.1
 
       - name: Build image
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        uses: >-
+          docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
+        # v7.4.0
         with:
           context: .
           push: false
@@ -116,10 +133,12 @@ jobs:
       - name: Determine version
         id: version
         run: |
-          version=$(git describe --tags --always --dirty 2>/dev/null || echo "ci-${{ github.run_id }}")
+          version=$(git describe --tags --always --dirty 2>/dev/null ||
+          echo "ci-${{ github.run_id }}")
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      # Restore the newest accessible snapshot; the content hash is known only after scanning.
+      # Restore the newest accessible snapshot; the content hash is known only
+      # after scanning.
       - name: Restore SonarScanner downloads
         id: sonar-cache
         uses: actions/cache/restore@v6
@@ -128,7 +147,9 @@ jobs:
           key: sonar-downloads-v1-${{ runner.os }}-${{ runner.arch }}-
 
       - name: SonarQube scan
-        uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
+        uses: "SonarSource/sonarqube-scan-action@70bad232\
+          163b09d998ea0707ee80c0ec80798c16"
+        # v8.5.1
         with:
           args: >
             -Dsonar.projectVersion=${{ steps.version.outputs.version }}
@@ -137,13 +158,17 @@ jobs:
           SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
           SONAR_PROJECT_VERSION: ${{ steps.version.outputs.version }}
 
-      # Caches are immutable: save a new snapshot only when the cached files change.
+      # Caches are immutable: save a new snapshot only when the cached files
+      # change.
       - name: Save SonarScanner downloads
         if: >-
           ${{ hashFiles('.sonar/cache/**') != '' &&
-              format('sonar-downloads-v1-{0}-{1}-{2}', runner.os, runner.arch, hashFiles('.sonar/cache/**')) !=
+              format('sonar-downloads-v1-{0}-{1}-{2}', runner.os, runner.arch,
+              hashFiles('.sonar/cache/**')) !=
               steps.sonar-cache.outputs.cache-matched-key }}
         uses: actions/cache/save@v6
         with:
           path: .sonar/cache
-          key: sonar-downloads-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.sonar/cache/**') }}
+          key: >-
+            ${{ format('sonar-downloads-v1-{0}-{1}-{2}', runner.os, runner.arch,
+            hashFiles('.sonar/cache/**')) }}

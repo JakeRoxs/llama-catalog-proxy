@@ -306,6 +306,24 @@ func captureLogger() (*slog.Logger, *synchronizedBuffer) {
 	return slog.New(slog.NewJSONHandler(logs, nil)), logs
 }
 
+func writeInvalidConfigAndWaitForReloadFailure(t *testing.T, path string, logs *synchronizedBuffer, field, failureMessage string) int {
+	t.Helper()
+	previousCount := strings.Count(logs.String(), "config reload failed")
+	if err := os.WriteFile(path, []byte(field+": true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		count := strings.Count(logs.String(), "config reload failed")
+		if count > previousCount {
+			return count
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal(failureMessage)
+	return 0
+}
+
 func TestReloaderSuppressesIdenticalReloadFailures(t *testing.T) {
 	serverA := markerServer("A")
 	defer serverA.Close()
@@ -317,21 +335,7 @@ func TestReloaderSuppressesIdenticalReloadFailures(t *testing.T) {
 	assertInitialUpstream(t, reloader, "A")
 
 	// Write an invalid config; the first failure is logged.
-	if err := os.WriteFile(path, []byte("unknown_field: true\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	// Wait for at least one watch tick and a logged failure.
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if strings.Contains(logs.String(), "config reload failed") {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if !strings.Contains(logs.String(), "config reload failed") {
-		t.Fatal("reload failure was not logged")
-	}
-	firstCount := strings.Count(logs.String(), "config reload failed")
+	firstCount := writeInvalidConfigAndWaitForReloadFailure(t, path, logs, "unknown_field", "reload failure was not logged")
 
 	// Keep the same invalid config for several ticks; identical failures are suppressed.
 	time.Sleep(120 * time.Millisecond)
@@ -359,19 +363,7 @@ func TestReloaderLogsRecoveryAndChangedFailure(t *testing.T) {
 	assertInitialUpstream(t, reloader, "A")
 
 	// First invalid config failure.
-	if err := os.WriteFile(path, []byte("unknown_field: true\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if strings.Contains(logs.String(), "config reload failed") {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if !strings.Contains(logs.String(), "config reload failed") {
-		t.Fatal("initial reload failure was not logged")
-	}
+	writeInvalidConfigAndWaitForReloadFailure(t, path, logs, "unknown_field", "initial reload failure was not logged")
 
 	// Recovery: valid config pointing at B logs success and applies.
 	writeReloaderConfig(t, path, serverB.URL)
@@ -383,19 +375,7 @@ func TestReloaderLogsRecoveryAndChangedFailure(t *testing.T) {
 	}
 
 	// A different invalid config failure is logged promptly.
-	if err := os.WriteFile(path, []byte("another_unknown_field: true\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	deadline = time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if strings.Contains(logs.String(), "config reload failed") {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if !strings.Contains(logs.String(), "config reload failed") {
-		t.Fatal("changed reload failure was not logged")
-	}
+	writeInvalidConfigAndWaitForReloadFailure(t, path, logs, "another_unknown_field", "changed reload failure was not logged")
 }
 
 // recordingHandler records whether the current state handler was invoked so

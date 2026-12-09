@@ -1,3 +1,4 @@
+---
 listen: 0.0.0.0:8080
 # DEBUG, INFO, WARN, or ERROR. INFO keeps per-request access logs; DEBUG also
 # includes routine catalog refresh details.
@@ -15,7 +16,8 @@ backends:
     # api_key: replace-with-gpu-api-key
     # health_path: /api/version
     # ollama_show_enrichment: true
-    # diagnostics: llama_swap # opt-in metadata probes via --diagnostics; no background polling
+    # diagnostics: llama_swap # opt-in metadata probes via --diagnostics;
+    # no background polling
     # headers:
     #   X-Custom-Backend-Header: value
 
@@ -23,7 +25,8 @@ path_routes:
   /comfyui: gpu
 
 # Wait for active ComfyUI queue jobs before forwarding inference requests to
-# the same backend endpoint. Requires path_routes /comfyui. Timeout returns HTTP 504.
+# the same backend endpoint. Requires path_routes /comfyui.
+# Timeout returns HTTP 504.
 # comfyui_wait_timeout: 45m
 
 # Catalog cache validity; peer reports include this owner-side expiration.
@@ -32,7 +35,8 @@ request_timeout: 10s
 # health_timeout: 2s   # inherits request_timeout when omitted
 # catalog_timeout: 20s # inherits request_timeout when omitted
 max_json_request_body_bytes: 67108864
-# Opt-in proxy history and on-demand --diagnostics activity/identity/GPU/readiness reports (default off).
+# Opt-in proxy history and on-demand --diagnostics activity/identity/GPU/
+# readiness reports (default off).
 # Metadata reads additionally require diagnostics: llama_swap on the backend.
 request_history: false
 

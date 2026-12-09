@@ -999,13 +999,19 @@ async function proposeABSettings(event) {
   await finishABAction(state, outcome);
 }
 
+function requireABWorkflowAcknowledgments(prefix, action) {
+  const acknowledged = ["review", "disruption", "exclusive"]
+    .every((name) => byId(`${prefix}-${name}`).checked);
+  if (!acknowledged) {
+    abNotice(`All three ${action} acknowledgments are required.`, true);
+  }
+  return acknowledged;
+}
+
 async function applyABWorkflow() {
   const state = abSelectedState();
   if (!state || !abAllowedActions(state).includes("apply")) return;
-  if (!byId("ab-ack-review").checked || !byId("ab-ack-disruption").checked || !byId("ab-ack-exclusive").checked) {
-    abNotice("All three apply acknowledgments are required.", true);
-    return;
-  }
+  if (!requireABWorkflowAcknowledgments("ab-ack", "apply")) return;
   byId("ab-apply").disabled = true;
   let outcome = null;
   try {
@@ -1062,10 +1068,7 @@ async function measureABWorkflow() {
 async function restoreABWorkflow() {
   const state = abSelectedState();
   if (!state || !abAllowedActions(state).includes("restore")) return;
-  if (!byId("ab-restore-review").checked || !byId("ab-restore-disruption").checked || !byId("ab-restore-exclusive").checked) {
-    abNotice("All three restore acknowledgments are required.", true);
-    return;
-  }
+  if (!requireABWorkflowAcknowledgments("ab-restore", "restore")) return;
   byId("ab-restore").disabled = true;
   let outcome = null;
   try {

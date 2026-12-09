@@ -1,3 +1,4 @@
+---
 services:
   llama-catalog-proxy:
     image: llama-catalog-proxy:local
