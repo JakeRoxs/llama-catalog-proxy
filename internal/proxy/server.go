@@ -175,11 +175,26 @@ type handlerDependencies struct {
 }
 
 func New(cfg config.Config, logger *slog.Logger, diagnostics *diagnostics.Service, modelDiagnostics *modeldiagnostics.Service, provenance *provenance.Service, timing *timing.Observer) (http.Handler, error) {
+	return newHandlerGeneration(cfg, logger, diagnostics, modelDiagnostics, provenance, timing, false)
+}
+
+// newReloaded builds the handler for a configuration reload. The replacement
+// generation's ComfyUI coordinator does not re-arm the one-shot initial-prompt
+// path: work admitted by the previous generation may still be running, so
+// prompts from unknown state require full external reconciliation first.
+// Package-private on purpose: the reload-versus-startup distinction is only
+// meaningful inside this package, and an exported constructor invites misuse
+// by callers that do not know which generation they are building.
+func newReloaded(cfg config.Config, logger *slog.Logger, diagnostics *diagnostics.Service, modelDiagnostics *modeldiagnostics.Service, provenance *provenance.Service, timing *timing.Observer) (http.Handler, error) {
+	return newHandlerGeneration(cfg, logger, diagnostics, modelDiagnostics, provenance, timing, true)
+}
+
+func newHandlerGeneration(cfg config.Config, logger *slog.Logger, diagnostics *diagnostics.Service, modelDiagnostics *modeldiagnostics.Service, provenance *provenance.Service, timing *timing.Observer, reloaded bool) (http.Handler, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, fmt.Errorf("validate configuration: %w", err)
 	}
 	client := &http.Client{}
-	dependencies, err := buildHandlerDependencies(cfg, logger, client)
+	dependencies, err := buildHandlerDependencies(cfg, logger, client, reloaded)
 	if err != nil {
 		return nil, err
 	}
@@ -187,7 +202,7 @@ func New(cfg config.Config, logger *slog.Logger, diagnostics *diagnostics.Servic
 	return h, nil
 }
 
-func buildHandlerDependencies(cfg config.Config, logger *slog.Logger, client *http.Client) (handlerDependencies, error) {
+func buildHandlerDependencies(cfg config.Config, logger *slog.Logger, client *http.Client, reloaded bool) (handlerDependencies, error) {
 	// Health and catalog operations apply their own context budgets below. A
 	// client-wide timeout would accidentally cap the longer of those budgets.
 	var comfyJobs *comfyUIJobTracker
@@ -233,7 +248,11 @@ func buildHandlerDependencies(cfg config.Config, logger *slog.Logger, client *ht
 			headers.Set("Authorization", "Bearer "+target.APIKey)
 			headers.Set(apiKeyHeader, target.APIKey)
 		}
-		coordinator := newComfyUICoordinator(func(ctx context.Context) (ComfyUIReleaseResult, error) {
+		newCoordinator := newComfyUICoordinator
+		if reloaded {
+			newCoordinator = newReloadedComfyUICoordinator
+		}
+		coordinator := newCoordinator(func(ctx context.Context) (ComfyUIReleaseResult, error) {
 			return VerifyComfyUIRelease(ctx, target.URL, headers, cfg.Peer.ComfyUILease, releaseClient)
 		})
 		if len(cfg.Peer.ComfyUILease.AdmissionBackends) == 1 {

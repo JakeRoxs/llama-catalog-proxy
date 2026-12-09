@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -12,7 +13,13 @@ import (
 	"github.com/JakeRoxs/llama-catalog-proxy/internal/config"
 )
 
-func TestLlamaSwapUIAndControlPassThroughModelRoutesUseLease(t *testing.T) {
+// TestReadOnlyUIRoutesPassThroughProcessControlsUseLease verifies that the
+// read-only llama-swap UI data routes pass through without touching lease
+// state, exact non-GPU controls (inflight cancel, peer refresh, docs MCP)
+// pass through without lease transitions, and process/routing controls
+// (unload, pause, resume, active profile) forward only after a verified
+// release with a competing reservation visible at the backend.
+func TestReadOnlyUIRoutesPassThroughProcessControlsUseLease(t *testing.T) {
 	var backendCalls, verifications atomic.Int32
 	coordinator := newComfyUICoordinator(func(context.Context) (ComfyUIReleaseResult, error) {
 		verifications.Add(1)
@@ -28,34 +35,297 @@ func TestLlamaSwapUIAndControlPassThroughModelRoutesUseLease(t *testing.T) {
 	}
 	h.backendAdmission = admit
 
-	for _, test := range []struct {
-		path string
-		want int
-	}{
-		{"/", http.StatusFound},
-		{"/ui/", http.StatusOK},
-		{"/ui/assets/app.js", http.StatusOK},
-		{"/api/version", http.StatusOK},
-		{"/api/profiles", http.StatusNotFound},
-	} {
+	// Known read-only UI data routes pass through untouched. GET /health is
+	// served locally by the proxy itself and never reaches the backend.
+	// Upstream wildcards /logs/stream/{logMonitorID...} and
+	// /api/models/unload/{model...} accept slash-containing IDs.
+	readOnly := []string{
+		"/", "/ui/", "/ui/assets/app.js", "/api/version", "/api/profiles",
+		"/favicon.ico",
+		"/v1/models", "/models", "/running", "/wol-health", "/metrics",
+		"/logs", "/logs/stream", "/logs/stream/model-1",
+		"/logs/stream/group/monitor-1",
+		"/api/events", "/api/events/logs",
+		"/api/metrics/activity", "/api/metrics/stats",
+		"/api/performance", "/api/hardware", "/api/tailcat", "/api/peers",
+		"/api/captures/capture-1",
+	}
+	for _, path := range readOnly {
 		w := httptest.NewRecorder()
-		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, test.path, nil))
-		if w.Code != test.want {
-			t.Errorf("GET %s status=%d want=%d body=%q", test.path, w.Code, test.want, w.Body.String())
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+		if w.Code != http.StatusOK {
+			t.Errorf("GET %s status=%d want=200 body=%q", path, w.Code, w.Body.String())
 		}
 	}
-	if backendCalls.Load() != 5 || verifications.Load() != 0 || coordinator.snapshot().State != "unknown" {
-		t.Fatalf("read-only UI touched lease state: backend=%d verify=%d state=%+v", backendCalls.Load(), verifications.Load(), coordinator.snapshot())
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/health", nil))
+	if w.Code != http.StatusOK {
+		t.Errorf("GET /health status=%d want=200 body=%q", w.Code, w.Body.String())
 	}
-	management := httptest.NewRecorder()
-	h.ServeHTTP(management, httptest.NewRequest(http.MethodPost, "/api/models/unload", nil))
-	if management.Code != http.StatusNoContent || backendCalls.Load() != 6 || verifications.Load() != 0 {
-		t.Fatalf("management request was unnecessarily lease-gated: status=%d backend=%d verify=%d", management.Code, backendCalls.Load(), verifications.Load())
+	if backendCalls.Load() != int32(len(readOnly)) || verifications.Load() != 0 ||
+		coordinator.snapshot().State != "unknown" {
+		t.Fatalf("read-only UI touched lease state: backend=%d verify=%d state=%+v",
+			backendCalls.Load(), verifications.Load(), coordinator.snapshot())
 	}
-	model := httptest.NewRecorder()
-	h.ServeHTTP(model, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil))
-	if model.Code != http.StatusNoContent || backendCalls.Load() != 7 || verifications.Load() != 1 {
-		t.Fatalf("model request did not hand off through the lease: status=%d backend=%d verify=%d", model.Code, backendCalls.Load(), verifications.Load())
+
+	// Exact non-GPU controls pass through without lease transitions.
+	for _, path := range []string{"/api/inflight/job-1/cancel", "/api/peers/peer-1/refresh", "/api/mcp"} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, path, nil))
+		if w.Code != http.StatusOK {
+			t.Errorf("POST %s status=%d want=200 body=%q", path, w.Code, w.Body.String())
+		}
+	}
+	if verifications.Load() != 0 || coordinator.snapshot().State != "unknown" {
+		t.Fatalf("non-GPU control touched lease state: verify=%d state=%+v", verifications.Load(), coordinator.snapshot())
+	}
+	beforeDenials := backendCalls.Load()
+
+	// Process controls forward only with a released lease and one competing
+	// reservation visible at the backend (asserted in the fake). Wildcard
+	// model IDs and the audio.cpp page path are lease-gated, never
+	// pass-through.
+	controls := [][2]string{
+		{http.MethodGet, "/unload"},
+		{http.MethodPost, "/api/models/unload"},
+		{http.MethodPost, "/api/models/unload/test-model"},
+		{http.MethodPost, "/api/models/unload/group/test-model"},
+		{http.MethodPost, "/api/models/pause"},
+		{http.MethodPost, "/api/models/resume"},
+		{http.MethodPut, "/api/profiles/active"},
+		{http.MethodGet, "/audiocpp"},
+		{http.MethodGet, "/audiocpp/"},
+		{http.MethodPost, "/audiocpp/api/health"},
+	}
+	for _, control := range controls {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(control[0], control[1], nil))
+		if w.Code != http.StatusNoContent {
+			t.Fatalf("%s %s status=%d want=204 body=%q", control[0], control[1], w.Code, w.Body.String())
+		}
+	}
+	if verifications.Load() != 1 {
+		t.Fatalf("process controls did not drive exactly one verified reconciliation: verify=%d", verifications.Load())
+	}
+
+	// Wrong methods, wrong path shapes, and unknown routes fail closed.
+	denied := [][2]string{
+		{http.MethodGet, "/api/mcp"},
+		{http.MethodPost, "/api/inflight/job-1"},
+		{http.MethodPost, "/api/peers/peer-1/refresh/extra"},
+		{http.MethodGet, "/api/models/unload/test-model"},
+		{http.MethodPost, "/api/models/unload/"},
+		{http.MethodGet, "/api/unknown"},
+		{http.MethodPost, "/api/unknown"},
+	}
+	for _, route := range denied {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(route[0], route[1], nil))
+		if w.Code != http.StatusServiceUnavailable {
+			t.Errorf("%s %s status=%d want=503 body=%q", route[0], route[1], w.Code, w.Body.String())
+		}
+	}
+	if backendCalls.Load() != beforeDenials+int32(len(controls)) {
+		t.Fatalf("denied route reached the backend: calls=%d", backendCalls.Load())
+	}
+}
+
+// TestNonGPUControlsDoNotWaitBehindDrain verifies that in-flight cancellation,
+// peer refresh, and the docs MCP endpoint are admitted while a ComfyUI lease
+// is active with an outstanding submission: they never initiate GPU work, so
+// they must not queue behind a release/drain they could be needed to unblock.
+func TestNonGPUControlsDoNotWaitBehindDrain(t *testing.T) {
+	var verifications atomic.Int32
+	coordinator := newComfyUICoordinator(func(context.Context) (ComfyUIReleaseResult, error) {
+		verifications.Add(1)
+		return confirmedCoordinatorEvidence(), nil
+	})
+	if _, err := coordinator.reconcileInitial(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	leaseID, finishSubmission, err := coordinator.admitPrompt()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := coordinator.activate(leaseID); err != nil {
+		t.Fatal(err)
+	}
+	admit, err := newComfyUIDomainAdmission(coordinator, []string{"default"}, "default", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := coordinator.snapshot()
+	for _, route := range [][2]string{
+		{http.MethodPost, "/api/inflight/job-1/cancel"},
+		{http.MethodPost, "/api/peers/peer-1/refresh"},
+		{http.MethodPost, "/api/mcp"},
+	} {
+		done, allowed := admit(httptest.NewRequest(route[0], route[1], nil), "default")
+		if !allowed || done != nil {
+			t.Fatalf("%s %s was lease-gated: allowed=%v done=%v", route[0], route[1], allowed, done != nil)
+		}
+	}
+	after := coordinator.snapshot()
+	if after != before || verifications.Load() != 1 {
+		t.Fatalf("non-GPU control changed lease state: before=%+v after=%+v verify=%d", before, after, verifications.Load())
+	}
+	finishSubmission()
+}
+
+// TestProcessControlReleasesActiveComfyUIBeforeForwarding drives a process
+// control (POST /api/models/pause) while ComfyUI holds an active lease and
+// asserts forwarding happens only after the verified release and competing
+// reservation.
+func TestProcessControlReleasesActiveComfyUIBeforeForwarding(t *testing.T) {
+	var verifications atomic.Int32
+	coordinator := newComfyUICoordinator(func(context.Context) (ComfyUIReleaseResult, error) {
+		verifications.Add(1)
+		return confirmedCoordinatorEvidence(), nil
+	})
+	if _, err := coordinator.reconcileInitial(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	leaseID, finishSubmission, err := coordinator.admitPrompt()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := coordinator.activate(leaseID); err != nil {
+		t.Fatal(err)
+	}
+	finishSubmission()
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if state := coordinator.snapshot(); state.State != "released" || state.Competing != 1 {
+			t.Errorf("control forwarded without released lease and competing reservation: %+v", state)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer backend.Close()
+	h := newHandler(t, baseConfig(backend.URL)).(*Handler)
+	admit, err := newComfyUIDomainAdmission(coordinator, []string{"default"}, "default", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.backendAdmission = admit
+
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/models/pause", nil))
+	if w.Code != http.StatusNoContent || verifications.Load() != 2 {
+		t.Fatalf("pause handoff: status=%d verify=%d", w.Code, verifications.Load())
+	}
+	if state := coordinator.snapshot(); state.State != "released" {
+		t.Fatalf("post-control state=%+v", state)
+	}
+}
+
+// TestAudioCppRoutesUseLeaseGatedDispatch drives the audio.cpp page path
+// (GET /audiocpp/ and POST /audiocpp/api/health) while ComfyUI holds an
+// active lease and asserts forwarding happens only after the verified release
+// and competing reservation: the audio.cpp routes can start the fixed
+// audiocpp_auto process, so they never pass through unleased.
+func TestAudioCppRoutesUseLeaseGatedDispatch(t *testing.T) {
+	var verifications atomic.Int32
+	coordinator := newComfyUICoordinator(func(context.Context) (ComfyUIReleaseResult, error) {
+		verifications.Add(1)
+		return confirmedCoordinatorEvidence(), nil
+	})
+	if _, err := coordinator.reconcileInitial(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	leaseID, finishSubmission, err := coordinator.admitPrompt()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := coordinator.activate(leaseID); err != nil {
+		t.Fatal(err)
+	}
+	finishSubmission()
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if state := coordinator.snapshot(); state.State != "released" || state.Competing != 1 {
+			t.Errorf("audio.cpp request forwarded without released lease and competing reservation: %+v", state)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer backend.Close()
+	h := newHandler(t, baseConfig(backend.URL)).(*Handler)
+	admit, err := newComfyUIDomainAdmission(coordinator, []string{"default"}, "default", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.backendAdmission = admit
+
+	for i, route := range [][2]string{
+		{http.MethodGet, "/audiocpp/"},
+		{http.MethodPost, "/audiocpp/api/health"},
+	} {
+		// The first request drives a verified release of the active lease;
+		// later requests forward on the already-released state without
+		// re-verifying.
+		wantVerifications := int32(1)
+		if i > 0 {
+			wantVerifications = 0
+		}
+		verifications.Store(0)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(route[0], route[1], nil))
+		if w.Code != http.StatusNoContent || verifications.Load() != wantVerifications {
+			t.Fatalf("%s %s handoff: status=%d verify=%d", route[0], route[1], w.Code, verifications.Load())
+		}
+		if state := coordinator.snapshot(); state.State != "released" {
+			t.Fatalf("post-audio.cpp state=%+v", state)
+		}
+	}
+	// Wildcard audio.cpp paths with slashes remain lease-gated, and wrong
+	// methods fail closed.
+	if _, allowed := admit(httptest.NewRequest(http.MethodGet, "/audiocpp/deep/nested/path", nil), "default"); !allowed {
+		t.Fatal("GET /audiocpp/deep/nested/path was not classified as model dispatch")
+	}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodPut, "/audiocpp/", nil))
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("PUT /audiocpp/ status=%d want=503", w.Code)
+	}
+}
+
+// TestUnclassifiedManagedRoutesFailClosed covers unknown GET and POST routes
+// and wrong-method/wrong-shape variants of known controls on a managed
+// backend: they are denied without reaching the backend or touching lease
+// state, while unmanaged backend IDs still pass through.
+func TestUnclassifiedManagedRoutesFailClosed(t *testing.T) {
+	var backendCalls, verifications atomic.Int32
+	coordinator := newComfyUICoordinator(func(context.Context) (ComfyUIReleaseResult, error) {
+		verifications.Add(1)
+		return confirmedCoordinatorEvidence(), nil
+	})
+	backend := newLlamaSwapUILeaseBackend(t, coordinator, &backendCalls)
+	defer backend.Close()
+	h := newHandler(t, baseConfig(backend.URL)).(*Handler)
+	admit, err := newComfyUIDomainAdmission(coordinator, []string{"default"}, "default", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.backendAdmission = admit
+
+	for _, test := range []struct{ method, path string }{
+		{http.MethodGet, "/api/unknown"},
+		{http.MethodPost, "/api/unknown"},
+		{http.MethodGet, "/api/mcp"},
+		{http.MethodPost, "/api/inflight/job-1"},
+		{http.MethodPost, "/api/peers/peer-1/refresh/extra"},
+		{http.MethodPost, "/api/models/pause/extra"},
+	} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(test.method, test.path, nil))
+		if w.Code != http.StatusServiceUnavailable {
+			t.Errorf("%s %s status=%d want=503 body=%q", test.method, test.path, w.Code, w.Body.String())
+		}
+	}
+	if backendCalls.Load() != 0 || verifications.Load() != 0 {
+		t.Fatalf("unclassified route reached the backend or lease state: backend=%d verify=%d", backendCalls.Load(), verifications.Load())
+	}
+	if done, allowed := admit(httptest.NewRequest(http.MethodGet, "/api/unknown", nil), "outside-domain"); !allowed || done != nil {
+		t.Fatal("unmanaged backend did not pass through an unclassified route")
 	}
 }
 
@@ -63,25 +333,28 @@ func newLlamaSwapUILeaseBackend(t *testing.T, coordinator *comfyUICoordinator, c
 	t.Helper()
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
-		switch r.URL.Path {
-		case "/":
-			http.Redirect(w, r, "/ui/", http.StatusFound)
-		case "/ui/":
-			_, _ = w.Write([]byte("llama-swap-ui"))
-		case "/ui/assets/app.js":
-			_, _ = w.Write([]byte("app"))
-		case "/api/version":
-			_, _ = w.Write([]byte(`{"version":"test"}`))
-		case "/api/models/unload":
-			w.WriteHeader(http.StatusNoContent)
-		case "/v1/chat/completions":
+		if r.URL.Path == "/v1/models" {
+			_, _ = w.Write([]byte(`{"data":[]}`))
+			return
+		}
+		leaseGated := r.URL.Path == "/api/models/unload" ||
+			r.URL.Path == "/api/models/pause" ||
+			r.URL.Path == "/api/models/resume" ||
+			r.URL.Path == "/unload" ||
+			r.URL.Path == "/api/profiles/active" ||
+			r.URL.Path == "/v1/chat/completions" ||
+			strings.HasPrefix(r.URL.Path, "/api/models/unload/") ||
+			strings.HasPrefix(r.URL.Path, "/audiocpp")
+		if leaseGated {
 			if state := coordinator.snapshot(); state.State != "released" || state.Competing != 1 {
-				t.Errorf("model dispatch forwarded without released lease: %+v", state)
+				t.Errorf("lease-gated request %s %s forwarded without released lease: %+v", r.Method, r.URL.Path, state)
 			}
 			w.WriteHeader(http.StatusNoContent)
-		default:
-			http.NotFound(w, r)
+			return
 		}
+		// Read-only data routes and non-GPU controls pass through;
+		// denials are asserted via the backend call count.
+		w.WriteHeader(http.StatusOK)
 	}))
 }
 

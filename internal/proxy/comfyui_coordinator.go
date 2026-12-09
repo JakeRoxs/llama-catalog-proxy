@@ -45,6 +45,21 @@ func newComfyUICoordinator(verify func(context.Context) (ComfyUIReleaseResult, e
 	}
 }
 
+// newReloadedComfyUICoordinator builds the coordinator for a handler generation
+// created by a configuration reload. The one-shot initial-prompt path is
+// deliberately not re-armed: a reload discards the previous generation's lease
+// and job state while work admitted before the reload may still be running, so
+// scheduler prompts from unknown state stay blocked until full external
+// reconciliation (queue, /free, VRAM evidence) returns the coordinator to
+// released. initialReconcile stays armed so the first request still drives
+// that verification instead of assuming a prior operation succeeded.
+func newReloadedComfyUICoordinator(verify func(context.Context) (ComfyUIReleaseResult, error)) *comfyUICoordinator {
+	return &comfyUICoordinator{
+		status: comfyUICoordinatorStatus{State: "unknown"}, changed: make(chan struct{}),
+		verify: verify, initialReconcile: true,
+	}
+}
+
 func (c *comfyUICoordinator) snapshot() comfyUICoordinatorStatus {
 	c.mu.Lock()
 	defer c.mu.Unlock()

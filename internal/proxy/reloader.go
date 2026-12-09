@@ -684,7 +684,7 @@ func (r *Reloader) buildReloadHandler(cfg config.Config) (peerCert, managementCe
 	// The legacy timing prototype argument is accepted for signature
 	// compatibility but is ignored: per-request observers are created in
 	// ServeHTTP only when request_observation is enabled.
-	handler, err = New(cfg, r.logger, diagnosticsService, modelDiagnosticsService, provenanceService, nil)
+	handler, err = newReloaded(cfg, r.logger, diagnosticsService, modelDiagnosticsService, provenanceService, nil)
 	if err != nil {
 		return
 	}

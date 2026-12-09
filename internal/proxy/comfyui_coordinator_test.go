@@ -530,3 +530,78 @@ func assertFailedReleaseBehavior(t *testing.T, coordinator *comfyUICoordinator, 
 		t.Fatal("failed release admitted competing work")
 	}
 }
+
+// TestReloadedCoordinatorRefusesUnknownPromptUntilReconciled proves the
+// first-generation-vs-reload distinction: the first-generation constructor
+// arms the one-shot initial scheduler-start prompt, while a reload-created
+// coordinator refuses prompt admission from unknown until full external
+// reconciliation returns it to released.
+func TestReloadedCoordinatorRefusesUnknownPromptUntilReconciled(t *testing.T) {
+	first := newComfyUICoordinator(func(context.Context) (ComfyUIReleaseResult, error) {
+		t.Fatal("initial prompt path must not require verification")
+		return ComfyUIReleaseResult{}, nil
+	})
+	if _, _, _, err := first.admitSchedulerPrompt(true); err != nil {
+		t.Fatalf("first-generation initial prompt blocked: %v", err)
+	}
+	if state := first.snapshot(); state.State != "acquiring" {
+		t.Fatalf("first-generation state=%s, want acquiring", state.State)
+	}
+
+	var calls atomic.Int32
+	reloaded := newReloadedComfyUICoordinator(func(context.Context) (ComfyUIReleaseResult, error) {
+		calls.Add(1)
+		return confirmedCoordinatorEvidence(), nil
+	})
+	assertUnknownConstruction(t, reloaded, &calls)
+	if _, _, _, err := reloaded.admitSchedulerPrompt(true); !errors.Is(err, errComfyUIAdmissionBlocked) {
+		t.Fatalf("reloaded coordinator admitted prompt from unknown: %v", err)
+	}
+	if _, _, _, err := reloaded.admitSchedulerPrompt(false); !errors.Is(err, errComfyUIAdmissionBlocked) {
+		t.Fatalf("reloaded coordinator admitted non-initial prompt from unknown: %v", err)
+	}
+
+	reconcileOnce(t, reloaded)
+	if calls.Load() != 1 {
+		t.Fatalf("reconciliation verifier calls=%d, want 1", calls.Load())
+	}
+	if _, _, _, err := reloaded.admitSchedulerPrompt(true); err != nil {
+		t.Fatalf("post-reconciliation prompt blocked: %v", err)
+	}
+	// The admitted prompt holds the lease; a second prompt must be blocked
+	// until it releases, mirroring first-generation behavior.
+	if _, _, _, err := reloaded.admitSchedulerPrompt(true); !errors.Is(err, errComfyUIAdmissionBlocked) {
+		t.Fatalf("post-reconciliation second prompt admitted: %v", err)
+	}
+}
+
+// TestReloadedCoordinatorIgnoresStartupReadyProbe pins that a reload-created
+// coordinator never substitutes the read-only scheduler startup probe for
+// external release verification, even when the probe reports ready: prompt
+// admission requires queue, /free, and VRAM evidence from the verifier.
+func TestReloadedCoordinatorIgnoresStartupReadyProbe(t *testing.T) {
+	var releases, probes int
+	c := newReloadedComfyUICoordinator(func(context.Context) (ComfyUIReleaseResult, error) {
+		releases++
+		return confirmedCoordinatorEvidence(), nil
+	})
+	c.startupReady = func(context.Context) bool {
+		probes++
+		return true
+	}
+	if _, _, _, err := c.admitSchedulerPrompt(true); !errors.Is(err, errComfyUIAdmissionBlocked) {
+		t.Fatalf("startup-ready shortcut admitted prompt from unknown: %v", err)
+	}
+	if _, err := c.reconcileInitial(context.Background(), true); err != nil {
+		t.Fatalf("initial reconciliation failed: %v", err)
+	}
+	if probes != 0 || releases != 1 {
+		t.Fatalf("reloaded reconciliation: startup probes=%d verifier calls=%d, want 0/1", probes, releases)
+	}
+	if c.snapshot().State != "released" {
+		t.Fatalf("state=%s after external verification, want released", c.snapshot().State)
+	}
+	if _, _, _, err := c.admitSchedulerPrompt(true); err != nil {
+		t.Fatalf("post-verification prompt blocked: %v", err)
+	}
+}
