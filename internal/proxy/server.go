@@ -205,70 +205,20 @@ func newHandlerGeneration(cfg config.Config, logger *slog.Logger, diagnostics *d
 func buildHandlerDependencies(cfg config.Config, logger *slog.Logger, client *http.Client, reloaded bool) (handlerDependencies, error) {
 	// Health and catalog operations apply their own context budgets below. A
 	// client-wide timeout would accidentally cap the longer of those budgets.
-	var comfyJobs *comfyUIJobTracker
-	if cfg.ComfyUIWaitTimeout > 0 {
-		if backendID, exists := cfg.PathRoutes[comfyUIPathPrefix]; exists {
-			comfyJobs = newComfyUIJobTracker(cfg.Backends[backendID], client)
-		}
-	}
+	comfyJobs := buildComfyUIJobTracker(cfg, client)
 	backends, routes, proxies, backendEndpoints, err := buildBackendRoutes(cfg, logger, comfyJobs)
 	if err != nil {
 		return handlerDependencies{}, err
 	}
 	pathRoutes := buildPathRoutes(cfg.PathRoutes)
 	catalogService := catalog.New(backends, client, cfg.ModelsCacheTTL, cfg.HealthTimeout, cfg.CatalogTimeout, logger)
-	var resultReadProxy *httputil.ReverseProxy
-	var resultReadProbe func(context.Context) error
-	if cfg.Peer != nil && cfg.Peer.ComfyUIResultRead != nil {
-		resultReadProxy, err = newComfyUIResultReadProxy(cfg.Peer.ComfyUIResultRead, logger)
-		if err != nil {
-			return handlerDependencies{}, err
-		}
-		resultReadProbe, err = newComfyUIResultReadProbe(cfg.Peer.ComfyUIResultRead)
-		if err != nil {
-			return handlerDependencies{}, err
-		}
+	resultReadProxy, resultReadProbe, err := buildComfyUIResultReadDeps(cfg, logger)
+	if err != nil {
+		return handlerDependencies{}, err
 	}
-	var backendAdmission func(*http.Request, string) (func(), bool)
-	var backendAdmissionStatus func() comfyUICoordinatorStatus
-	if cfg.Peer != nil && cfg.Peer.ComfyUILease != nil && len(cfg.Peer.ComfyUILease.AdmissionBackends) > 0 {
-		releaseClient := &http.Client{
-			Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true},
-			Timeout:   5 * time.Second,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		}
-		target := cfg.Peer.ComfyUIResultRead
-		headers := make(http.Header, len(target.Headers)+2)
-		for name, value := range target.Headers {
-			headers.Set(name, value)
-		}
-		if target.APIKey != "" && headers.Get("Authorization") == "" && headers.Get(apiKeyHeader) == "" {
-			headers.Set("Authorization", "Bearer "+target.APIKey)
-			headers.Set(apiKeyHeader, target.APIKey)
-		}
-		newCoordinator := newComfyUICoordinator
-		if reloaded {
-			newCoordinator = newReloadedComfyUICoordinator
-		}
-		coordinator := newCoordinator(func(ctx context.Context) (ComfyUIReleaseResult, error) {
-			return VerifyComfyUIRelease(ctx, target.URL, headers, cfg.Peer.ComfyUILease, releaseClient)
-		})
-		if len(cfg.Peer.ComfyUILease.AdmissionBackends) == 1 {
-			backend := cfg.Backends[cfg.PathRoutes[comfyUIPathPrefix]]
-			coordinator.startupReady, err = newComfyUISchedulerStartupProbe(backend, target.URL, headers, cfg.Peer.ComfyUILease, releaseClient)
-			if err != nil {
-				return handlerDependencies{}, err
-			}
-		}
-		backendAdmissionStatus = coordinator.snapshot
-		backendAdmission, err = newComfyUIDomainAdmission(coordinator,
-			cfg.Peer.ComfyUILease.AdmissionBackends, cfg.PathRoutes[comfyUIPathPrefix],
-			cfg.Peer.ComfyUILease.ReleaseTimeoutDuration())
-		if err != nil {
-			return handlerDependencies{}, err
-		}
+	backendAdmission, backendAdmissionStatus, err := buildBackendAdmission(cfg, reloaded)
+	if err != nil {
+		return handlerDependencies{}, err
 	}
 	return handlerDependencies{
 		catalog: catalogService, proxies: proxies, modelRoutes: routes, pathRoutes: pathRoutes,
@@ -277,6 +227,86 @@ func buildHandlerDependencies(cfg config.Config, logger *slog.Logger, client *ht
 		backendAdmission:       backendAdmission,
 		backendAdmissionStatus: backendAdmissionStatus,
 	}, nil
+}
+
+// buildComfyUIJobTracker constructs the optional job tracker that drains
+// inference routing while outstanding ComfyUI jobs finish. It returns nil when
+// no wait timeout is configured or the /comfyui path route is absent.
+func buildComfyUIJobTracker(cfg config.Config, client *http.Client) *comfyUIJobTracker {
+	if cfg.ComfyUIWaitTimeout <= 0 {
+		return nil
+	}
+	backendID, exists := cfg.PathRoutes[comfyUIPathPrefix]
+	if !exists {
+		return nil
+	}
+	return newComfyUIJobTracker(cfg.Backends[backendID], client)
+}
+
+// buildComfyUIResultReadDeps constructs the optional peer result-read proxy
+// and scheduler probe. It returns nils when the peer result-read target is
+// not configured.
+func buildComfyUIResultReadDeps(cfg config.Config, logger *slog.Logger) (*httputil.ReverseProxy, func(context.Context) error, error) {
+	if cfg.Peer == nil || cfg.Peer.ComfyUIResultRead == nil {
+		return nil, nil, nil
+	}
+	resultReadProxy, err := newComfyUIResultReadProxy(cfg.Peer.ComfyUIResultRead, logger)
+	if err != nil {
+		return nil, nil, err
+	}
+	resultReadProbe, err := newComfyUIResultReadProbe(cfg.Peer.ComfyUIResultRead)
+	if err != nil {
+		return nil, nil, err
+	}
+	return resultReadProxy, resultReadProbe, nil
+}
+
+// buildBackendAdmission constructs the optional backend admission gate and
+// coordinator status function. The reloaded flag selects the reload-aware
+// coordinator constructor so a replacement generation does not re-arm the
+// one-shot initial-prompt startup path.
+func buildBackendAdmission(cfg config.Config, reloaded bool) (func(*http.Request, string) (func(), bool), func() comfyUICoordinatorStatus, error) {
+	if cfg.Peer == nil || cfg.Peer.ComfyUILease == nil || len(cfg.Peer.ComfyUILease.AdmissionBackends) == 0 {
+		return nil, nil, nil
+	}
+	releaseClient := &http.Client{
+		Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true},
+		Timeout:   5 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	target := cfg.Peer.ComfyUIResultRead
+	headers := make(http.Header, len(target.Headers)+2)
+	for name, value := range target.Headers {
+		headers.Set(name, value)
+	}
+	if target.APIKey != "" && headers.Get("Authorization") == "" && headers.Get(apiKeyHeader) == "" {
+		headers.Set("Authorization", "Bearer "+target.APIKey)
+		headers.Set(apiKeyHeader, target.APIKey)
+	}
+	newCoordinator := newComfyUICoordinator
+	if reloaded {
+		newCoordinator = newReloadedComfyUICoordinator
+	}
+	coordinator := newCoordinator(func(ctx context.Context) (ComfyUIReleaseResult, error) {
+		return VerifyComfyUIRelease(ctx, target.URL, headers, cfg.Peer.ComfyUILease, releaseClient)
+	})
+	if len(cfg.Peer.ComfyUILease.AdmissionBackends) == 1 {
+		backend := cfg.Backends[cfg.PathRoutes[comfyUIPathPrefix]]
+		startupReady, err := newComfyUISchedulerStartupProbe(backend, target.URL, headers, cfg.Peer.ComfyUILease, releaseClient)
+		if err != nil {
+			return nil, nil, err
+		}
+		coordinator.startupReady = startupReady
+	}
+	admission, err := newComfyUIDomainAdmission(coordinator,
+		cfg.Peer.ComfyUILease.AdmissionBackends, cfg.PathRoutes[comfyUIPathPrefix],
+		cfg.Peer.ComfyUILease.ReleaseTimeoutDuration())
+	if err != nil {
+		return nil, nil, err
+	}
+	return admission, coordinator.snapshot, nil
 }
 
 func buildBackendRoutes(cfg config.Config, logger *slog.Logger, comfyJobs *comfyUIJobTracker) ([]catalog.Backend, []route, map[string]*httputil.ReverseProxy, map[string]string, error) {

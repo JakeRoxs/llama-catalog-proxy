@@ -27,16 +27,25 @@ func TestReadOnlyUIRoutesPassThroughProcessControlsUseLease(t *testing.T) {
 	})
 	backend := newLlamaSwapUILeaseBackend(t, coordinator, &backendCalls)
 	defer backend.Close()
-	cfg := baseConfig(backend.URL)
-	h := newHandler(t, cfg).(*Handler)
+	h := newHandler(t, baseConfig(backend.URL)).(*Handler)
 	admit, err := newComfyUIDomainAdmission(coordinator, []string{"default"}, "default", time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
 	h.backendAdmission = admit
 
-	// Known read-only UI data routes pass through untouched. GET /health is
-	// served locally by the proxy itself and never reaches the backend.
+	assertReadOnlyUIRoutesPassThrough(t, h, &backendCalls, &verifications, coordinator)
+	assertNonGPUControlsPassThrough(t, h, &verifications, coordinator)
+	beforeDenials := backendCalls.Load()
+	controlCount := assertProcessControlsRequireVerifiedRelease(t, h, &verifications)
+	assertDeniedRoutesFailClosed(t, h, &backendCalls, beforeDenials, controlCount)
+}
+
+// assertReadOnlyUIRoutesPassThrough drives the known read-only UI data routes
+// and GET /health (served locally by the proxy, never reaching the backend),
+// asserting each passes through and the lease state stays untouched.
+func assertReadOnlyUIRoutesPassThrough(t *testing.T, h *Handler, backendCalls, verifications *atomic.Int32, coordinator *comfyUICoordinator) {
+	t.Helper()
 	// Upstream wildcards /logs/stream/{logMonitorID...} and
 	// /api/models/unload/{model...} accept slash-containing IDs.
 	readOnly := []string{
@@ -67,8 +76,13 @@ func TestReadOnlyUIRoutesPassThroughProcessControlsUseLease(t *testing.T) {
 		t.Fatalf("read-only UI touched lease state: backend=%d verify=%d state=%+v",
 			backendCalls.Load(), verifications.Load(), coordinator.snapshot())
 	}
+}
 
-	// Exact non-GPU controls pass through without lease transitions.
+// assertNonGPUControlsPassThrough drives the exact non-GPU controls
+// (inflight cancel, peer refresh, docs MCP) and asserts they pass through
+// without lease transitions.
+func assertNonGPUControlsPassThrough(t *testing.T, h *Handler, verifications *atomic.Int32, coordinator *comfyUICoordinator) {
+	t.Helper()
 	for _, path := range []string{"/api/inflight/job-1/cancel", "/api/peers/peer-1/refresh", "/api/mcp"} {
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, path, nil))
@@ -79,12 +93,15 @@ func TestReadOnlyUIRoutesPassThroughProcessControlsUseLease(t *testing.T) {
 	if verifications.Load() != 0 || coordinator.snapshot().State != "unknown" {
 		t.Fatalf("non-GPU control touched lease state: verify=%d state=%+v", verifications.Load(), coordinator.snapshot())
 	}
-	beforeDenials := backendCalls.Load()
+}
 
-	// Process controls forward only with a released lease and one competing
-	// reservation visible at the backend (asserted in the fake). Wildcard
-	// model IDs and the audio.cpp page path are lease-gated, never
-	// pass-through.
+// assertProcessControlsRequireVerifiedRelease drives process/routing controls
+// (unload, pause, resume, active profile) and the audio.cpp page path, which
+// forward only with a released lease and one competing reservation visible at
+// the backend (asserted in the fake). Wildcard model IDs remain lease-gated,
+// never pass-through. It returns the number of forwarded controls.
+func assertProcessControlsRequireVerifiedRelease(t *testing.T, h *Handler, verifications *atomic.Int32) int {
+	t.Helper()
 	controls := [][2]string{
 		{http.MethodGet, "/unload"},
 		{http.MethodPost, "/api/models/unload"},
@@ -107,8 +124,15 @@ func TestReadOnlyUIRoutesPassThroughProcessControlsUseLease(t *testing.T) {
 	if verifications.Load() != 1 {
 		t.Fatalf("process controls did not drive exactly one verified reconciliation: verify=%d", verifications.Load())
 	}
+	return len(controls)
+}
 
-	// Wrong methods, wrong path shapes, and unknown routes fail closed.
+// assertDeniedRoutesFailClosed drives wrong methods, wrong path shapes, and
+// unknown routes, asserting each fails closed with 503 without reaching the
+// backend beyond the calls already counted in beforeDenials; forwardedControls
+// is the count of lease-gated controls that legitimately reached the backend.
+func assertDeniedRoutesFailClosed(t *testing.T, h *Handler, backendCalls *atomic.Int32, beforeDenials int32, forwardedControls int) {
+	t.Helper()
 	denied := [][2]string{
 		{http.MethodGet, "/api/mcp"},
 		{http.MethodPost, "/api/inflight/job-1"},
@@ -125,7 +149,7 @@ func TestReadOnlyUIRoutesPassThroughProcessControlsUseLease(t *testing.T) {
 			t.Errorf("%s %s status=%d want=503 body=%q", route[0], route[1], w.Code, w.Body.String())
 		}
 	}
-	if backendCalls.Load() != beforeDenials+int32(len(controls)) {
+	if backendCalls.Load() != beforeDenials+int32(forwardedControls) {
 		t.Fatalf("denied route reached the backend: calls=%d", backendCalls.Load())
 	}
 }
@@ -218,13 +242,23 @@ func TestProcessControlReleasesActiveComfyUIBeforeForwarding(t *testing.T) {
 	}
 }
 
-// TestAudioCppRoutesUseLeaseGatedDispatch drives the audio.cpp page path
-// (GET /audiocpp/ and POST /audiocpp/api/health) while ComfyUI holds an
-// active lease and asserts forwarding happens only after the verified release
-// and competing reservation: the audio.cpp routes can start the fixed
-// audiocpp_auto process, so they never pass through unleased.
-func TestAudioCppRoutesUseLeaseGatedDispatch(t *testing.T) {
-	var verifications atomic.Int32
+// audioCppLeaseFixture holds the coordinator, verification counter, backend,
+// handler and admission callback for the audio.cpp lease-gated dispatch test.
+type audioCppLeaseFixture struct {
+	coordinator   *comfyUICoordinator
+	verifications *atomic.Int32
+	backend       *httptest.Server
+	h             *Handler
+	admit         func(*http.Request, string) (func(), bool)
+}
+
+// newAudioCppLeaseFixture builds a coordinator whose verifier confirms, drives
+// an active ComfyUI lease through reconciliation, prompt admission, activation
+// and drain, then wires the fake backend (which requires a released lease with
+// one competing reservation visible) and the handler's domain admission.
+func newAudioCppLeaseFixture(t *testing.T) *audioCppLeaseFixture {
+	t.Helper()
+	verifications := &atomic.Int32{}
 	coordinator := newComfyUICoordinator(func(context.Context) (ComfyUIReleaseResult, error) {
 		verifications.Add(1)
 		return confirmedCoordinatorEvidence(), nil
@@ -247,45 +281,65 @@ func TestAudioCppRoutesUseLeaseGatedDispatch(t *testing.T) {
 		}
 		w.WriteHeader(http.StatusNoContent)
 	}))
-	defer backend.Close()
 	h := newHandler(t, baseConfig(backend.URL)).(*Handler)
 	admit, err := newComfyUIDomainAdmission(coordinator, []string{"default"}, "default", time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
 	h.backendAdmission = admit
-
-	for i, route := range [][2]string{
-		{http.MethodGet, "/audiocpp/"},
-		{http.MethodPost, "/audiocpp/api/health"},
-	} {
-		// The first request drives a verified release of the active lease;
-		// later requests forward on the already-released state without
-		// re-verifying.
-		wantVerifications := int32(1)
-		if i > 0 {
-			wantVerifications = 0
-		}
-		verifications.Store(0)
-		w := httptest.NewRecorder()
-		h.ServeHTTP(w, httptest.NewRequest(route[0], route[1], nil))
-		if w.Code != http.StatusNoContent || verifications.Load() != wantVerifications {
-			t.Fatalf("%s %s handoff: status=%d verify=%d", route[0], route[1], w.Code, verifications.Load())
-		}
-		if state := coordinator.snapshot(); state.State != "released" {
-			t.Fatalf("post-audio.cpp state=%+v", state)
-		}
+	return &audioCppLeaseFixture{
+		coordinator:   coordinator,
+		verifications: verifications,
+		backend:       backend,
+		h:             h,
+		admit:         admit,
 	}
-	// Wildcard audio.cpp paths with slashes remain lease-gated, and wrong
-	// methods fail closed.
-	if _, allowed := admit(httptest.NewRequest(http.MethodGet, "/audiocpp/deep/nested/path", nil), "default"); !allowed {
+}
+
+// assertAudioCppRouteForwardsAfterVerifiedRelease drives one audio.cpp route
+// and asserts the 204 handoff with the expected verification count, then
+// confirms the lease remains released afterwards.
+func assertAudioCppRouteForwardsAfterVerifiedRelease(t *testing.T, f *audioCppLeaseFixture, method, path string, wantVerifications int32) {
+	t.Helper()
+	f.verifications.Store(0)
+	w := httptest.NewRecorder()
+	f.h.ServeHTTP(w, httptest.NewRequest(method, path, nil))
+	if w.Code != http.StatusNoContent || f.verifications.Load() != wantVerifications {
+		t.Fatalf("%s %s handoff: status=%d verify=%d", method, path, w.Code, f.verifications.Load())
+	}
+	if state := f.coordinator.snapshot(); state.State != "released" {
+		t.Fatalf("post-audio.cpp state=%+v", state)
+	}
+}
+
+// assertAudioCppDenialsFailClosed verifies wildcard audio.cpp paths with
+// slashes remain lease-gated model dispatch and wrong methods fail closed.
+func assertAudioCppDenialsFailClosed(t *testing.T, f *audioCppLeaseFixture) {
+	t.Helper()
+	if _, allowed := f.admit(httptest.NewRequest(http.MethodGet, "/audiocpp/deep/nested/path", nil), "default"); !allowed {
 		t.Fatal("GET /audiocpp/deep/nested/path was not classified as model dispatch")
 	}
 	w := httptest.NewRecorder()
-	h.ServeHTTP(w, httptest.NewRequest(http.MethodPut, "/audiocpp/", nil))
+	f.h.ServeHTTP(w, httptest.NewRequest(http.MethodPut, "/audiocpp/", nil))
 	if w.Code != http.StatusServiceUnavailable {
 		t.Fatalf("PUT /audiocpp/ status=%d want=503", w.Code)
 	}
+}
+
+// TestAudioCppRoutesUseLeaseGatedDispatch drives the audio.cpp page path
+// (GET /audiocpp/ and POST /audiocpp/api/health) while ComfyUI holds an
+// active lease and asserts forwarding happens only after the verified release
+// and competing reservation: the audio.cpp routes can start the fixed
+// audiocpp_auto process, so they never pass through unleased.
+func TestAudioCppRoutesUseLeaseGatedDispatch(t *testing.T) {
+	f := newAudioCppLeaseFixture(t)
+	defer f.backend.Close()
+
+	// The first request drives a verified release of the active lease.
+	assertAudioCppRouteForwardsAfterVerifiedRelease(t, f, http.MethodGet, "/audiocpp/", 1)
+	// Later requests forward on the already-released state without re-verifying.
+	assertAudioCppRouteForwardsAfterVerifiedRelease(t, f, http.MethodPost, "/audiocpp/api/health", 0)
+	assertAudioCppDenialsFailClosed(t, f)
 }
 
 // TestUnclassifiedManagedRoutesFailClosed covers unknown GET and POST routes
