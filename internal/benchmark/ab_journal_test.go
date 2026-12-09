@@ -46,40 +46,26 @@ func abBaseSnapshot(workflowID string, sequence int, phase ABPhase) ABJournalSna
 // may only be carried within the same workflow, never across workflows sharing
 // a comparison ID. Keep this mirror independent so journal lifecycle fixtures
 // can validate the production carry-forward contract.
+func carryString[T ~string](next *T, previous T) {
+	if *next == "" {
+		*next = previous
+	}
+}
+
 func abCarry(previous, next ABJournalSnapshot) ABJournalSnapshot {
-	if next.TargetID == "" {
-		next.TargetID = previous.TargetID
-	}
-	if next.ModelID == "" {
-		next.ModelID = previous.ModelID
-	}
-	if next.ComparisonID == "" {
-		next.ComparisonID = previous.ComparisonID
-	}
-	if next.ProposalID == "" {
-		next.ProposalID = previous.ProposalID
-	}
-	if next.Revision == "" {
-		next.Revision = previous.Revision
-	}
-	if next.BackupID == "" {
-		next.BackupID = previous.BackupID
-	}
-	if next.BaselineRunID == "" {
-		next.BaselineRunID = previous.BaselineRunID
-	}
-	if next.CandidateRunID == "" {
-		next.CandidateRunID = previous.CandidateRunID
-	}
+	carryString(&next.TargetID, previous.TargetID)
+	carryString(&next.ModelID, previous.ModelID)
+	carryString(&next.ComparisonID, previous.ComparisonID)
+	carryString(&next.ProposalID, previous.ProposalID)
+	carryString(&next.Revision, previous.Revision)
+	carryString(&next.BackupID, previous.BackupID)
+	carryString(&next.BaselineRunID, previous.BaselineRunID)
+	carryString(&next.CandidateRunID, previous.CandidateRunID)
 	if next.VariantDiff == nil {
 		next.VariantDiff = previous.VariantDiff
 	}
-	if next.RestoreOutcome == "" {
-		next.RestoreOutcome = previous.RestoreOutcome
-	}
-	if next.Activation == "" {
-		next.Activation = previous.Activation
-	}
+	carryString(&next.RestoreOutcome, previous.RestoreOutcome)
+	carryString(&next.Activation, previous.Activation)
 	if next.OperatorConfirmedAt == nil {
 		next.OperatorConfirmedAt = previous.OperatorConfirmedAt
 	}
@@ -181,25 +167,8 @@ func abVerifyVariantWorkflow(t *testing.T, journal *ABJournal, lifecycle []ABJou
 	}
 }
 
-func TestABJournalRoundTripPersistsFullLifecycle(t *testing.T) {
-	dir := t.TempDir()
-	journal, err := NewABJournal(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	workflowID, err := NewABWorkflowID()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !abwIDPattern.MatchString(workflowID) {
-		t.Fatalf("workflow ID %q does not match pattern", workflowID)
-	}
-	lifecycle := abFullLifecycle(workflowID)
-	abRecordLifecycle(t, journal, workflowID, lifecycle)
-	state, err := journal.Read(workflowID)
-	if err != nil {
-		t.Fatal(err)
-	}
+func assertABJournalFullLifecycle(t *testing.T, state ABJournalState, workflowID string) {
+	t.Helper()
 	if state.Review != ABReviewOK {
 		t.Fatalf("review = %q, want ok", state.Review)
 	}
@@ -221,6 +190,31 @@ func TestABJournalRoundTripPersistsFullLifecycle(t *testing.T) {
 	if state.Snapshot.OperatorConfirmedAt == nil || state.Snapshot.OperatorConfirmedAt.IsZero() {
 		t.Fatal("operator confirmation lost in round trip")
 	}
+	if state.WorkflowID != workflowID {
+		t.Fatalf("workflow ID = %q, want %q", state.WorkflowID, workflowID)
+	}
+}
+
+func TestABJournalRoundTripPersistsFullLifecycle(t *testing.T) {
+	dir := t.TempDir()
+	journal, err := NewABJournal(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workflowID, err := NewABWorkflowID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !abwIDPattern.MatchString(workflowID) {
+		t.Fatalf("workflow ID %q does not match pattern", workflowID)
+	}
+	lifecycle := abFullLifecycle(workflowID)
+	abRecordLifecycle(t, journal, workflowID, lifecycle)
+	state, err := journal.Read(workflowID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertABJournalFullLifecycle(t, state, workflowID)
 
 	states, err := journal.List()
 	if err != nil {
@@ -229,9 +223,7 @@ func TestABJournalRoundTripPersistsFullLifecycle(t *testing.T) {
 	if len(states) != 1 {
 		t.Fatalf("List returned %d workflows, want 1", len(states))
 	}
-	if states[0].WorkflowID != workflowID {
-		t.Fatalf("List workflow ID = %q, want %q", states[0].WorkflowID, workflowID)
-	}
+	assertABJournalFullLifecycle(t, states[0], workflowID)
 }
 
 func TestABJournalBindingPersistsAcrossReopen(t *testing.T) {
@@ -548,60 +540,61 @@ func TestABJournalCrashGapOpenIntent(t *testing.T) {
 }
 
 func TestABJournalCrashGapMissingAndCorrupt(t *testing.T) {
-	// Missing intermediate sequence.
-	t.Run("gap", func(t *testing.T) {
-		dir := t.TempDir()
-		journal, _ := NewABJournal(dir)
-		workflowID, _ := NewABWorkflowID()
-		lifecycle := abFullLifecycle(workflowID)
-		_ = journal.Create(lifecycle[0])
-		_ = journal.Append(workflowID, 1, lifecycle[1])
-		_ = journal.Append(workflowID, 2, lifecycle[2])
-		_ = journal.Append(workflowID, 3, lifecycle[3])
-		// Remove sequence 2 to simulate a lost snapshot.
-		missing := filepath.Join(dir, ABJournalDirName, workflowID+"-000002.json")
-		if err := os.Remove(missing); err != nil {
-			t.Fatal(err)
-		}
-		state, err := journal.Read(workflowID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if state.Review != ABReviewGap {
-			t.Fatalf("review = %q, want gap", state.Review)
-		}
-		if state.Phase != ABPhaseNeedsReview || state.Outcome != ABOutcomeUnknown {
-			t.Fatalf("phase/outcome = %q/%q, want needs_review/unknown", state.Phase, state.Outcome)
-		}
-		// Append is blocked until review.
-		if err := journal.Append(workflowID, 3, lifecycle[4]); err == nil {
-			t.Fatal("append over a gap succeeded; want review required")
-		}
-	})
+	t.Run("gap", testABJournalGap)
+	t.Run("corrupt", testABJournalCorruptSnapshot)
+}
 
-	// Corrupt snapshot file.
-	t.Run("corrupt", func(t *testing.T) {
-		dir := t.TempDir()
-		journal, _ := NewABJournal(dir)
-		workflowID, _ := NewABWorkflowID()
-		lifecycle := abFullLifecycle(workflowID)
-		_ = journal.Create(lifecycle[0])
-		_ = journal.Append(workflowID, 1, lifecycle[1])
-		corruptPath := filepath.Join(dir, ABJournalDirName, workflowID+"-000002.json")
-		if err := os.WriteFile(corruptPath, []byte("{not json"), 0600); err != nil {
-			t.Fatal(err)
-		}
-		state, err := journal.Read(workflowID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if state.Review != ABReviewCorrupt {
-			t.Fatalf("review = %q, want corrupt", state.Review)
-		}
-		if state.Phase != ABPhaseNeedsReview || state.Outcome != ABOutcomeUnknown {
-			t.Fatalf("phase/outcome = %q/%q, want needs_review/unknown", state.Phase, state.Outcome)
-		}
-	})
+func testABJournalGap(t *testing.T) {
+	dir := t.TempDir()
+	journal, _ := NewABJournal(dir)
+	workflowID, _ := NewABWorkflowID()
+	lifecycle := abFullLifecycle(workflowID)
+	_ = journal.Create(lifecycle[0])
+	_ = journal.Append(workflowID, 1, lifecycle[1])
+	_ = journal.Append(workflowID, 2, lifecycle[2])
+	_ = journal.Append(workflowID, 3, lifecycle[3])
+
+	missing := filepath.Join(dir, ABJournalDirName, workflowID+"-000002.json")
+	if err := os.Remove(missing); err != nil {
+		t.Fatal(err)
+	}
+	state, err := journal.Read(workflowID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.Review != ABReviewGap {
+		t.Fatalf("review = %q, want gap", state.Review)
+	}
+	if state.Phase != ABPhaseNeedsReview || state.Outcome != ABOutcomeUnknown {
+		t.Fatalf("phase/outcome = %q/%q, want needs_review/unknown", state.Phase, state.Outcome)
+	}
+	if err := journal.Append(workflowID, 3, lifecycle[4]); err == nil {
+		t.Fatal("append over a gap succeeded; want review required")
+	}
+}
+
+func testABJournalCorruptSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	journal, _ := NewABJournal(dir)
+	workflowID, _ := NewABWorkflowID()
+	lifecycle := abFullLifecycle(workflowID)
+	_ = journal.Create(lifecycle[0])
+	_ = journal.Append(workflowID, 1, lifecycle[1])
+
+	corruptPath := filepath.Join(dir, ABJournalDirName, workflowID+"-000002.json")
+	if err := os.WriteFile(corruptPath, []byte("{not json"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	state, err := journal.Read(workflowID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.Review != ABReviewCorrupt {
+		t.Fatalf("review = %q, want corrupt", state.Review)
+	}
+	if state.Phase != ABPhaseNeedsReview || state.Outcome != ABOutcomeUnknown {
+		t.Fatalf("phase/outcome = %q/%q, want needs_review/unknown", state.Phase, state.Outcome)
+	}
 }
 
 func TestABJournalTwoVariantComparisonLinkage(t *testing.T) {

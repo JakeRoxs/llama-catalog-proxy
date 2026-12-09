@@ -1,6 +1,7 @@
 ---
 version: 2
 updates:
+  # Major Go updates remain separate for focused compatibility review.
   - package-ecosystem: gomod
     directory: /
     schedule:
@@ -13,13 +14,13 @@ updates:
         update-types:
           - minor
           - patch
-    # Major Go updates remain separate for focused compatibility review.
 
   - package-ecosystem: docker
     directory: /
     schedule:
       interval: weekly
 
+  # Action majors are grouped too; CI validates combined workflow updates.
   - package-ecosystem: github-actions
     directory: /
     schedule:
@@ -29,4 +30,3 @@ updates:
         applies-to: version-updates
         patterns:
           - "*"
-    # Action majors are grouped too; CI validates combined workflow updates.
