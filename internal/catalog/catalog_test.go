@@ -114,7 +114,7 @@ func TestRefreshBackendModelsHonorsCancellationWhileLocked(t *testing.T) {
 	}
 }
 
-func TestVisitCachedModelIDsCancellationAndSelection(t *testing.T) {
+func TestVisitCachedModelsCancellationAndSelection(t *testing.T) {
 	service := New([]Backend{{ID: "local"}, {ID: "other"}}, nil, time.Minute, time.Second, time.Second, testLogger())
 	var local, other *backendState
 	for _, bs := range service.backends {
@@ -127,13 +127,13 @@ func TestVisitCachedModelIDsCancellationAndSelection(t *testing.T) {
 	other.mu.Lock()
 	selectionCtx, selectionCancel := context.WithTimeout(context.Background(), time.Second)
 	defer selectionCancel()
-	err := service.VisitCachedModelIDs(selectionCtx, map[string]bool{"local": true},
+	err := service.VisitCachedModels(selectionCtx, map[string]bool{"local": true},
 		func(id string, _ time.Time) error {
 			if id != "local" {
 				t.Errorf("unexpected backend %q", id)
 			}
 			return nil
-		}, func(string, []string) error { return nil })
+		}, func(string, []string, *AdvertisedModelMetadata) error { return nil })
 	other.mu.Unlock()
 	if err != nil {
 		t.Fatal(err)
@@ -142,16 +142,16 @@ func TestVisitCachedModelIDsCancellationAndSelection(t *testing.T) {
 	local.mu.Lock()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
-	err = service.VisitCachedModelIDs(ctx, map[string]bool{"local": true},
+	err = service.VisitCachedModels(ctx, map[string]bool{"local": true},
 		func(string, time.Time) error { t.Error("called while locked"); return nil },
-		func(string, []string) error { return nil })
+		func(string, []string, *AdvertisedModelMetadata) error { return nil })
 	local.mu.Unlock()
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("lock wait error = %v", err)
 	}
 	sentinel := errors.New("stop")
-	err = service.VisitCachedModelIDs(context.Background(), map[string]bool{"local": true},
-		func(string, time.Time) error { return sentinel }, func(string, []string) error { return nil })
+	err = service.VisitCachedModels(context.Background(), map[string]bool{"local": true},
+		func(string, time.Time) error { return sentinel }, func(string, []string, *AdvertisedModelMetadata) error { return nil })
 	if !errors.Is(err, sentinel) || !local.mu.TryLock() {
 		t.Fatalf("callback error or lock leak: %v", err)
 	}
@@ -159,8 +159,8 @@ func TestVisitCachedModelIDsCancellationAndSelection(t *testing.T) {
 	local.mu.Unlock()
 	scanCtx, scanCancel := context.WithCancel(context.Background())
 	calls := 0
-	err = service.VisitCachedModelIDs(scanCtx, map[string]bool{"local": true},
-		func(string, time.Time) error { return nil }, func(string, []string) error {
+	err = service.VisitCachedModels(scanCtx, map[string]bool{"local": true},
+		func(string, time.Time) error { return nil }, func(string, []string, *AdvertisedModelMetadata) error {
 			calls++
 			scanCancel()
 			return nil
@@ -170,7 +170,7 @@ func TestVisitCachedModelIDsCancellationAndSelection(t *testing.T) {
 	}
 }
 
-func TestVisitCachedModelIDsReturnsCanonicalAliasesOnly(t *testing.T) {
+func TestVisitCachedModelsReturnsCanonicalAliasesOnly(t *testing.T) {
 	service := New([]Backend{{ID: "local"}}, nil, time.Minute, time.Second, time.Second, testLogger())
 	backend := service.backends[0]
 	backend.models = []map[string]any{
@@ -180,8 +180,8 @@ func TestVisitCachedModelIDsReturnsCanonicalAliasesOnly(t *testing.T) {
 	backend.fetchedAt = time.Now()
 	var visited []string
 	var aliases []string
-	err := service.VisitCachedModelIDs(context.Background(), map[string]bool{"local": true},
-		func(string, time.Time) error { return nil }, func(id string, modelAliases []string) error {
+	err := service.VisitCachedModels(context.Background(), map[string]bool{"local": true},
+		func(string, time.Time) error { return nil }, func(id string, modelAliases []string, _ *AdvertisedModelMetadata) error {
 			visited = append(visited, id)
 			aliases = append(aliases, modelAliases...)
 			return nil

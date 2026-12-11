@@ -13,6 +13,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/JakeRoxs/llama-catalog-proxy/internal/catalog"
 	"github.com/JakeRoxs/llama-catalog-proxy/internal/identity"
 	"github.com/JakeRoxs/llama-catalog-proxy/internal/provenance"
 )
@@ -45,13 +46,14 @@ type ModelIdentity struct {
 
 // Observation describes catalog membership, not verified weights or runtime state.
 type Observation struct {
-	Identity   ModelIdentity `json:"identity"`
-	Aliases    []string      `json:"aliases,omitempty"`
-	State      string        `json:"state"`
-	ObservedAt *time.Time    `json:"observed_at,omitempty"`
-	ExpiresAt  *time.Time    `json:"expires_at,omitempty"`
-	Freshness  string        `json:"freshness"`
-	Coverage   string        `json:"coverage"`
+	Identity   ModelIdentity                    `json:"identity"`
+	Aliases    []string                         `json:"aliases,omitempty"`
+	Metadata   *catalog.AdvertisedModelMetadata `json:"metadata,omitempty"`
+	State      string                           `json:"state"`
+	ObservedAt *time.Time                       `json:"observed_at,omitempty"`
+	ExpiresAt  *time.Time                       `json:"expires_at,omitempty"`
+	Freshness  string                           `json:"freshness"`
+	Coverage   string                           `json:"coverage"`
 }
 
 // BackendReadiness describes the result of a local backend health check.
@@ -273,6 +275,9 @@ func (r Report) validateObservations() error {
 		seen[observation.Identity] = struct{}{}
 		if err := r.validateAliases(observation.Aliases); err != nil {
 			return err
+		}
+		if observation.Metadata != nil && (observation.State != "supported" || !observation.Metadata.Valid()) {
+			return errors.New("invalid advertised model metadata")
 		}
 		if err := r.validateObservationEvidence(observation); err != nil {
 			return err

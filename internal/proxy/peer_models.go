@@ -57,11 +57,13 @@ func parsePeerPublicID(publicID string) (nodecontract.ModelIdentity, error) {
 }
 
 type peerCatalogModel struct {
-	ID           string                `json:"id"`
-	Object       string                `json:"object"`
-	OwnedBy      string                `json:"owned_by"`
-	Meta         map[string]any        `json:"meta,omitempty"`
-	CatalogProxy peerCatalogProvenance `json:"catalog_proxy"`
+	ID            string                `json:"id"`
+	Object        string                `json:"object"`
+	OwnedBy       string                `json:"owned_by"`
+	ContextLength int64                 `json:"context_length,omitempty"`
+	ContextWindow int64                 `json:"context_window,omitempty"`
+	Meta          map[string]any        `json:"meta,omitempty"`
+	CatalogProxy  peerCatalogProvenance `json:"catalog_proxy"`
 }
 
 type peerCatalogProvenance struct {
@@ -142,8 +144,24 @@ func peerCatalogModelFromObservation(obs nodecontract.Observation, routeInferenc
 			Coverage: obs.Coverage, ReceiptStatus: status,
 		},
 	}
-	if len(obs.Aliases) > 0 {
-		model.Meta = map[string]any{"llamaswap": map[string]any{"aliases": obs.Aliases}}
+	var llamaSwap *catalog.LlamaSwapModelMetadata
+	meta := make(map[string]any, 2)
+	if obs.Metadata != nil {
+		model.ContextLength = obs.Metadata.ContextLength
+		model.ContextWindow = obs.Metadata.ContextWindow
+		if obs.Metadata.NCtx > 0 {
+			meta["n_ctx"] = obs.Metadata.NCtx
+		}
+		llamaSwap = obs.Metadata.LlamaSwap
+	}
+	if llamaSwap != nil || len(obs.Aliases) > 0 {
+		meta["llamaswap"] = struct {
+			*catalog.LlamaSwapModelMetadata
+			Aliases []string `json:"aliases,omitempty"`
+		}{llamaSwap, obs.Aliases}
+	}
+	if len(meta) > 0 {
+		model.Meta = meta
 	}
 	return model
 }

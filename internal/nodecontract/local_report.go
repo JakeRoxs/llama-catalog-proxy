@@ -105,7 +105,7 @@ func (b *localReportBuilder) visitBackend(id string, at time.Time) error {
 
 // visitModel is the model visit callback. It dedupes model identities and
 // maintains the capped observation heap.
-func (b *localReportBuilder) visitModel(id string, aliases []string) error {
+func (b *localReportBuilder) visitModel(id string, aliases []string, metadata *catalog.AdvertisedModelMetadata) error {
 	if b.fetchedAt.IsZero() {
 		return nil
 	}
@@ -127,6 +127,7 @@ func (b *localReportBuilder) visitModel(id string, aliases []string) error {
 		ObservedAt: &observedAt,
 		ExpiresAt:  &expiresAt,
 		Aliases:    append([]string(nil), aliases...),
+		Metadata:   metadata,
 		Freshness:  b.freshness,
 		Coverage:   "unknown",
 	}
@@ -173,7 +174,7 @@ func (b *localReportBuilder) finalize() (Report, error) {
 // LocalReport projects explicitly selected backend caches without issuing
 // upstream requests. Callers must establish ownership of selected backends.
 func LocalReport(source Source, localBackends []string, caches []catalog.BackendModel, generatedAt time.Time, freshnessWindow time.Duration) (Report, error) {
-	return localReport(source, localBackends, generatedAt, freshnessWindow, func(selected map[string]bool, visitBackend func(string, time.Time) error, visitModel func(string, []string) error) error {
+	return localReport(source, localBackends, generatedAt, freshnessWindow, func(selected map[string]bool, visitBackend func(string, time.Time) error, visitModel func(string, []string, *catalog.AdvertisedModelMetadata) error) error {
 		for _, backend := range caches {
 			if !selected[backend.BackendID] {
 				continue
@@ -186,7 +187,7 @@ func LocalReport(source Source, localBackends []string, caches []catalog.Backend
 					continue
 				}
 				id, _ := model["id"].(string)
-				if err := visitModel(id, catalog.ModelAliases(model)); err != nil {
+				if err := visitModel(id, catalog.ModelAliases(model), catalog.ModelMetadata(model)); err != nil {
 					return err
 				}
 			}
@@ -201,12 +202,12 @@ func LocalReportFromCatalog(ctx context.Context, source Source, localBackends []
 	if service == nil {
 		return Report{}, errors.New("catalog service is required")
 	}
-	return localReport(source, localBackends, generatedAt, freshnessWindow, func(selected map[string]bool, backend func(string, time.Time) error, model func(string, []string) error) error {
-		return service.VisitCachedModelIDs(ctx, selected, backend, model)
+	return localReport(source, localBackends, generatedAt, freshnessWindow, func(selected map[string]bool, backend func(string, time.Time) error, model func(string, []string, *catalog.AdvertisedModelMetadata) error) error {
+		return service.VisitCachedModels(ctx, selected, backend, model)
 	})
 }
 
-func localReport(source Source, localBackends []string, generatedAt time.Time, freshnessWindow time.Duration, visit func(map[string]bool, func(string, time.Time) error, func(string, []string) error) error) (Report, error) {
+func localReport(source Source, localBackends []string, generatedAt time.Time, freshnessWindow time.Duration, visit func(map[string]bool, func(string, time.Time) error, func(string, []string, *catalog.AdvertisedModelMetadata) error) error) (Report, error) {
 	if generatedAt.IsZero() || freshnessWindow <= 0 || len(localBackends) > maxLocalBackends {
 		return Report{}, errors.New("invalid local report time, freshness window, or backend count")
 	}
