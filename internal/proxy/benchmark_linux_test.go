@@ -217,6 +217,28 @@ func TestBenchmarkCatalogDiscovery(t *testing.T) {
 	}
 }
 
+func TestBenchmarkExperimentPreviewDoesNotStartInference(t *testing.T) {
+	fixture := newBenchmarkAPIFixture(t)
+	profiles := fixture.request(http.MethodGet, benchmarkProfilesPath, "view", "", "https://proxy.test", "")
+	if profiles.Code != http.StatusOK ||
+		!strings.Contains(profiles.Body.String(), `"standard-default-v1"`) {
+		t.Fatalf("experiment profiles = %d %s", profiles.Code, profiles.Body.String())
+	}
+	body := `{"profile_id":"standard-default-v1","axes":[{"field":"top_p","values":["0.8","1"]}]}`
+	preview := fixture.request(http.MethodPost, benchmarkPreviewPath, "view", "view-csrf", "https://proxy.test", body)
+	if preview.Code != http.StatusOK {
+		t.Fatalf("experiment preview = %d %s", preview.Code, preview.Body.String())
+	}
+	for _, want := range []string{`"planned_runs":2`, `"total_planned_requests":14`, `"effective_configuration_state":"unknown_not_observed"`} {
+		if !strings.Contains(preview.Body.String(), want) {
+			t.Fatalf("preview missing %s: %s", want, preview.Body.String())
+		}
+	}
+	if fixture.calls.Load() != 0 {
+		t.Fatalf("experiment preview started backend inference: %d backend calls", fixture.calls.Load())
+	}
+}
+
 // TestBenchmarkLegacyBearerCannotAuthorize verifies the retired benchmark
 // bearer credential no longer authorizes anything: a request carrying a
 // well-formed Bearer token but no administrator session is rejected 401.
@@ -309,19 +331,29 @@ func assertFixedModeDecode(t *testing.T, decode func(string) (benchmark.RunOptio
 		cacheSequence.Retrieval != nil || cacheSequence.Repetitions != benchmark.CacheSequenceRepetitions {
 		t.Fatalf("cache-sequence mode = %+v, err=%v", cacheSequence, err)
 	}
+	vision, err := decode(`{"backend":"local","model":"m","allow_interference":true,"workload_mode":"vision","allow_unknown_vision_capability":true}`)
+	if err != nil || vision.WorkloadMode != benchmark.WorkloadVision ||
+		!vision.AllowUnknownVisionCapability || vision.Repetitions != 1 ||
+		vision.MaxOutput != benchmark.MaxVisionOutputTokens {
+		t.Fatalf("vision mode = %+v, err=%v", vision, err)
+	}
 }
 
 func assertRejectedWorkloadModes(t *testing.T, decode func(string) (benchmark.RunOptions, error)) {
 	t.Helper()
 	for name, body := range map[string]string{
-		"unknown mode":                          `{"backend":"local","model":"m","allow_interference":true,"workload_mode":"future"}`,
-		"missing retrieval fields":              `{"backend":"local","model":"m","allow_interference":true,"workload_mode":"retrieval"}`,
-		"retrieval fields in standard mode":     `{"backend":"local","model":"m","allow_interference":true,"prompt_target_tokens":4096}`,
-		"retrieval fields in generation mode":   `{"backend":"local","model":"m","allow_interference":true,"workload_mode":"generation","prompt_target_tokens":4096}`,
-		"stress missing acknowledgement":        `{"backend":"local","model":"m","allow_interference":true,"workload_mode":"stress"}`,
-		"stress acknowledgement outside stress": `{"backend":"local","model":"m","allow_interference":true,"allow_stress_workload":true}`,
-		"stress repetitions differ":             `{"backend":"local","model":"m","allow_interference":true,"workload_mode":"stress","allow_stress_workload":true,"repetitions":3}`,
-		"cache-sequence repetitions differ":     `{"backend":"local","model":"m","allow_interference":true,"workload_mode":"cache-sequence","repetitions":1}`,
+		"unknown mode":                                      `{"backend":"local","model":"m","allow_interference":true,"workload_mode":"future"}`,
+		"missing retrieval fields":                          `{"backend":"local","model":"m","allow_interference":true,"workload_mode":"retrieval"}`,
+		"retrieval fields in standard mode":                 `{"backend":"local","model":"m","allow_interference":true,"prompt_target_tokens":4096}`,
+		"retrieval fields in generation mode":               `{"backend":"local","model":"m","allow_interference":true,"workload_mode":"generation","prompt_target_tokens":4096}`,
+		"stress missing acknowledgement":                    `{"backend":"local","model":"m","allow_interference":true,"workload_mode":"stress"}`,
+		"stress acknowledgement outside stress":             `{"backend":"local","model":"m","allow_interference":true,"allow_stress_workload":true}`,
+		"stress repetitions differ":                         `{"backend":"local","model":"m","allow_interference":true,"workload_mode":"stress","allow_stress_workload":true,"repetitions":3}`,
+		"cache-sequence repetitions differ":                 `{"backend":"local","model":"m","allow_interference":true,"workload_mode":"cache-sequence","repetitions":1}`,
+		"vision missing unknown-capability acknowledgement": `{"backend":"local","model":"m","allow_interference":true,"workload_mode":"vision"}`,
+		"vision streaming":                                  `{"backend":"local","model":"m","allow_interference":true,"workload_mode":"vision","allow_unknown_vision_capability":true,"streaming":true}`,
+		"vision repetitions overridden":                     `{"backend":"local","model":"m","allow_interference":true,"workload_mode":"vision","allow_unknown_vision_capability":true,"repetitions":2}`,
+		"vision output cap exceeds bound":                   `{"backend":"local","model":"m","allow_interference":true,"workload_mode":"vision","allow_unknown_vision_capability":true,"max_output_tokens":33}`,
 	} {
 		if _, err := decode(body); err == nil {
 			t.Errorf("%s was accepted", name)

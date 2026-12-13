@@ -256,6 +256,9 @@ function displayRun(record) {
   content.replaceChildren();
   paragraph(content, `Status: ${record.status} · ${record.requested.backend} / ${record.requested.model}`);
   paragraph(content, `Requested mode: ${record.requested.workload_mode == null ? "unknown" : String(record.requested.workload_mode)}`);
+  if (record.requested.tool_choice) {
+    paragraph(content, `Requested tool_choice for tool_round_trip: ${String(record.requested.tool_choice)} (request intent; server-side behavior is not independently verified).`);
+  }
   if (Array.isArray(record.requested_workloads)) {
     paragraph(content, `Requested workloads: ${record.requested_workloads.map((item) => item.name).join(", ") || "none"}`);
   }
@@ -266,6 +269,7 @@ function displayRun(record) {
   heading(content, "Workload results");
   renderWorkloadResults(content, workloads, record);
   if (workloads.length === 0) paragraph(content, "No workload evidence was recorded.");
+  renderInputMediaEvidence(content, workloads);
   heading(content, "Sample evidence");
   paragraph(content, "Elapsed time is measured by the benchmark client around each request sequence. Missing proxy observations are unknown.");
   renderSampleEvidence(content, workloads);
@@ -289,6 +293,30 @@ function renderWorkloadResults(content, workloads, record) {
     cell(row, samples.filter((s) => s.correctness === "failed").length);
     cell(row, samples.filter((s) => s.correctness === "not_evaluated").length);
     cell(row, samples.filter((s) => s.status !== "completed").length);
+    body.appendChild(row);
+  }
+}
+
+// Vision workloads persist bounded fixture media measurements only. The
+// benchmark client records no image-token count and no vision backend
+// identity, so those two columns are always "not reported" rather than zero
+// or inferred from catalog metadata.
+function renderInputMediaEvidence(content, workloads) {
+  const measured = workloads.filter((workload) => workload && workload.input_media);
+  if (measured.length === 0) return;
+  heading(content, "Input media evidence");
+  paragraph(content, "Encoding, dimensions, and PNG file bytes come from the benchmark fixture before base64 transport encoding. The vision backend and image-token count are not reported by the benchmark client and remain unknown.");
+  const body = table(content, ["Workload", "Encoding", "Width", "Height", "PNG bytes", "Image tokens", "Vision backend"]);
+  for (const workload of measured) {
+    const media = workload.input_media;
+    const row = document.createElement("tr");
+    cell(row, workload.name);
+    cell(row, formatText(media.encoding));
+    cell(row, formatInt(media.width));
+    cell(row, formatInt(media.height));
+    cell(row, formatInt(media.encoded_bytes));
+    cell(row, "not reported");
+    cell(row, "not reported");
     body.appendChild(row);
   }
 }
@@ -342,6 +370,10 @@ function formatMetric(value) {
 
 function formatInt(value) {
   return typeof value === "number" && Number.isFinite(value) && Number.isInteger(value) ? String(value) : "unknown";
+}
+
+function formatText(value) {
+  return typeof value === "string" && value.trim() !== "" ? value : "unknown";
 }
 
 function derivedRate(tokens, milliseconds) {
@@ -881,16 +913,37 @@ byId("refresh-catalog").addEventListener("click", async () => {
   if (ok) message("Cached catalog refreshed. Discovery is not readiness; nothing was started.");
 });
 
-function updateRetrievalControlsVisibility() {
+// Fixed workload modes pin their own bounds; the server enforces the same
+// bounds, so the pin exists to keep the form honest rather than to protect
+// against a malformed request.
+const VISION_REPETITIONS = 1;
+const VISION_MAX_OUTPUT_TOKENS = 32;
+const STREAMING_MAX_OUTPUT_TOKENS = 128;
+const DEFAULT_MAX_OUTPUT_TOKENS = 64;
+
+// True only while vision mode has pinned max output. Leaving the mode restores
+// the editable range without clobbering a value the operator chose
+// independently of the pin.
+let maxOutputPinnedByVision = false;
+let maxOutputBeforeVision = null;
+let streamingBeforeVision = false;
+
+function updateModeControlsVisibility() {
   const mode = byId("workload-mode").value;
   const retrieval = mode === "retrieval";
   const stress = mode === "stress";
   const cacheSequence = mode === "cache-sequence";
+  const vision = mode === "vision";
+  byId("tool-choice-control").hidden = mode !== "standard";
   byId("retrieval-controls").hidden = !retrieval;
   byId("stress-controls").hidden = !stress;
+  byId("vision-controls").hidden = !vision;
   byId("stress-acknowledgement").checked = false;
+  byId("vision-acknowledgement").checked = false;
   const repetitions = byId("repetitions");
   const note = byId("repetitions-note");
+  const maxOutput = byId("max-output");
+  const streaming = byId("streaming");
   if (stress) {
     repetitions.value = "16";
     repetitions.max = "16";
@@ -901,15 +954,40 @@ function updateRetrievalControlsVisibility() {
     repetitions.max = "3";
     repetitions.disabled = true;
     note.textContent = "Fixed at 3 serial requests.";
+  } else if (vision) {
+    repetitions.value = String(VISION_REPETITIONS);
+    repetitions.max = String(VISION_REPETITIONS);
+    repetitions.disabled = true;
+    if (!maxOutputPinnedByVision) {
+      maxOutputBeforeVision = maxOutput.value;
+      streamingBeforeVision = streaming.checked;
+    }
+    maxOutput.value = String(VISION_MAX_OUTPUT_TOKENS);
+    maxOutput.max = String(VISION_MAX_OUTPUT_TOKENS);
+    maxOutput.disabled = true;
+    // Streaming is unsupported in vision mode, so the opt-in is pinned off.
+    streaming.checked = false;
+    streaming.disabled = true;
+    maxOutputPinnedByVision = true;
+    note.textContent = `Fixed at 1 request with a ${VISION_MAX_OUTPUT_TOKENS}-token output limit. Streaming is not available.`;
   } else {
     repetitions.max = "3";
     repetitions.disabled = false;
     if (Number(repetitions.value) > 3) repetitions.value = "1";
+    maxOutput.max = String(STREAMING_MAX_OUTPUT_TOKENS);
+    maxOutput.disabled = false;
+    if (maxOutputPinnedByVision) {
+      maxOutput.value = maxOutputBeforeVision || String(DEFAULT_MAX_OUTPUT_TOKENS);
+      streaming.checked = streamingBeforeVision;
+      maxOutputPinnedByVision = false;
+      maxOutputBeforeVision = null;
+    }
+    streaming.disabled = false;
     note.textContent = "";
   }
 }
-byId("workload-mode").addEventListener("change", updateRetrievalControlsVisibility);
-updateRetrievalControlsVisibility();
+byId("workload-mode").addEventListener("change", updateModeControlsVisibility);
+updateModeControlsVisibility();
 
 async function loadSession() {
   const response = await fetch("/admin/api/v1/session", {
@@ -1135,6 +1213,11 @@ byId("run-form").addEventListener("submit", async (event) => {
     if (mode === "stress" && !byId("stress-acknowledgement").checked) {
       throw new Error("Stress mode requires the separate 16-request acknowledgement.");
     }
+    // The proxy exposes no reliable runtime vision-capability signal, so the
+    // operator must acknowledge the unknown explicitly before the run starts.
+    if (mode === "vision" && !byId("vision-acknowledgement").checked) {
+      throw new Error("Vision mode requires acknowledgement that vision capability is unknown.");
+    }
     const body = buildRunRequestPayload(backendID, modelID, mode);
     const job = await adminBenchmarkRequest("/jobs", body);
     if (generation !== authGeneration) return;
@@ -1150,8 +1233,11 @@ byId("run-form").addEventListener("submit", async (event) => {
 });
 
 // buildRunRequestPayload assembles the job-start body from the form controls.
-// Retrieval controls are attached only in retrieval mode.
+// Retrieval controls are attached only in retrieval mode. The unknown-capability
+// acknowledgement is carried only in vision mode; the server rejects it
+// anywhere else, so other modes report it false. Vision mode never streams.
 function buildRunRequestPayload(backendID, modelID, mode) {
+  const vision = mode === "vision";
   const body = {
     backend: backendID, model: modelID,
     repetitions: Number(byId("repetitions").value), max_output_tokens: Number(byId("max-output").value),
@@ -1159,9 +1245,13 @@ function buildRunRequestPayload(backendID, modelID, mode) {
     time_budget_seconds: Number(byId("time-budget").value), token_budget: Number(byId("token-budget").value),
     cache_state: byId("cache-state").value, workload_mode: mode, allow_interference: true,
     allow_stress_workload: mode === "stress" && byId("stress-acknowledgement").checked,
-    streaming: byId("streaming").checked,
+    allow_unknown_vision_capability: vision && byId("vision-acknowledgement").checked,
+    streaming: vision ? false : byId("streaming").checked,
   };
   if (mode === "retrieval") applyRetrievalSettings(body);
+  if (mode === "standard" && byId("tool-choice").value) {
+    body.tool_choice = byId("tool-choice").value;
+  }
   return body;
 }
 

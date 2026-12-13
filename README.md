@@ -169,6 +169,27 @@ Prompt token size is a character-derived estimate, not an exact tokenizer
 count. The benchmark sends live inference and retains the existing request,
 duration, and output-token bounds.
 
+### Benchmark CLI standard mode
+
+Standard mode is the default and the only mode with a `tool_round_trip`
+workload. The optional `--tool-choice` flag sets the `tool_choice` field on
+that workload's request body. Valid values are `auto`, `required`, and `none`.
+Omitted or empty preserves the server default with no override in the request.
+
+`--tool-choice` is request intent only. The supported diagnostics API does not
+verify that the backend honored the declared tool choice; server-side tool
+behavior remains unknown.
+
+For standard-mode comparisons, baseline and candidate runs must use identical
+`tool_choice` settings; a mismatch is rejected before comparison proceeds.
+
+```sh
+llama-catalog-proxy-benchmark run \
+  --backend local --model example-model \
+  --allow-active-inference-interference \
+  --tool-choice required
+```
+
 ### Benchmark CLI generation
 
 The separate generation workload uses a fixed, versioned technical-writing

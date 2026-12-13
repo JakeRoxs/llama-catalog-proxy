@@ -140,14 +140,31 @@ func Compare(baseline, candidate RunRecord) (ComparisonReport, error) {
 		!retrievalSettingsEqual(baseline.Requested.Retrieval, candidate.Requested.Retrieval) {
 		return ComparisonReport{}, errors.New("runs use different retrieval settings")
 	}
+	if baselineMode == WorkloadStandard && baseline.Requested.ToolChoice != candidate.Requested.ToolChoice {
+		return ComparisonReport{}, errors.New("runs use different tool_choice settings")
+	}
+	if baseline.Requested.TokenBudget != candidate.Requested.TokenBudget {
+		return ComparisonReport{}, errors.New("runs use different output-token reservation budgets")
+	}
+	if workload, sample, request, differs := effectiveRequestBudgetMismatch(baseline, candidate); differs {
+		return ComparisonReport{}, fmt.Errorf(
+			"effective output-token budget differs at workload %q sample %d request %d",
+			workload, sample, request,
+		)
+	}
 	if (baselineMode == WorkloadRetrieval || baselineMode == WorkloadGeneration ||
-		baselineMode == WorkloadStress || baselineMode == WorkloadCacheSequence) &&
+		baselineMode == WorkloadStress || baselineMode == WorkloadCacheSequence ||
+		baselineMode == WorkloadVision) &&
 		!controlledRequestSettingsEqual(baseline.Requested, candidate.Requested) {
 		return ComparisonReport{}, errors.New("controlled workload runs use different request settings or cache evidence")
 	}
 	specs := baseline.Requested.workloadSpecs()
 	confounders := compareConfounders(baseline, candidate)
 	confounders = append(confounders, skipCoverageConfounders(specs, baseline, candidate)...)
+	interpretation := "Performance metrics are descriptive; correctness is reported separately. Aggregate backend metrics and shared GPU samples are contextual, not attributed to this run. A higher acceptance percentage alone is not evidence of faster performance."
+	if baselineMode == WorkloadVision {
+		interpretation += " Vision capability and image-token counts are unknown/not reported; this comparison does not establish vision-backend identity or image-token processing behavior."
+	}
 	report := ComparisonReport{
 		SchemaVersion:  SchemaVersion,
 		WorkloadMode:   baselineMode,
@@ -162,7 +179,7 @@ func Compare(baseline, candidate RunRecord) (ComparisonReport, error) {
 			CandidateAfter:          contextMetrics(candidate.ModelAfter),
 			PerRoundAcceptanceState: "unsupported: available diagnostics expose aggregate draft counters, not per-round records",
 		},
-		Interpretation: "Performance metrics are descriptive; correctness is reported separately. Aggregate backend metrics and shared GPU samples are contextual, not attributed to this run. A higher acceptance percentage alone is not evidence of faster performance.",
+		Interpretation: interpretation,
 	}
 
 	for i, expected := range specs {
@@ -184,6 +201,36 @@ func Compare(baseline, candidate RunRecord) (ComparisonReport, error) {
 		report.Workloads = append(report.Workloads, comparison)
 	}
 	return report, nil
+}
+
+func effectiveRequestBudgetMismatch(a, b RunRecord) (string, int, int, bool) {
+	candidateWorkloads := make(map[string]WorkloadResult, len(b.Workloads))
+	for _, workload := range b.Workloads {
+		candidateWorkloads[workload.Name] = workload
+	}
+	for _, left := range a.Workloads {
+		right, ok := candidateWorkloads[left.Name]
+		if !ok {
+			continue
+		}
+		candidateSamples := make(map[int]SampleResult, len(right.Samples))
+		for _, sample := range right.Samples {
+			candidateSamples[sample.Iteration] = sample
+		}
+		for _, leftSample := range left.Samples {
+			rightSample, ok := candidateSamples[leftSample.Iteration]
+			if !ok {
+				continue
+			}
+			limit := min(len(leftSample.Requests), len(rightSample.Requests))
+			for i := 0; i < limit; i++ {
+				if leftSample.Requests[i].MaxTokens != rightSample.Requests[i].MaxTokens {
+					return left.Name, leftSample.Iteration, i + 1, true
+				}
+			}
+		}
+	}
+	return "", 0, 0, false
 }
 
 // workloadCoverage reports one run's coverage of a positional workload slot.
@@ -423,9 +470,12 @@ func controlledRequestSettingsEqual(a, b RequestedConfiguration) bool {
 	return a.Temperature == b.Temperature &&
 		a.TopP == b.TopP &&
 		a.MaxOutput == b.MaxOutput &&
+		a.TokenBudget == b.TokenBudget &&
 		a.Reasoning == b.Reasoning &&
 		a.CacheState == b.CacheState &&
-		a.CacheEvidence == b.CacheEvidence
+		a.CacheEvidence == b.CacheEvidence &&
+		a.VisionUnknownAcknowledged == b.VisionUnknownAcknowledged &&
+		a.ToolChoice == b.ToolChoice
 }
 
 func compareConfounders(a, b RunRecord) []string {
@@ -447,6 +497,12 @@ func compareConfounders(a, b RunRecord) []string {
 	}
 	if a.Requested.MaxOutput != b.Requested.MaxOutput {
 		out = append(out, "maximum output token budgets differ")
+	}
+	if a.Requested.TokenBudget != b.Requested.TokenBudget {
+		out = append(out, "output-token reservation budgets differ")
+	}
+	if a.Requested.ToolChoice != b.Requested.ToolChoice {
+		out = append(out, "tool_choice settings differ")
 	}
 	if a.Requested.Reasoning != b.Requested.Reasoning {
 		out = append(out, "reasoning effort differs")

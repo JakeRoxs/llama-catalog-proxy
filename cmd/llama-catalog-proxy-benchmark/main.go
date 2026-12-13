@@ -46,22 +46,24 @@ func runCommand(args []string) error {
 }
 
 type runCommandOptions struct {
-	endpoint          string
-	backend           string
-	model             string
-	repetitions       int
-	temperature       float64
-	topP              float64
-	maxOutput         int
-	tokenBudget       int
-	timeBudget        time.Duration
-	cacheState        benchmark.CacheState
-	allowInterference bool
-	allowStress       bool
-	streaming         bool
-	workloadMode      benchmark.WorkloadMode
-	retrieval         *benchmark.RetrievalOptions
-	workloadSkips     []benchmark.WorkloadSkip
+	endpoint           string
+	backend            string
+	model              string
+	repetitions        int
+	temperature        float64
+	topP               float64
+	maxOutput          int
+	tokenBudget        int
+	timeBudget         time.Duration
+	cacheState         benchmark.CacheState
+	allowInterference  bool
+	allowStress        bool
+	allowUnknownVision bool
+	streaming          bool
+	workloadMode       benchmark.WorkloadMode
+	toolChoice         benchmark.ToolChoiceMode
+	retrieval          *benchmark.RetrievalOptions
+	workloadSkips      []benchmark.WorkloadSkip
 }
 
 // workloadSkipFlag collects repeatable --workload-skip entries. Each value is
@@ -181,7 +183,7 @@ func validateCacheSequenceModeOptions(provided map[string]bool, allowStress *boo
 	return nil
 }
 
-func validateWorkloadMode(mode benchmark.WorkloadMode, provided map[string]bool, allowStress *bool) error {
+func validateWorkloadMode(mode benchmark.WorkloadMode, provided map[string]bool, allowStress, allowUnknownVision *bool) error {
 	switch mode {
 	case benchmark.WorkloadStandard, benchmark.WorkloadGeneration:
 		return validateStandardModeOptions(provided, allowStress)
@@ -191,8 +193,25 @@ func validateWorkloadMode(mode benchmark.WorkloadMode, provided map[string]bool,
 		return validateStressModeOptions(provided, allowStress)
 	case benchmark.WorkloadCacheSequence:
 		return validateCacheSequenceModeOptions(provided, allowStress)
+	case benchmark.WorkloadVision:
+		if !*allowUnknownVision {
+			return errors.New("vision mode requires --allow-unknown-vision-capability")
+		}
+		if *allowStress {
+			return errors.New("--allow-stress-workload requires --workload-mode=stress")
+		}
+		if provided["repetitions"] {
+			return errors.New("vision workload uses exactly one request; do not set --repetitions")
+		}
+		if provided["stream"] {
+			return errors.New("vision mode does not support --stream")
+		}
+		if provided[flagSeed] || provided[flagCorpusStyle] || provided[flagPromptTargetTokens] || provided[flagNeedlePosition] {
+			return errors.New("retrieval settings require --workload-mode=retrieval")
+		}
+		return nil
 	default:
-		return errors.New("workload mode must be standard, retrieval, generation, stress, or cache-sequence")
+		return errors.New("workload mode must be standard, retrieval, generation, stress, cache-sequence, or vision")
 	}
 }
 
@@ -227,8 +246,10 @@ func parseRunCommandOptions(args []string) (runCommandOptions, error) {
 	cacheState := flags.String("cache-state", "unknown", "operator-declared cache state: unknown, warm, or cold")
 	allowInterference := flags.Bool("allow-active-inference-interference", false, "required opt-in to generate inference load")
 	allowStress := flags.Bool("allow-stress-workload", false, "additional required acknowledgement for repeated stress inference")
+	allowUnknownVision := flags.Bool("allow-unknown-vision-capability", false, "explicitly acknowledge the benchmark API cannot verify runtime vision capability")
 	streaming := flags.Bool("stream", false, "request bounded SSE streaming and record output timing evidence")
-	workloadMode := flags.String("workload-mode", string(benchmark.WorkloadStandard), "workload mode: standard, retrieval, generation, stress, or cache-sequence")
+	workloadMode := flags.String("workload-mode", string(benchmark.WorkloadStandard), "workload mode: standard, retrieval, generation, stress, cache-sequence, or vision")
+	toolChoice := flags.String("tool-choice", "", "tool_round_trip choice: auto, required, or none (optional)")
 	seed := flags.Int64(flagSeed, 0, "deterministic retrieval seed (required in retrieval mode)")
 	corpus := flags.String(flagCorpusStyle, "", "retrieval corpus: repetitive, technical, code, or mixed (required in retrieval mode)")
 	targetTokens := flags.Int(flagPromptTargetTokens, 0, "approximate retrieval prompt target in tokens (required in retrieval mode)")
@@ -247,8 +268,22 @@ func parseRunCommandOptions(args []string) (runCommandOptions, error) {
 	provided := make(map[string]bool)
 	flags.Visit(func(f *flag.Flag) { provided[f.Name] = true })
 	mode := benchmark.WorkloadMode(*workloadMode)
-	if err := validateWorkloadMode(mode, provided, allowStress); err != nil {
+	if *toolChoice != "" && mode != benchmark.WorkloadStandard {
+		return runCommandOptions{}, errors.New("--tool-choice is only supported in standard workload mode")
+	}
+	choice := benchmark.ToolChoiceMode(*toolChoice)
+	if !choice.Valid() {
+		return runCommandOptions{}, errors.New("--tool-choice must be auto, required, or none")
+	}
+	if err := validateWorkloadMode(mode, provided, allowStress, allowUnknownVision); err != nil {
 		return runCommandOptions{}, err
+	}
+	if mode == benchmark.WorkloadVision && provided["max-output-tokens"] &&
+		*maxOutput > benchmark.MaxVisionOutputTokens {
+		return runCommandOptions{}, errors.New("vision output limit must not exceed 32 tokens")
+	}
+	if mode != benchmark.WorkloadVision && *allowUnknownVision {
+		return runCommandOptions{}, errors.New("--allow-unknown-vision-capability requires --workload-mode=vision")
 	}
 	if len(workloadSkips.skips) > 0 && mode != benchmark.WorkloadStandard {
 		return runCommandOptions{}, errors.New("workload skips are only valid in standard mode")
@@ -270,7 +305,9 @@ func parseRunCommandOptions(args []string) (runCommandOptions, error) {
 		endpoint: *endpoint, backend: *backend, model: *model,
 		repetitions: *repetitions, temperature: *temperature, topP: *topP,
 		maxOutput: *maxOutput, tokenBudget: *tokenBudget, timeBudget: *timeBudget,
-		cacheState: cache, allowInterference: *allowInterference, allowStress: *allowStress, workloadMode: mode,
+		cacheState: cache, allowInterference: *allowInterference, allowStress: *allowStress,
+		allowUnknownVision: *allowUnknownVision, workloadMode: mode,
+		toolChoice:    choice,
 		streaming:     *streaming,
 		workloadSkips: workloadSkips.skips,
 	}
@@ -278,6 +315,11 @@ func parseRunCommandOptions(args []string) (runCommandOptions, error) {
 		options.repetitions = benchmark.StressRepetitions
 	} else if mode == benchmark.WorkloadCacheSequence {
 		options.repetitions = benchmark.CacheSequenceRepetitions
+	} else if mode == benchmark.WorkloadVision {
+		options.repetitions = 1
+		if !provided["max-output-tokens"] {
+			options.maxOutput = benchmark.MaxVisionOutputTokens
+		}
 	}
 	if mode == benchmark.WorkloadRetrieval {
 		options.retrieval = &benchmark.RetrievalOptions{
@@ -302,22 +344,24 @@ func runCommandWithDir(args []string, directory string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	record, err := benchmark.Run(ctx, benchmark.RunOptions{
-		Client:              client,
-		Backend:             parsed.backend,
-		Model:               parsed.model,
-		Temperature:         parsed.temperature,
-		TopP:                parsed.topP,
-		MaxOutput:           parsed.maxOutput,
-		Repetitions:         parsed.repetitions,
-		CacheState:          parsed.cacheState,
-		TimeBudget:          parsed.timeBudget,
-		TokenBudget:         parsed.tokenBudget,
-		AllowInterference:   parsed.allowInterference,
-		AllowStressWorkload: parsed.allowStress,
-		Streaming:           parsed.streaming,
-		WorkloadMode:        parsed.workloadMode,
-		Retrieval:           parsed.retrieval,
-		WorkloadSkips:       parsed.workloadSkips,
+		Client:                       client,
+		Backend:                      parsed.backend,
+		Model:                        parsed.model,
+		Temperature:                  parsed.temperature,
+		TopP:                         parsed.topP,
+		MaxOutput:                    parsed.maxOutput,
+		Repetitions:                  parsed.repetitions,
+		CacheState:                   parsed.cacheState,
+		TimeBudget:                   parsed.timeBudget,
+		TokenBudget:                  parsed.tokenBudget,
+		AllowInterference:            parsed.allowInterference,
+		AllowStressWorkload:          parsed.allowStress,
+		AllowUnknownVisionCapability: parsed.allowUnknownVision,
+		Streaming:                    parsed.streaming,
+		WorkloadMode:                 parsed.workloadMode,
+		ToolChoice:                   parsed.toolChoice,
+		Retrieval:                    parsed.retrieval,
+		WorkloadSkips:                parsed.workloadSkips,
 	})
 	if err != nil {
 		return err

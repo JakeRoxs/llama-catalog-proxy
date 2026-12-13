@@ -10,12 +10,21 @@ import (
 // suite. It is duplicated here on purpose so the registry cannot silently
 // drift from the identities that run reports and comparisons match on.
 var expectedWorkloads = []WorkloadDescriptor{
-	{Name: "tool_round_trip", Mode: WorkloadStandard, Category: "tool_behavior", Version: "1", WorkloadRequirements: WorkloadRequirements{ToolRoundTrip: true}},
-	{Name: "reasoning_control_low", Mode: WorkloadStandard, Category: "reasoning_control", Version: "1", WorkloadRequirements: WorkloadRequirements{ReasoningEffort: "low"}},
-	{Name: "reasoning_control_high", Mode: WorkloadStandard, Category: "reasoning_control", Version: "1", WorkloadRequirements: WorkloadRequirements{ReasoningEffort: "high"}},
-	{Name: "literal_closing_tag", Mode: WorkloadStandard, Category: "literal_text", Version: "1"},
-	{Name: "system_defaults", Mode: WorkloadStandard, Category: "system_default", Version: "1"},
-	{Name: "fenced_examples", Mode: WorkloadStandard, Category: "fenced_example", Version: "1"},
+	{Name: "tool_round_trip", Mode: WorkloadStandard, Category: "tool_behavior", Version: "1",
+		WorkloadRequirements: WorkloadRequirements{ToolRoundTrip: true},
+		ValidatorKinds:       [2]ValidatorKind{ValidatorToolCall, ValidatorExactString}, ValidatorCount: 2},
+	{Name: "reasoning_control_low", Mode: WorkloadStandard, Category: "reasoning_control", Version: "1",
+		WorkloadRequirements: WorkloadRequirements{ReasoningEffort: "low"},
+		ValidatorKinds:       [2]ValidatorKind{ValidatorExactString}, ValidatorCount: 1},
+	{Name: "reasoning_control_high", Mode: WorkloadStandard, Category: "reasoning_control", Version: "1",
+		WorkloadRequirements: WorkloadRequirements{ReasoningEffort: "high"},
+		ValidatorKinds:       [2]ValidatorKind{ValidatorExactString}, ValidatorCount: 1},
+	{Name: "literal_closing_tag", Mode: WorkloadStandard, Category: "literal_text", Version: "1",
+		ValidatorKinds: [2]ValidatorKind{ValidatorExactString}, ValidatorCount: 1},
+	{Name: "system_defaults", Mode: WorkloadStandard, Category: "system_default", Version: "1",
+		ValidatorKinds: [2]ValidatorKind{ValidatorExactString}, ValidatorCount: 1},
+	{Name: "fenced_examples", Mode: WorkloadStandard, Category: "fenced_example", Version: "1",
+		ValidatorKinds: [2]ValidatorKind{ValidatorExactString}, ValidatorCount: 1},
 }
 
 func TestStandardWorkloadRegistryInventory(t *testing.T) {
@@ -119,6 +128,7 @@ func TestWorkloadModeInventoryIsComplete(t *testing.T) {
 		WorkloadGeneration,
 		WorkloadStress,
 		WorkloadCacheSequence,
+		WorkloadVision,
 	}
 	modes := WorkloadModes()
 	if !reflect.DeepEqual(modes, want) {
@@ -149,10 +159,24 @@ func TestRetrievalRegistryDeclaresValidatedParameterBounds(t *testing.T) {
 	if descriptor.RetrievalParameters != want {
 		t.Fatalf("retrieval schema = %+v, want %+v", descriptor.RetrievalParameters, want)
 	}
+	if descriptor.ValidatorCount != 1 || descriptor.ValidatorKinds[0] != ValidatorExactString {
+		t.Fatalf("retrieval validator plan = %+v/%d", descriptor.ValidatorKinds, descriptor.ValidatorCount)
+	}
 	if _, ok := WorkloadDescriptorFor(generationWorkloadName); !ok {
 		t.Fatal("generation registry identity missing")
 	} else if generation, _ := WorkloadDescriptorFor(generationWorkloadName); generation.RetrievalParameters != (RetrievalParameterSchema{}) {
 		t.Fatalf("generation workload unexpectedly declares retrieval parameters: %+v", generation.RetrievalParameters)
+	}
+}
+
+func TestVisionRegistryDeclaresRequirementAndValidatorPlan(t *testing.T) {
+	descriptor, ok := WorkloadDescriptorFor(VisionWorkloadName)
+	if !ok || descriptor.Mode != WorkloadVision ||
+		descriptor.Version != VisionWorkloadVersion ||
+		!descriptor.WorkloadRequirements.Vision ||
+		descriptor.ValidatorCount != 1 ||
+		descriptor.ValidatorKinds[0] != ValidatorExactString {
+		t.Fatalf("vision workload registry descriptor = %+v", descriptor)
 	}
 }
 

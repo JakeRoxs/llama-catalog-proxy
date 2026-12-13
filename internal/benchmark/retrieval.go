@@ -18,6 +18,8 @@ func normalizeWorkloadMode(mode WorkloadMode) (WorkloadMode, error) {
 		return mode, nil
 	case WorkloadCacheSequence:
 		return mode, nil
+	case WorkloadVision:
+		return mode, nil
 	default:
 		return mode, errors.New("invalid workload mode")
 	}

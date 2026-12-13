@@ -2,6 +2,7 @@ package benchmark
 
 import (
 	"errors"
+	"fmt"
 	"math"
 	"regexp"
 	"time"
@@ -31,11 +32,16 @@ var (
 )
 
 type CacheState string
+type ToolChoiceMode string
 
 const (
 	CacheUnknown CacheState = "unknown"
 	CacheWarm    CacheState = "warm"
 	CacheCold    CacheState = "cold"
+
+	ToolChoiceAuto     ToolChoiceMode = "auto"
+	ToolChoiceRequired ToolChoiceMode = "required"
+	ToolChoiceNone     ToolChoiceMode = "none"
 )
 
 type RunStatus string
@@ -92,22 +98,24 @@ const (
 )
 
 type RequestedConfiguration struct {
-	Backend            string            `json:"backend"`
-	Model              string            `json:"model"`
-	Temperature        float64           `json:"temperature"`
-	TopP               float64           `json:"top_p"`
-	MaxOutput          int               `json:"max_output_tokens"`
-	Reasoning          string            `json:"reasoning_effort,omitempty"`
-	CacheState         CacheState        `json:"declared_cache_state"`
-	CacheEvidence      string            `json:"cache_state_verification"`
-	Repetitions        int               `json:"repetitions"`
-	Concurrency        int               `json:"concurrency"`
-	TimeBudget         string            `json:"time_budget"`
-	TokenBudget        int               `json:"max_output_token_budget"`
-	Streaming          bool              `json:"streaming,omitempty"`
-	WorkloadMode       WorkloadMode      `json:"workload_mode"`
-	Retrieval          *RetrievalOptions `json:"retrieval,omitempty"`
-	StressAcknowledged bool              `json:"stress_load_acknowledged,omitempty"`
+	Backend                   string            `json:"backend"`
+	Model                     string            `json:"model"`
+	Temperature               float64           `json:"temperature"`
+	TopP                      float64           `json:"top_p"`
+	MaxOutput                 int               `json:"max_output_tokens"`
+	Reasoning                 string            `json:"reasoning_effort,omitempty"`
+	CacheState                CacheState        `json:"declared_cache_state"`
+	CacheEvidence             string            `json:"cache_state_verification"`
+	Repetitions               int               `json:"repetitions"`
+	Concurrency               int               `json:"concurrency"`
+	TimeBudget                string            `json:"time_budget"`
+	TokenBudget               int               `json:"max_output_token_budget"`
+	Streaming                 bool              `json:"streaming,omitempty"`
+	WorkloadMode              WorkloadMode      `json:"workload_mode"`
+	Retrieval                 *RetrievalOptions `json:"retrieval,omitempty"`
+	StressAcknowledged        bool              `json:"stress_load_acknowledged,omitempty"`
+	VisionUnknownAcknowledged bool              `json:"vision_capability_unknown_acknowledged,omitempty"`
+	ToolChoice                ToolChoiceMode    `json:"tool_choice,omitempty"`
 }
 
 type ModelObservation struct {
@@ -137,6 +145,7 @@ type RequestMeasurement struct {
 	ResponseBytes          int                           `json:"response_bytes,omitempty"`
 	OutputBytes            int                           `json:"output_bytes,omitempty"`
 	MaxTokens              int                           `json:"max_output_tokens"`
+	ToolChoice             ToolChoiceMode                `json:"tool_choice,omitempty"`
 	ProxyObservation       *correlation.ProxyObservation `json:"proxy_observation,omitempty"`
 	DiagnosticState        string                        `json:"diagnostic_state"`
 	FinishReason           string                        `json:"finish_reason,omitempty"`
@@ -148,12 +157,20 @@ type RequestMeasurement struct {
 }
 
 type WorkloadResult struct {
-	Name            string              `json:"name"`
-	Category        string              `json:"category"`
-	Version         string              `json:"version"`
-	ReasoningEffort string              `json:"reasoning_effort,omitempty"`
-	Skipped         *WorkloadSkipRecord `json:"skipped,omitempty"`
-	Samples         []SampleResult      `json:"samples"`
+	Name            string                 `json:"name"`
+	Category        string                 `json:"category"`
+	Version         string                 `json:"version"`
+	ReasoningEffort string                 `json:"reasoning_effort,omitempty"`
+	InputMedia      *InputMediaMeasurement `json:"input_media,omitempty"`
+	Skipped         *WorkloadSkipRecord    `json:"skipped,omitempty"`
+	Samples         []SampleResult         `json:"samples"`
+}
+
+type InputMediaMeasurement struct {
+	Encoding     string `json:"encoding"`
+	Width        int    `json:"width"`
+	Height       int    `json:"height"`
+	EncodedBytes int    `json:"encoded_bytes"`
 }
 
 // WorkloadSelection is the bounded identity of a workload selected for a run.
@@ -178,9 +195,12 @@ type SampleResult struct {
 	// it is not cryptographic attestation and does not prove the applied
 	// inference configuration. Empty values remain valid so reports written
 	// before this field existed decode unchanged.
-	InputDigest string               `json:"input_digest,omitempty"`
-	Requests    []RequestMeasurement `json:"requests"`
-	ErrorClass  string               `json:"error_class,omitempty"`
+	InputDigest               string               `json:"input_digest,omitempty"`
+	Requests                  []RequestMeasurement `json:"requests"`
+	ValidationChecksExpected  int                  `json:"validation_checks_expected,omitempty"`
+	ValidationChecksAttempted int                  `json:"validation_checks_attempted,omitempty"`
+	ValidationChecks          []ValidationOutcome  `json:"validation_checks,omitempty"`
+	ErrorClass                string               `json:"error_class,omitempty"`
 }
 
 type RunRecord struct {
@@ -198,6 +218,7 @@ type RunRecord struct {
 	RequestedWorkloads   []WorkloadSelection `json:"requested_workloads"`
 	EffectiveWorkloads   []WorkloadSelection `json:"effective_workloads"`
 	OutputTokensReserved int                 `json:"output_tokens_reserved"`
+	Validation           *ValidationSummary  `json:"validation,omitempty"`
 	ModelBefore          *ModelObservation   `json:"model_before,omitempty"`
 	ModelAfter           *ModelObservation   `json:"model_after,omitempty"`
 	Workloads            []WorkloadResult    `json:"workloads"`
@@ -232,7 +253,46 @@ func (r RunRecord) Validate() error {
 	if err := r.validateWorkloadSelection(); err != nil {
 		return err
 	}
-	return r.validateRequestAndTokenBudgets()
+	if err := r.validateRequestAndTokenBudgets(); err != nil {
+		return err
+	}
+	if err := r.validateToolChoiceConsistency(); err != nil {
+		return err
+	}
+	return r.validateValidationSummary()
+}
+
+// validateToolChoiceConsistency enforces report integrity between the
+// run-level tool-choice declaration and the per-request tool-choice evidence.
+// Empty request-level values are accepted everywhere; legacy reports with
+// both values absent remain valid. A non-empty request-level value must
+// match the declaration, and tool-choice evidence is only admissible on the
+// tool-round-trip workload.
+func (r RunRecord) validateToolChoiceConsistency() error {
+	for _, workload := range r.Workloads {
+		toolWorkload := workloadIsToolWorkload(workload.Name)
+		for _, sample := range workload.Samples {
+			for _, request := range sample.Requests {
+				if request.ToolChoice == "" {
+					continue
+				}
+				if !toolWorkload {
+					return errors.New("benchmark run contains tool-choice evidence on a non-tool workload")
+				}
+				if request.ToolChoice != r.Requested.ToolChoice {
+					return errors.New("benchmark run contains a request tool choice inconsistent with the declared configuration")
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// workloadIsToolWorkload reports whether a workload name denotes the standard
+// registry workload that exercises tool round-trips.
+func workloadIsToolWorkload(name string) bool {
+	descriptor, ok := WorkloadDescriptorFor(name)
+	return ok && descriptor.WorkloadRequirements.ToolRoundTrip
 }
 
 // validateWorkloadSelection validates the explicit request/effective split.
@@ -366,6 +426,53 @@ func (r RunRecord) validateRequestAndTokenBudgets() error {
 	return nil
 }
 
+func (r RunRecord) validateValidationSummary() error {
+	if r.Validation == nil {
+		return nil
+	}
+	summary := r.Validation
+	if summary.ExpectedChecks < 0 || summary.AttemptedChecks < 0 ||
+		summary.CompletedChecks < 0 || summary.PassedChecks < 0 ||
+		summary.FailedChecks < 0 || summary.NotEvaluatedChecks < 0 ||
+		summary.AttemptedChecks > summary.ExpectedChecks ||
+		summary.CompletedChecks > summary.AttemptedChecks ||
+		summary.PassedChecks+summary.FailedChecks != summary.CompletedChecks ||
+		summary.NotEvaluatedChecks != summary.ExpectedChecks-summary.CompletedChecks {
+		return errors.New("benchmark run contains an invalid validation summary")
+	}
+	attempted, completed, passed, failed := 0, 0, 0, 0
+	for _, workload := range r.Workloads {
+		expectedPerSample := workloadValidatorCount(workload.Name)
+		for _, sample := range workload.Samples {
+			if sample.ValidationChecksExpected != expectedPerSample ||
+				sample.ValidationChecksAttempted < 0 ||
+				sample.ValidationChecksAttempted > sample.ValidationChecksExpected ||
+				len(sample.ValidationChecks) > sample.ValidationChecksAttempted {
+				return errors.New("benchmark run contains invalid sample validation checks")
+			}
+			attempted += sample.ValidationChecksAttempted
+			for _, check := range sample.ValidationChecks {
+				if !validValidatorKind(check.Kind) ||
+					(check.Status != CorrectnessPassed && check.Status != CorrectnessFailed) ||
+					!validValidationErrorClass(check.ErrorClass, check.Status) {
+					return errors.New("benchmark run contains invalid validation outcome")
+				}
+				completed++
+				if check.Status == CorrectnessPassed {
+					passed++
+				} else {
+					failed++
+				}
+			}
+		}
+	}
+	if attempted != summary.AttemptedChecks || completed != summary.CompletedChecks ||
+		passed != summary.PassedChecks || failed != summary.FailedChecks {
+		return errors.New("benchmark validation summary does not match sample outcomes")
+	}
+	return nil
+}
+
 // validateWorkload validates a single workload's metadata and all of its samples.
 // It accumulates request and reserved-token counts into the provided counters.
 func (r RunRecord) validateWorkload(i int, requests *int, reservedTokens *int) error {
@@ -383,6 +490,13 @@ func (r RunRecord) validateWorkload(i int, requests *int, reservedTokens *int) e
 	if workload.Skipped != nil {
 		return r.validateSkippedWorkload(workload)
 	}
+	if expected.Name == VisionWorkloadName {
+		if !validVisionMediaMeasurement(workload.InputMedia) {
+			return errors.New("benchmark run contains invalid vision media measurements")
+		}
+	} else if workload.InputMedia != nil {
+		return errors.New("benchmark run contains unexpected media measurements")
+	}
 	if err := r.validateWorkloadSamples(workload, requests, reservedTokens); err != nil {
 		return err
 	}
@@ -390,6 +504,12 @@ func (r RunRecord) validateWorkload(i int, requests *int, reservedTokens *int) e
 		return errors.New("completed benchmark run is missing samples")
 	}
 	return nil
+}
+
+func validVisionMediaMeasurement(media *InputMediaMeasurement) bool {
+	return media != nil && media.Encoding == "png" &&
+		media.Width == VisionImageWidth && media.Height == VisionImageHeight &&
+		media.EncodedBytes > 0 && media.EncodedBytes <= MaxVisionImageBytes
 }
 
 // validateSkippedWorkload validates a skipped workload's zero-sample, fixed-identity
@@ -416,6 +536,18 @@ func (r RunRecord) validateWorkloadSamples(workload WorkloadResult, requests *in
 	for _, sample := range workload.Samples {
 		if err := r.validateSample(sample, iterations); err != nil {
 			return err
+		}
+		if r.Requested.workloadMode() == WorkloadVision {
+			if sample.RequestCount > 1 {
+				return errors.New("vision sample exceeded its request limit")
+			}
+			for _, request := range sample.Requests {
+				if request.RequestBytes > MaxVisionRequestBytes ||
+					request.ResponseBytes > MaxVisionResponseBytes ||
+					request.MaxTokens > MaxVisionOutputTokens {
+					return errors.New("vision request exceeded a media workload limit")
+				}
+			}
 		}
 		iterations[sample.Iteration] = true
 		if sample.DurationMS != nil && (math.IsNaN(*sample.DurationMS) || math.IsInf(*sample.DurationMS, 0) || *sample.DurationMS < 0) {
@@ -469,7 +601,8 @@ func validRequestIdentity(request RequestMeasurement) bool {
 // validRequestMeasurements checks the byte and token counters of a request.
 func validRequestMeasurements(request RequestMeasurement, maxOutput int) bool {
 	return request.RequestBytes >= 0 && request.PromptBytes >= 0 && request.ResponseBytes >= 0 &&
-		request.OutputBytes >= 0 && request.MaxTokens >= 1 && request.MaxTokens <= maxOutput
+		request.OutputBytes >= 0 && request.MaxTokens >= 1 && request.MaxTokens <= maxOutput &&
+		validToolChoiceMode(request.ToolChoice)
 }
 
 // validRequestTimings checks the request timestamps and optional duration fields.
@@ -512,7 +645,7 @@ func validOptionalDuration(value *float64) bool {
 func (c RequestedConfiguration) Validate() error {
 	timeBudget, timeErr := time.ParseDuration(c.TimeBudget)
 	mode, modeErr := normalizeWorkloadMode(c.WorkloadMode)
-	if modeErr != nil || !validWorkloadModeSettings(mode, c.Retrieval, c.StressAcknowledged) {
+	if modeErr != nil || !validWorkloadModeSettings(mode, c.Retrieval, c.StressAcknowledged, c.VisionUnknownAcknowledged) {
 		return errors.New("invalid benchmark run configuration")
 	}
 	validRepetitions := c.Repetitions >= 1 && c.Repetitions <= MaxRepetitions
@@ -520,6 +653,9 @@ func (c RequestedConfiguration) Validate() error {
 		validRepetitions = c.Repetitions == StressRepetitions
 	} else if mode == WorkloadCacheSequence {
 		validRepetitions = c.Repetitions == CacheSequenceRepetitions
+	}
+	if mode == WorkloadVision && c.MaxOutput > MaxVisionOutputTokens {
+		return fmt.Errorf("vision workload output limit must not exceed %d tokens", MaxVisionOutputTokens)
 	}
 	if !validIdentifier(c.Backend) || !validIdentifier(c.Model) ||
 		math.IsNaN(c.Temperature) || math.IsInf(c.Temperature, 0) ||
@@ -534,20 +670,26 @@ func (c RequestedConfiguration) Validate() error {
 		c.CacheEvidence != "declared_unverified" || c.Reasoning != "per_workload" {
 		return errors.New("invalid benchmark run configuration")
 	}
+	if !validToolChoiceMode(c.ToolChoice) ||
+		(c.ToolChoice != "" && mode != WorkloadStandard) {
+		return errors.New("invalid tool choice")
+	}
 	return nil
 }
 
 // validWorkloadModeSettings checks mode-specific settings and stress consent.
-func validWorkloadModeSettings(mode WorkloadMode, settings *RetrievalOptions, stressAcknowledged bool) bool {
+func validWorkloadModeSettings(mode WorkloadMode, settings *RetrievalOptions, stressAcknowledged, visionUnknownAcknowledged bool) bool {
 	switch mode {
 	case WorkloadRetrieval:
-		return settings != nil && settings.validate() == nil && !stressAcknowledged
+		return settings != nil && settings.validate() == nil && !stressAcknowledged && !visionUnknownAcknowledged
 	case WorkloadStress:
-		return settings == nil && stressAcknowledged
+		return settings == nil && stressAcknowledged && !visionUnknownAcknowledged
 	case WorkloadCacheSequence:
-		return settings == nil && !stressAcknowledged
+		return settings == nil && !stressAcknowledged && !visionUnknownAcknowledged
+	case WorkloadVision:
+		return settings == nil && !stressAcknowledged && visionUnknownAcknowledged
 	case WorkloadStandard, WorkloadGeneration:
-		return settings == nil && !stressAcknowledged
+		return settings == nil && !stressAcknowledged && !visionUnknownAcknowledged
 	default:
 		return false
 	}
@@ -592,7 +734,9 @@ func validErrorClass(value string) bool {
 	switch value {
 	case "", "request_failed", "response_invalid", "request_budget_exhausted",
 		"diagnostics_unavailable", "model_not_ready", "invalid_tool_call",
-		"unexpected_tool_output", "request_canceled", "request_timeout",
+		"unexpected_tool_output", "correctness_mismatch", "numeric_validation_failed",
+		"json_validation_failed", "inconsistent_record_group", "validation_response_too_large",
+		"request_canceled", "request_timeout",
 		"stream_error", "stream_incomplete", "stream_limit", "stream_failed":
 		return true
 	default:
@@ -602,6 +746,16 @@ func validErrorClass(value string) bool {
 
 func validCacheState(state CacheState) bool {
 	return state == CacheUnknown || state == CacheWarm || state == CacheCold
+}
+
+func validToolChoiceMode(mode ToolChoiceMode) bool {
+	return mode.Valid()
+}
+
+// Valid reports whether a tool-choice value is omitted (server default) or
+// one of the bounded OpenAI-compatible string modes supported by this client.
+func (mode ToolChoiceMode) Valid() bool {
+	return mode == "" || mode == ToolChoiceAuto || mode == ToolChoiceRequired || mode == ToolChoiceNone
 }
 
 // validSkipReason checks a workload skip reason against the closed enum.

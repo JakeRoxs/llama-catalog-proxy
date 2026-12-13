@@ -9,10 +9,11 @@ const (
 	WorkloadGeneration    WorkloadMode = "generation"
 	WorkloadStress        WorkloadMode = "stress"
 	WorkloadCacheSequence WorkloadMode = "cache-sequence"
+	WorkloadVision        WorkloadMode = "vision"
 )
 
 var workloadModeInventory = [...]WorkloadMode{
-	WorkloadStandard, WorkloadRetrieval, WorkloadGeneration, WorkloadStress, WorkloadCacheSequence,
+	WorkloadStandard, WorkloadRetrieval, WorkloadGeneration, WorkloadStress, WorkloadCacheSequence, WorkloadVision,
 }
 
 // WorkloadModes returns a defensive copy of the supported workload modes in
@@ -36,6 +37,7 @@ func validWorkloadMode(mode WorkloadMode) bool {
 // are declarations only; callers must not infer support from missing evidence.
 type WorkloadRequirements struct {
 	ToolRoundTrip   bool
+	Vision          bool
 	ReasoningEffort string
 }
 
@@ -62,27 +64,41 @@ type WorkloadDescriptor struct {
 	Version              string
 	WorkloadRequirements WorkloadRequirements
 	RetrievalParameters  RetrievalParameterSchema
+	ValidatorKinds       [2]ValidatorKind
+	ValidatorCount       int
 }
 
 // workloadRegistry contains every fixed workload identity in stable report
 // order. Prompt material remains transient and is never part of descriptors.
 var workloadRegistry = [...]WorkloadDescriptor{
-	{Mode: WorkloadStandard, Name: "tool_round_trip", Category: "tool_behavior", Version: WorkloadVersion, WorkloadRequirements: WorkloadRequirements{ToolRoundTrip: true}},
-	{Mode: WorkloadStandard, Name: "reasoning_control_low", Category: "reasoning_control", Version: WorkloadVersion, WorkloadRequirements: WorkloadRequirements{ReasoningEffort: "low"}},
-	{Mode: WorkloadStandard, Name: "reasoning_control_high", Category: "reasoning_control", Version: WorkloadVersion, WorkloadRequirements: WorkloadRequirements{ReasoningEffort: "high"}},
-	{Mode: WorkloadStandard, Name: "literal_closing_tag", Category: "literal_text", Version: WorkloadVersion},
-	{Mode: WorkloadStandard, Name: "system_defaults", Category: "system_default", Version: WorkloadVersion},
-	{Mode: WorkloadStandard, Name: "fenced_examples", Category: "fenced_example", Version: WorkloadVersion},
+	{Mode: WorkloadStandard, Name: "tool_round_trip", Category: "tool_behavior", Version: WorkloadVersion,
+		WorkloadRequirements: WorkloadRequirements{ToolRoundTrip: true},
+		ValidatorKinds:       [2]ValidatorKind{ValidatorToolCall, ValidatorExactString}, ValidatorCount: 2},
+	{Mode: WorkloadStandard, Name: "reasoning_control_low", Category: "reasoning_control", Version: WorkloadVersion,
+		WorkloadRequirements: WorkloadRequirements{ReasoningEffort: "low"},
+		ValidatorKinds:       [2]ValidatorKind{ValidatorExactString}, ValidatorCount: 1},
+	{Mode: WorkloadStandard, Name: "reasoning_control_high", Category: "reasoning_control", Version: WorkloadVersion,
+		WorkloadRequirements: WorkloadRequirements{ReasoningEffort: "high"},
+		ValidatorKinds:       [2]ValidatorKind{ValidatorExactString}, ValidatorCount: 1},
+	{Mode: WorkloadStandard, Name: "literal_closing_tag", Category: "literal_text", Version: WorkloadVersion,
+		ValidatorKinds: [2]ValidatorKind{ValidatorExactString}, ValidatorCount: 1},
+	{Mode: WorkloadStandard, Name: "system_defaults", Category: "system_default", Version: WorkloadVersion,
+		ValidatorKinds: [2]ValidatorKind{ValidatorExactString}, ValidatorCount: 1},
+	{Mode: WorkloadStandard, Name: "fenced_examples", Category: "fenced_example", Version: WorkloadVersion,
+		ValidatorKinds: [2]ValidatorKind{ValidatorExactString}, ValidatorCount: 1},
 	{Mode: WorkloadRetrieval, Name: retrievalWorkloadName, Category: retrievalWorkloadCategory, Version: RetrievalWorkloadVersion,
 		RetrievalParameters: RetrievalParameterSchema{
 			SeedMin: 0, SeedMax: 999999999,
 			CorpusStyles:    [4]string{"repetitive", "technical", "code", "mixed"},
 			TargetTokensMin: MinRetrievalTargetTokens, TargetTokensMax: MaxRetrievalTargetTokens,
 			PositionMin: 0, PositionMax: 1, MaxRequestBytesMax: MaxRetrievalRequestBytes,
-		}},
+		}, ValidatorKinds: [2]ValidatorKind{ValidatorExactString}, ValidatorCount: 1},
 	{Mode: WorkloadGeneration, Name: generationWorkloadName, Category: generationWorkloadCategory, Version: GenerationWorkloadVersion},
 	{Mode: WorkloadStress, Name: stressWorkloadName, Category: stressWorkloadCategory, Version: StressWorkloadVersion},
 	{Mode: WorkloadCacheSequence, Name: cacheSequenceWorkloadName, Category: cacheSequenceCategory, Version: CacheSequenceWorkloadVersion},
+	{Mode: WorkloadVision, Name: VisionWorkloadName, Category: "deterministic_vision", Version: VisionWorkloadVersion,
+		WorkloadRequirements: WorkloadRequirements{Vision: true},
+		ValidatorKinds:       [2]ValidatorKind{ValidatorExactString}, ValidatorCount: 1},
 }
 
 // StandardWorkloadDescriptors returns a defensive copy of the standard
@@ -166,6 +182,8 @@ type syntheticWorkload struct {
 	Expected        string
 	ReasoningEffort string
 	ToolRoundTrip   bool
+	ValidatorKinds  [2]ValidatorKind
+	ValidatorCount  int
 }
 
 func buildSyntheticWorkloads() []syntheticWorkload {
@@ -190,6 +208,8 @@ func buildSyntheticWorkloads() []syntheticWorkload {
 			Expected:        prompt.Expected,
 			ReasoningEffort: descriptor.WorkloadRequirements.ReasoningEffort,
 			ToolRoundTrip:   descriptor.WorkloadRequirements.ToolRoundTrip,
+			ValidatorKinds:  descriptor.ValidatorKinds,
+			ValidatorCount:  descriptor.ValidatorCount,
 		})
 	}
 	return workloads

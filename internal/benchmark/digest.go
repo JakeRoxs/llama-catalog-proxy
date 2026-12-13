@@ -30,8 +30,8 @@ import (
 //	        uint32le len(arguments)  arguments
 //
 // The result is the lowercase hex SHA-256 of those bytes. The digest input is
-// bounded by the run's chat request size limit; message content is prompt
-// material and never persisted beyond its digest.
+// bounded by the run's chat request size limit; message content and image bytes
+// are prompt material and never persisted beyond their digest.
 func workloadInputDigest(messages []chatMessage) string {
 	hasher := sha256.New()
 	writeDigestUint32(hasher, uint32(len(messages)))
@@ -45,6 +45,16 @@ func workloadInputDigest(messages []chatMessage) string {
 			writeDigestString(hasher, call.Type)
 			writeDigestString(hasher, call.Function.Name)
 			writeDigestString(hasher, call.Function.Arguments)
+		}
+		// Keep the historical text-only digest encoding stable. Image fields
+		// are appended only for messages that actually contain media.
+		if len(message.Images) > 0 {
+			writeDigestUint32(hasher, uint32(len(message.Images)))
+			for _, image := range message.Images {
+				writeDigestString(hasher, image.MIMEType)
+				writeDigestUint32(hasher, uint32(len(image.Data)))
+				_, _ = hasher.Write(image.Data)
+			}
 		}
 	}
 	return hexEncodeDigest(hasher.Sum(nil))

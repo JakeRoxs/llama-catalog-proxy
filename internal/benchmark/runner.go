@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 	"unicode/utf8"
 )
@@ -32,6 +31,9 @@ type RunOptions struct {
 	// AllowStressWorkload is an additional acknowledgement required for the
 	// fixed repeated-generation stress profile.
 	AllowStressWorkload bool
+	// AllowUnknownVisionCapability is required because the supported diagnostics
+	// API has no trustworthy runtime vision-capability signal.
+	AllowUnknownVisionCapability bool
 	// Streaming opts into bounded SSE completion parsing and timing. The default
 	// remains the existing non-streaming request path.
 	Streaming bool
@@ -40,6 +42,9 @@ type RunOptions struct {
 	// reason from the closed set. The runner records declared skips verbatim
 	// in the report; it never infers a skip from missing capability evidence.
 	WorkloadSkips []WorkloadSkip
+	// ToolChoice optionally overrides the standard tool-call choice for the
+	// registered tool_round_trip workload. Empty preserves server defaults.
+	ToolChoice ToolChoiceMode
 }
 
 // WorkloadSkip is an operator-declared skip instruction for one standard-mode
@@ -64,6 +69,18 @@ func Run(ctx context.Context, options RunOptions) (RunRecord, error) {
 	if err := validateWorkloadSkips(config, options.WorkloadSkips); err != nil {
 		return RunRecord{}, err
 	}
+	// The vision fixture is deterministic and local. Build it before any model
+	// or network preflight so a generation failure surfaces as an actionable
+	// error instead of collapsing into an empty workload list and a generic
+	// invalid-report failure downstream.
+	var visionFixture VisionFixture
+	if config.workloadMode() == WorkloadVision {
+		visionFixture, err = prepareVisionFixture()
+		if err != nil {
+			return RunRecord{}, err
+		}
+	}
+	expectedChecks := expectedValidationChecks(config, options.WorkloadSkips)
 	if options.TimeBudget == 0 {
 		options.TimeBudget = MaxRunDuration
 	}
@@ -78,9 +95,11 @@ func Run(ctx context.Context, options RunOptions) (RunRecord, error) {
 		return RunRecord{}, errors.New("could not create benchmark run ID")
 	}
 	record := newRunRecord(runID, config, modelBefore)
-	workloads, partial := runWorkloads(runCtx, options.Client, config, &record, indexWorkloadSkips(options.WorkloadSkips))
+	record.Validation = &ValidationSummary{ExpectedChecks: expectedChecks}
+	workloads, partial := runWorkloads(runCtx, options.Client, config, &record, indexWorkloadSkips(options.WorkloadSkips), visionFixture)
 	record.Workloads = workloads
 	record.EffectiveWorkloads = effectiveWorkloadSelection(workloads)
+	finalizeValidationSummary(&record)
 	record.Status = determineRunStatus(runCtx, partial, len(workloads), config)
 	if runCtx.Err() == nil {
 		observePostflightModel(runCtx, options.Client, options.Backend, options.Model, &record)
@@ -109,7 +128,9 @@ func requestedConfiguration(options RunOptions) (RequestedConfiguration, error) 
 	}
 	config.WorkloadMode = mode
 	config.StressAcknowledged = options.AllowStressWorkload
+	config.VisionUnknownAcknowledged = options.AllowUnknownVisionCapability
 	config.Streaming = options.Streaming
+	config.ToolChoice = options.ToolChoice
 	if err := applyWorkloadModeConstraints(&config, options, mode); err != nil {
 		return RequestedConfiguration{}, err
 	}
@@ -181,6 +202,31 @@ func applyWorkloadModeConstraints(config *RequestedConfiguration, options RunOpt
 	}
 	if mode == WorkloadCacheSequence && options.Repetitions != CacheSequenceRepetitions {
 		return fmt.Errorf("cache sequence uses exactly %d repetitions", CacheSequenceRepetitions)
+	}
+	if mode == WorkloadVision {
+		if !options.AllowUnknownVisionCapability {
+			return errors.New("vision workload requires explicit acknowledgement that capability is unknown")
+		}
+		if config.Repetitions != 1 {
+			return errors.New("vision workload uses exactly one repetition")
+		}
+		if options.AllowStressWorkload || options.Streaming {
+			return errors.New("vision workload does not support stress acknowledgement or streaming")
+		}
+		if options.MaxOutput == 0 {
+			config.MaxOutput = MaxVisionOutputTokens
+		}
+		if config.MaxOutput > MaxVisionOutputTokens {
+			return fmt.Errorf("vision workload output limit must not exceed %d tokens", MaxVisionOutputTokens)
+		}
+	} else if options.AllowUnknownVisionCapability {
+		return errors.New("unknown vision capability acknowledgement is only valid in vision mode")
+	}
+	if !validToolChoiceMode(options.ToolChoice) {
+		return errors.New("invalid tool choice")
+	}
+	if options.ToolChoice != "" && mode != WorkloadStandard {
+		return errors.New("tool choice is only supported in standard workload mode")
 	}
 	return nil
 }
@@ -269,7 +315,13 @@ func runSample(ctx context.Context, client *APIClient, workload syntheticWorkloa
 	if workload.ToolRoundTrip {
 		exhausted = runToolRoundTrip(ctx, runner, &sample, messages, first, workload)
 	} else {
-		recordTextCorrectness(&sample, first.Content, workload.Expected, "")
+		kind := ValidatorExactString
+		if workload.ValidatorCount > 0 {
+			kind = workload.ValidatorKinds[0]
+		}
+		recordValidationOutcome(&sample, EvaluateWorkloadValidator(
+			ValidatorSpec{Kind: kind, Exact: workload.Expected}, first.Content, first.ToolCalls,
+		))
 	}
 	finalizeSample(&sample, started, ctx, client, config)
 	return sample, exhausted
@@ -279,10 +331,11 @@ func runSample(ctx context.Context, client *APIClient, workload syntheticWorkloa
 // message sequence for a workload. It preserves the system prompt when present.
 func newSampleAndMessages(workload syntheticWorkload, iteration int) (SampleResult, []chatMessage) {
 	sample := SampleResult{
-		Iteration:   iteration,
-		Status:      SampleCompleted,
-		Correctness: CorrectnessNotEvaluated,
-		Requests:    make([]RequestMeasurement, 0, 2),
+		Iteration:                iteration,
+		Status:                   SampleCompleted,
+		Correctness:              CorrectnessNotEvaluated,
+		Requests:                 make([]RequestMeasurement, 0, 2),
+		ValidationChecksExpected: workload.ValidatorCount,
 	}
 	messages := make([]chatMessage, 0, 4)
 	if workload.SystemPrompt != "" {
@@ -295,12 +348,15 @@ func newSampleAndMessages(workload syntheticWorkload, iteration int) (SampleResu
 // runToolRoundTrip executes the assistant tool call and the subsequent tool
 // response request. It returns whether the sample's token budget was exhausted.
 func runToolRoundTrip(ctx context.Context, runner *sampleRequestRunner, sample *SampleResult, messages []chatMessage, first chatResult, workload syntheticWorkload) bool {
-	toolOutput, ok := toolRoundTripOutput(first.ToolCalls, "TOOL_ROUND_TRIP_OK")
-	if !ok {
-		sample.Correctness = CorrectnessFailed
-		sample.ErrorClass = "invalid_tool_call"
+	toolOutcome := EvaluateWorkloadValidator(ValidatorSpec{
+		Kind: ValidatorToolCall, ToolName: "benchmark_echo",
+		ToolArguments: []ToolArgumentExpectation{{Name: "message", Value: "TOOL_ROUND_TRIP_OK"}},
+	}, "", first.ToolCalls)
+	recordValidationOutcome(sample, toolOutcome)
+	if toolOutcome.Status != CorrectnessPassed {
 		return false
 	}
+	toolOutput := "TOOL_ROUND_TRIP_OK"
 	messages = append(messages, chatMessage{Role: "assistant", ToolCalls: first.ToolCalls})
 	messages = append(messages, chatMessage{Role: "tool", ToolCallID: first.ToolCalls[0].ID, Content: toolOutput})
 	second, secondFailed, secondExhausted := sendRequest(ctx, runner, messages, false)
@@ -308,7 +364,10 @@ func runToolRoundTrip(ctx context.Context, runner *sampleRequestRunner, sample *
 		setSampleFailure(sample, ctx)
 		return secondExhausted
 	}
-	recordTextCorrectness(sample, second.Content, workload.Expected, "unexpected_tool_output")
+	recordValidationOutcome(sample, EvaluateWorkloadValidator(
+		ValidatorSpec{Kind: workload.ValidatorKinds[1], Exact: workload.Expected},
+		second.Content, second.ToolCalls,
+	))
 	return false
 }
 
@@ -329,14 +388,13 @@ func finalizeSample(sample *SampleResult, started time.Time, ctx context.Context
 // previously duplicated correctness branch across the tool-round-trip and normal
 // expected-content success paths.
 func recordTextCorrectness(sample *SampleResult, content, expected, mismatchErrorClass string) {
-	if strings.TrimSpace(content) == expected {
-		sample.Correctness = CorrectnessPassed
-		return
+	outcome := EvaluateWorkloadValidator(
+		ValidatorSpec{Kind: ValidatorExactString, Exact: expected}, content, nil,
+	)
+	if outcome.Status == CorrectnessFailed && mismatchErrorClass != "" {
+		outcome.ErrorClass = mismatchErrorClass
 	}
-	sample.Correctness = CorrectnessFailed
-	if mismatchErrorClass != "" {
-		sample.ErrorClass = mismatchErrorClass
-	}
+	recordValidationOutcome(sample, outcome)
 }
 
 // toolRoundTripOutput validates that exactly one tool call was made and that its
@@ -368,6 +426,15 @@ func newRunRecord(runID string, config RequestedConfiguration, modelBefore *Mode
 	if config.workloadMode() == WorkloadRetrieval {
 		limitations = append(limitations,
 			"retrieval prompt token counts are approximate character-derived estimates; no tokenizer route is available")
+	}
+	if config.workloadMode() == WorkloadVision {
+		limitations = append(limitations,
+			"runtime vision capability is unknown and was not detected; the operator explicitly acknowledged this uncertainty",
+			"image token counts and vision backend identity are not exposed by the supported diagnostics API")
+	}
+	if config.ToolChoice != "" {
+		limitations = append(limitations,
+			"tool_choice is recorded as a request setting; the supported diagnostics API does not verify server-side tool behavior")
 	}
 	return RunRecord{
 		SchemaVersion:      SchemaVersion,
@@ -469,13 +536,16 @@ func observePostflightModel(runCtx context.Context, client *APIClient, backend, 
 // synthetic suite; retrieval and generation modes each run their respective
 // single workload. It preserves workload/iteration order and stops at the first
 // budget exhaustion or context cancellation.
-func runWorkloads(runCtx context.Context, client *APIClient, config RequestedConfiguration, record *RunRecord, skips map[string]WorkloadSkip) ([]WorkloadResult, bool) {
+func runWorkloads(runCtx context.Context, client *APIClient, config RequestedConfiguration, record *RunRecord, skips map[string]WorkloadSkip, visionFixture VisionFixture) ([]WorkloadResult, bool) {
 	if config.workloadMode() == WorkloadRetrieval {
 		return runRetrievalWorkloads(runCtx, client, config, record)
 	}
 	if config.workloadMode() == WorkloadGeneration || config.workloadMode() == WorkloadStress ||
 		config.workloadMode() == WorkloadCacheSequence {
 		return runGenerationWorkloads(runCtx, client, config, record)
+	}
+	if config.workloadMode() == WorkloadVision {
+		return runVisionWorkloads(runCtx, client, config, record, visionFixture)
 	}
 	partial := false
 	workloads := make([]WorkloadResult, 0, len(syntheticWorkloads))
@@ -541,14 +611,18 @@ func runRetrievalWorkloads(runCtx context.Context, client *APIClient, config Req
 func runRetrievalSample(runCtx context.Context, client *APIClient, config RequestedConfiguration, iteration int, record *RunRecord) SampleResult {
 	started := time.Now()
 	sample := SampleResult{
-		Iteration:   iteration,
-		Status:      SampleCompleted,
-		Correctness: CorrectnessNotEvaluated,
-		Requests:    make([]RequestMeasurement, 0, 1),
+		Iteration:                iteration,
+		Status:                   SampleCompleted,
+		Correctness:              CorrectnessNotEvaluated,
+		Requests:                 make([]RequestMeasurement, 0, 1),
+		ValidationChecksExpected: 1,
 	}
 	prompt, needle := buildRetrievalPrompt(*config.Retrieval, iteration)
 	runner := &sampleRequestRunner{
 		client: client,
+		workload: syntheticWorkload{
+			ValidatorKinds: [2]ValidatorKind{ValidatorExactString}, ValidatorCount: 1,
+		},
 		config: config,
 		record: record,
 		sample: &sample,
@@ -629,6 +703,91 @@ func runGenerationSample(runCtx context.Context, client *APIClient, workload syn
 	return sample, false
 }
 
+// buildVisionFixture is the seam over which the deterministic vision fixture
+// is generated. Tests override it to exercise the generation-failure path.
+var buildVisionFixture = BuildVisionFixture
+
+// prepareVisionFixture generates the deterministic vision fixture and wraps any
+// generation failure in an actionable error that identifies the failing stage:
+// fixture generation happens before any model or network preflight, so the
+// operator can attribute the failure to the deterministic local build, not to
+// the backend or inference stack.
+func prepareVisionFixture() (VisionFixture, error) {
+	if descriptor, ok := WorkloadDescriptorFor(VisionWorkloadName); !ok ||
+		descriptor.Mode != WorkloadVision || descriptor.ValidatorCount < 1 {
+		return VisionFixture{}, errors.New("vision workload descriptor is missing or invalid")
+	}
+	fixture, err := buildVisionFixture()
+	if err != nil {
+		return VisionFixture{}, fmt.Errorf("vision fixture generation failed before any model request: %w", err)
+	}
+	return fixture, nil
+}
+
+// runVisionWorkloads executes the deterministic vision workload with the
+// fixture built during the run preflight. Generation never fails silently
+// here: the fixture is already validated and the failure path was returned
+// as a wrapped actionable error in Run.
+func runVisionWorkloads(runCtx context.Context, client *APIClient, config RequestedConfiguration, record *RunRecord, fixture VisionFixture) ([]WorkloadResult, bool) {
+	descriptor, _ := WorkloadDescriptorFor(VisionWorkloadName) // validated before preflight by prepareVisionFixture
+	workload := syntheticWorkload{
+		Name: descriptor.Name, Category: descriptor.Category, Version: descriptor.Version,
+		UserPrompt:     "Read the image. Return exactly the four quadrant colors in this order: top-left, top-right, bottom-left, bottom-right. Use lowercase color names separated by comma and space.",
+		Expected:       fixture.Expected,
+		ValidatorKinds: descriptor.ValidatorKinds, ValidatorCount: descriptor.ValidatorCount,
+	}
+	result := WorkloadResult{
+		Name: workload.Name, Category: workload.Category, Version: workload.Version,
+		InputMedia: &InputMediaMeasurement{
+			Encoding: "png", Width: fixture.Width, Height: fixture.Height, EncodedBytes: len(fixture.PNG),
+		},
+		Samples: make([]SampleResult, 0, config.Repetitions),
+	}
+	partial := false
+	for iteration := 1; iteration <= config.Repetitions; iteration++ {
+		if runCtx.Err() != nil {
+			break
+		}
+		sample, exhausted := runVisionSample(runCtx, client, workload, fixture, config, iteration, record)
+		result.Samples = append(result.Samples, sample)
+		if sample.Status != SampleCompleted {
+			partial = true
+		}
+		if exhausted {
+			partial = true
+			break
+		}
+	}
+	return []WorkloadResult{result}, partial
+}
+
+func runVisionSample(runCtx context.Context, client *APIClient, workload syntheticWorkload, fixture VisionFixture, config RequestedConfiguration, iteration int, record *RunRecord) (SampleResult, bool) {
+	started := time.Now()
+	sample := SampleResult{
+		Iteration: iteration, Status: SampleCompleted, Correctness: CorrectnessNotEvaluated,
+		Requests: make([]RequestMeasurement, 0, 1), ValidationChecksExpected: workload.ValidatorCount,
+	}
+	messages := []chatMessage{{
+		Role: "user", Content: workload.UserPrompt,
+		Images: []imagePart{{MIMEType: fixture.MIMEType, Data: fixture.PNG}},
+	}}
+	sample.InputDigest = workloadInputDigest(messages)
+	runner := &sampleRequestRunner{
+		client: client, workload: workload, config: config, record: record, sample: &sample,
+	}
+	result, failed, exhausted := sendRequest(runCtx, runner, messages, false)
+	if failed || exhausted {
+		setSampleFailure(&sample, runCtx)
+		finalizeSample(&sample, started, runCtx, client, config)
+		return sample, exhausted
+	}
+	recordValidationOutcome(&sample, EvaluateWorkloadValidator(
+		ValidatorSpec{Kind: ValidatorExactString, Exact: fixture.Expected}, result.Content, result.ToolCalls,
+	))
+	finalizeSample(&sample, started, runCtx, client, config)
+	return sample, false
+}
+
 // runSingleWorkload executes all repetitions for one workload. It stops at the
 // first context cancellation or budget exhaustion. The returned workload result
 // contains the samples gathered so far; budgetExhausted is true when the sample
@@ -677,6 +836,9 @@ func sendRequest(ctx context.Context, runner *sampleRequestRunner, messages []ch
 	runner.record.OutputTokensReserved += maxTokens
 	result, errorClass := runner.client.Complete(ctx, runner.config.Model, messages, runner.workload, runner.config, maxTokens, allowTools)
 	runner.sample.Requests = append(runner.sample.Requests, result.Measure)
+	if len(runner.sample.Requests) <= runner.workload.ValidatorCount {
+		runner.sample.ValidationChecksAttempted++
+	}
 	runner.sample.InputBytes += result.Measure.PromptBytes
 	runner.sample.OutputBytes += result.Measure.OutputBytes
 	if errorClass != "" {

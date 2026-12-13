@@ -18,6 +18,29 @@ import (
 	"github.com/JakeRoxs/llama-catalog-proxy/internal/modeldiagnostics"
 )
 
+func TestToolChoiceCLIIsBoundedToStandardMode(t *testing.T) {
+	base := []string{"--allow-active-inference-interference", "--endpoint=http://127.0.0.1:1"}
+	for _, choice := range []string{"auto", "required", "none"} {
+		args := append(append([]string(nil), base...), "--tool-choice="+choice)
+		parsed, err := parseRunCommandOptions(args)
+		if err != nil || string(parsed.toolChoice) != choice {
+			t.Fatalf("choice %q parsed=%+v err=%v", choice, parsed, err)
+		}
+	}
+	for _, test := range []struct {
+		args []string
+		want string
+	}{
+		{args: []string{"--tool-choice=unknown"}, want: "--tool-choice must be auto, required, or none"},
+		{args: []string{"--workload-mode=generation", "--tool-choice=auto"}, want: "--tool-choice is only supported in standard workload mode"},
+	} {
+		args := append(append([]string(nil), base...), test.args...)
+		if _, err := parseRunCommandOptions(args); err == nil || !strings.Contains(err.Error(), test.want) {
+			t.Fatalf("args %v error=%v, want %q", args, err, test.want)
+		}
+	}
+}
+
 // testWorkloads mirrors internal/benchmark/syntheticWorkloads so that test
 // records built here pass RunRecord validation. Kept explicit so the CLI tests
 // do not depend on unexported benchmark package symbols.
@@ -121,9 +144,23 @@ func TestRunCommandValidationErrors(t *testing.T) {
 		},
 		{
 			name: "invalid workload mode",
+			args: []string{"--allow-active-inference-interference", "--endpoint=http://127.0.0.1:1", "--workload-mode=future"},
+			want: "workload mode must be standard, retrieval, generation, stress, cache-sequence, or vision",
+		},
+		{
+			name: "vision requires unknown capability acknowledgement",
 			args: []string{"--allow-active-inference-interference", "--endpoint=http://127.0.0.1:1", "--workload-mode=vision"},
-			env:  map[string]string{"LLAMA_CATALOG_DIAGNOSTICS_API_KEY": "test-key"},
-			want: "workload mode must be standard, retrieval, generation, stress, or cache-sequence",
+			want: "vision mode requires --allow-unknown-vision-capability",
+		},
+		{
+			name: "vision rejects streaming",
+			args: []string{"--allow-active-inference-interference", "--allow-unknown-vision-capability", "--endpoint=http://127.0.0.1:1", "--workload-mode=vision", "--stream"},
+			want: "vision mode does not support --stream",
+		},
+		{
+			name: "vision rejects output above bound",
+			args: []string{"--allow-active-inference-interference", "--allow-unknown-vision-capability", "--endpoint=http://127.0.0.1:1", "--workload-mode=vision", "--max-output-tokens=33"},
+			want: "vision output limit must not exceed 32 tokens",
 		},
 		{
 			name: "stress mode requires additional acknowledgement",
@@ -188,6 +225,89 @@ func TestRunCommandValidationErrors(t *testing.T) {
 		},
 	}
 	assertCommandValidationErrors(t, "runCommand", runCommand, tests)
+}
+
+func TestParseVisionRunOptionsRequireAcknowledgementAndPinBounds(t *testing.T) {
+	options, err := parseRunCommandOptions([]string{
+		"--allow-active-inference-interference",
+		"--allow-unknown-vision-capability",
+		"--endpoint=http://127.0.0.1:1",
+		"--workload-mode=vision",
+		"--max-output-tokens=24",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if options.workloadMode != benchmark.WorkloadVision || !options.allowUnknownVision ||
+		options.repetitions != 1 || options.maxOutput != 24 {
+		t.Fatalf("vision CLI options = %+v", options)
+	}
+	if _, err := parseRunCommandOptions([]string{
+		"--allow-active-inference-interference",
+		"--allow-unknown-vision-capability",
+		"--endpoint=http://127.0.0.1:1",
+	}); err == nil || !strings.Contains(err.Error(), "requires --workload-mode=vision") {
+		t.Fatalf("vision capability acknowledgement outside vision mode: %v", err)
+	}
+}
+
+// TestVisionRunDefaultsPinSingleRequestAndBoundedOutput verifies the vision
+// defaults: exactly one request and a 32-token output cap, with no streaming.
+func TestVisionRunDefaultsPinSingleRequestAndBoundedOutput(t *testing.T) {
+	options, err := parseRunCommandOptions([]string{
+		"--allow-active-inference-interference",
+		"--allow-unknown-vision-capability",
+		"--endpoint=http://127.0.0.1:1",
+		"--workload-mode=vision",
+	})
+	if err != nil {
+		t.Fatalf("valid vision invocation rejected: %v", err)
+	}
+	if options.workloadMode != benchmark.WorkloadVision {
+		t.Fatalf("workload mode = %q, want %q", options.workloadMode, benchmark.WorkloadVision)
+	}
+	if options.repetitions != 1 {
+		t.Fatalf("repetitions = %d, want 1 (pinned server-side)", options.repetitions)
+	}
+	if options.maxOutput != benchmark.MaxVisionOutputTokens {
+		t.Fatalf("max output = %d, want %d (pinned default)", options.maxOutput, benchmark.MaxVisionOutputTokens)
+	}
+	if options.streaming {
+		t.Fatal("vision defaults must not enable streaming")
+	}
+	if !options.allowUnknownVision {
+		t.Fatal("acknowledgement flag not recorded")
+	}
+}
+
+// TestVisionRunRejectsRepetitionsOverride verifies that an explicit
+// --repetitions flag is rejected in vision mode, before any client creation.
+func TestVisionRunRejectsRepetitionsOverride(t *testing.T) {
+	_, err := parseRunCommandOptions([]string{
+		"--allow-active-inference-interference",
+		"--allow-unknown-vision-capability",
+		"--endpoint=http://127.0.0.1:1",
+		"--workload-mode=vision",
+		"--repetitions=2",
+	})
+	if err == nil || !strings.Contains(err.Error(), "vision workload uses exactly one request; do not set --repetitions") {
+		t.Fatalf("repetitions override not rejected: err=%v", err)
+	}
+}
+
+// TestVisionRunRejectsExplicitOutputAboveBound verifies that an explicit
+// --max-output-tokens value above the vision bound is rejected at parse time.
+func TestVisionRunRejectsExplicitOutputAboveBound(t *testing.T) {
+	_, err := parseRunCommandOptions([]string{
+		"--allow-active-inference-interference",
+		"--allow-unknown-vision-capability",
+		"--endpoint=http://127.0.0.1:1",
+		"--workload-mode=vision",
+		"--max-output-tokens=33",
+	})
+	if err == nil || !strings.Contains(err.Error(), "vision output limit must not exceed 32 tokens") {
+		t.Fatalf("output cap above bound not rejected: err=%v", err)
+	}
 }
 
 func TestRunCommandStandardModeRemainsDefault(t *testing.T) {

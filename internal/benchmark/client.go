@@ -3,6 +3,7 @@ package benchmark
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -49,10 +50,57 @@ type modelsResponse struct {
 }
 
 type chatMessage struct {
-	Role       string     `json:"role"`
-	Content    string     `json:"content,omitempty"`
-	ToolCallID string     `json:"tool_call_id,omitempty"`
-	ToolCalls  []toolCall `json:"tool_calls,omitempty"`
+	Role       string      `json:"role"`
+	Content    string      `json:"content,omitempty"`
+	ToolCallID string      `json:"tool_call_id,omitempty"`
+	ToolCalls  []toolCall  `json:"tool_calls,omitempty"`
+	Images     []imagePart `json:"-"`
+}
+
+type imagePart struct {
+	MIMEType string
+	Data     []byte
+}
+
+// MarshalJSON preserves the OpenAI-compatible string content shape for text
+// messages and emits the multimodal content array only when images are present.
+func (m chatMessage) MarshalJSON() ([]byte, error) {
+	type textMessage struct {
+		Role       string     `json:"role"`
+		Content    string     `json:"content,omitempty"`
+		ToolCallID string     `json:"tool_call_id,omitempty"`
+		ToolCalls  []toolCall `json:"tool_calls,omitempty"`
+	}
+	if len(m.Images) == 0 {
+		return json.Marshal(textMessage{
+			Role: m.Role, Content: m.Content, ToolCallID: m.ToolCallID, ToolCalls: m.ToolCalls,
+		})
+	}
+	type contentPart struct {
+		Type     string `json:"type"`
+		Text     string `json:"text,omitempty"`
+		ImageURL *struct {
+			URL string `json:"url"`
+		} `json:"image_url,omitempty"`
+	}
+	parts := make([]contentPart, 0, len(m.Images)+1)
+	if m.Content != "" {
+		parts = append(parts, contentPart{Type: "text", Text: m.Content})
+	}
+	for _, image := range m.Images {
+		parts = append(parts, contentPart{
+			Type: "image_url",
+			ImageURL: &struct {
+				URL string `json:"url"`
+			}{URL: "data:" + image.MIMEType + ";base64," + base64.StdEncoding.EncodeToString(image.Data)},
+		})
+	}
+	return json.Marshal(struct {
+		Role       string        `json:"role"`
+		Content    []contentPart `json:"content"`
+		ToolCallID string        `json:"tool_call_id,omitempty"`
+		ToolCalls  []toolCall    `json:"tool_calls,omitempty"`
+	}{Role: m.Role, Content: parts, ToolCallID: m.ToolCallID, ToolCalls: m.ToolCalls})
 }
 
 type toolCall struct {
@@ -262,6 +310,9 @@ func (c *APIClient) Complete(ctx context.Context, model string, messages []chatM
 		MaxTokens:       maxTokens,
 		DiagnosticState: "pending",
 	}
+	if allowTools {
+		measurement.ToolChoice = config.ToolChoice
+	}
 	request, body, err := buildChatRequest(ctx, c.origin, config, model, messages, workload, maxTokens, allowTools)
 	measurement.RequestBytes = len(body)
 	if err != nil {
@@ -283,6 +334,9 @@ func (c *APIClient) Complete(ctx context.Context, model string, messages []chatM
 	if config.Streaming {
 		return readStreamingChat(ctx, config, response, &measurement, responseStarted)
 	}
+	if messagesContainImages(messages) {
+		return readJSONChatResponseLimit(response, &measurement, MaxVisionResponseBytes)
+	}
 	return readJSONChatResponse(response, &measurement)
 }
 
@@ -292,7 +346,11 @@ func (c *APIClient) Complete(ctx context.Context, model string, messages []chatM
 // "request_failed" condition for the caller.
 func buildChatRequest(ctx context.Context, origin *url.URL, config RequestedConfiguration, model string, messages []chatMessage, workload syntheticWorkload, maxTokens int, allowTools bool) (*http.Request, []byte, error) {
 	body, err := json.Marshal(chatRequestBody(config, model, messages, workload, maxTokens, allowTools))
-	if err != nil || len(body) > chatRequestLimit(config) {
+	limit := chatRequestLimit(config)
+	if messagesContainImages(messages) {
+		limit = MaxVisionRequestBytes
+	}
+	if err != nil || len(body) > limit || !validVisionImages(messages) {
 		return nil, nil, errors.New("chat request failed or exceeds the size limit")
 	}
 	u := *origin
@@ -339,6 +397,9 @@ func chatRequestBody(config RequestedConfiguration, model string, messages []cha
 				},
 			},
 		}}
+		if config.ToolChoice != "" {
+			requestBody["tool_choice"] = string(config.ToolChoice)
+		}
 	}
 	return requestBody
 }
@@ -383,10 +444,14 @@ func readStreamingChat(ctx context.Context, config RequestedConfiguration, respo
 
 // readJSONChatResponse reads and classifies a non-streaming chat response.
 func readJSONChatResponse(response *http.Response, measurement *RequestMeasurement) (chatResult, string) {
-	responseBody, readErr := io.ReadAll(io.LimitReader(response.Body, maxChatResponseBytes+1))
+	return readJSONChatResponseLimit(response, measurement, maxChatResponseBytes)
+}
+
+func readJSONChatResponseLimit(response *http.Response, measurement *RequestMeasurement, responseLimit int) (chatResult, string) {
+	responseBody, readErr := io.ReadAll(io.LimitReader(response.Body, int64(responseLimit)+1))
 	measurement.ResponseBytes = len(responseBody)
 	measurement.EndedAt = time.Now()
-	if class := chatResponseErrorClass(readErr, len(responseBody), response.StatusCode); class != "" {
+	if class := chatResponseErrorClassLimit(readErr, len(responseBody), response.StatusCode, responseLimit); class != "" {
 		measurement.ErrorClass = class
 		return chatResult{Measure: *measurement}, class
 	}
@@ -407,10 +472,14 @@ func readJSONChatResponse(response *http.Response, measurement *RequestMeasureme
 // chatResponseErrorClass classifies a non-streaming chat response. An empty
 // class means the response is usable; the caller parses it.
 func chatResponseErrorClass(readErr error, size int, status int) string {
+	return chatResponseErrorClassLimit(readErr, size, status, maxChatResponseBytes)
+}
+
+func chatResponseErrorClassLimit(readErr error, size int, status int, responseLimit int) string {
 	if readErr != nil {
 		return "request_failed"
 	}
-	if size > maxChatResponseBytes {
+	if size > responseLimit {
 		if status >= 200 && status < 300 {
 			return "response_invalid"
 		}
@@ -459,10 +528,34 @@ func chatRequestLimit(config RequestedConfiguration) int {
 	return maxChatRequestBytes
 }
 
+func messagesContainImages(messages []chatMessage) bool {
+	for _, message := range messages {
+		if len(message.Images) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func validVisionImages(messages []chatMessage) bool {
+	for _, message := range messages {
+		for _, image := range message.Images {
+			if image.MIMEType != "image/png" || len(image.Data) == 0 ||
+				len(image.Data) > MaxVisionImageBytes {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func promptBytes(messages []chatMessage) int {
 	total := 0
 	for _, message := range messages {
 		total += len(message.Content)
+		for _, image := range message.Images {
+			total += len(image.Data)
+		}
 		for _, call := range message.ToolCalls {
 			total += len(call.Function.Arguments)
 		}

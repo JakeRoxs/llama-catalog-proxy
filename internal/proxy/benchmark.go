@@ -31,6 +31,8 @@ const (
 	benchmarkJobsPath     = "/benchmark/v1/jobs"
 	benchmarkJobsPrefix   = benchmarkJobsPath + "/"
 	benchmarkCancelSuffix = "/cancel"
+	benchmarkProfilesPath = "/benchmark/v1/experiments/profiles"
+	benchmarkPreviewPath  = "/benchmark/v1/experiments/preview"
 )
 
 // benchmarkCatalogUnavailable is the fail-closed message used when the cached
@@ -183,9 +185,40 @@ func (r *Reloader) dispatchBenchmark(w http.ResponseWriter, req *http.Request) {
 		r.compareBenchmarkRuns(w, req)
 	case req.URL.Path == "/benchmark/v1/catalog" && req.Method == http.MethodGet:
 		r.serveBenchmarkCatalog(w, req)
+	case req.URL.Path == benchmarkProfilesPath && req.Method == http.MethodGet:
+		writeJSON(r.logger, w, http.StatusOK, map[string]any{"profiles": benchmark.ExperimentProfiles()})
+	case req.URL.Path == benchmarkPreviewPath && req.Method == http.MethodPost:
+		r.previewBenchmarkExperiment(w, req)
 	default:
 		http.NotFound(w, req)
 	}
+}
+
+type benchmarkExperimentPreviewRequest struct {
+	ProfileID      string                     `json:"profile_id"`
+	Axes           []benchmark.ExperimentAxis `json:"axes"`
+	CartesianOptIn bool                       `json:"cartesian_opt_in,omitempty"`
+}
+
+func (r *Reloader) previewBenchmarkExperiment(w http.ResponseWriter, req *http.Request) {
+	var input benchmarkExperimentPreviewRequest
+	if err := decodeBenchmarkJSON(req, &input); err != nil {
+		http.Error(w, "invalid experiment preview request", http.StatusBadRequest)
+		return
+	}
+	profile, ok := benchmark.ExperimentProfileByID(input.ProfileID)
+	if !ok {
+		http.Error(w, "unknown experiment profile", http.StatusBadRequest)
+		return
+	}
+	profile.Axes = input.Axes
+	profile.CartesianOptIn = input.CartesianOptIn
+	preview, err := benchmark.PreviewExperimentProfile(profile)
+	if err != nil {
+		http.Error(w, "invalid experiment matrix", http.StatusBadRequest)
+		return
+	}
+	writeJSON(r.logger, w, http.StatusOK, preview)
 }
 
 type benchmarkCSVExportRequest struct {
@@ -447,24 +480,26 @@ func (r *Reloader) startBenchmarkJob(w http.ResponseWriter, req *http.Request) {
 
 // benchmarkJobRequest is the decoded JSON body for starting a benchmark job.
 type benchmarkJobRequest struct {
-	Backend             string                  `json:"backend"`
-	Model               string                  `json:"model"`
-	WorkloadMode        benchmark.WorkloadMode  `json:"workload_mode"`
-	PromptTargetTokens  *int                    `json:"prompt_target_tokens"`
-	NeedlePosition      *float64                `json:"needle_position"`
-	CorpusStyle         string                  `json:"corpus_style"`
-	Seed                *int64                  `json:"seed"`
-	Temperature         *float64                `json:"temperature"`
-	TopP                *float64                `json:"top_p"`
-	MaxOutput           *int                    `json:"max_output_tokens"`
-	Repetitions         *int                    `json:"repetitions"`
-	CacheState          benchmark.CacheState    `json:"cache_state"`
-	TimeBudgetSeconds   *int                    `json:"time_budget_seconds"`
-	TokenBudget         *int                    `json:"token_budget"`
-	AllowInterference   bool                    `json:"allow_interference"`
-	AllowStressWorkload bool                    `json:"allow_stress_workload"`
-	Streaming           bool                    `json:"streaming"`
-	WorkloadSkips       []benchmarkWorkloadSkip `json:"workload_skips"`
+	Backend                      string                   `json:"backend"`
+	Model                        string                   `json:"model"`
+	WorkloadMode                 benchmark.WorkloadMode   `json:"workload_mode"`
+	PromptTargetTokens           *int                     `json:"prompt_target_tokens"`
+	NeedlePosition               *float64                 `json:"needle_position"`
+	CorpusStyle                  string                   `json:"corpus_style"`
+	Seed                         *int64                   `json:"seed"`
+	Temperature                  *float64                 `json:"temperature"`
+	TopP                         *float64                 `json:"top_p"`
+	MaxOutput                    *int                     `json:"max_output_tokens"`
+	Repetitions                  *int                     `json:"repetitions"`
+	CacheState                   benchmark.CacheState     `json:"cache_state"`
+	TimeBudgetSeconds            *int                     `json:"time_budget_seconds"`
+	TokenBudget                  *int                     `json:"token_budget"`
+	AllowInterference            bool                     `json:"allow_interference"`
+	AllowStressWorkload          bool                     `json:"allow_stress_workload"`
+	AllowUnknownVisionCapability bool                     `json:"allow_unknown_vision_capability"`
+	Streaming                    bool                     `json:"streaming"`
+	ToolChoice                   benchmark.ToolChoiceMode `json:"tool_choice,omitempty"`
+	WorkloadSkips                []benchmarkWorkloadSkip  `json:"workload_skips"`
 }
 
 type benchmarkWorkloadSkip struct {
@@ -485,22 +520,27 @@ func decodeBenchmarkJobRequest(req *http.Request, client *benchmark.APIClient) (
 	if err != nil {
 		return benchmark.RunOptions{}, err
 	}
+	if !validBenchmarkToolChoice(mode, input.ToolChoice) {
+		return benchmark.RunOptions{}, errors.New("invalid tool_choice for workload mode")
+	}
 	if err := validateBenchmarkWorkloadSkips(mode, input.WorkloadSkips); err != nil {
 		return benchmark.RunOptions{}, err
 	}
 	options := benchmark.RunOptions{
-		Client:            client,
-		Backend:           input.Backend,
-		Model:             input.Model,
-		TopP:              1,
-		MaxOutput:         64,
-		Repetitions:       1,
-		CacheState:        benchmark.CacheUnknown,
-		TimeBudget:        benchmark.MaxRunDuration,
-		TokenBudget:       benchmark.MaxTotalTokenBudget,
-		AllowInterference: input.AllowInterference,
-		WorkloadMode:      mode,
-		Streaming:         input.Streaming,
+		Client:                       client,
+		Backend:                      input.Backend,
+		Model:                        input.Model,
+		TopP:                         1,
+		MaxOutput:                    64,
+		Repetitions:                  1,
+		CacheState:                   benchmark.CacheUnknown,
+		TimeBudget:                   benchmark.MaxRunDuration,
+		TokenBudget:                  benchmark.MaxTotalTokenBudget,
+		AllowInterference:            input.AllowInterference,
+		WorkloadMode:                 mode,
+		Streaming:                    input.Streaming,
+		AllowUnknownVisionCapability: input.AllowUnknownVisionCapability,
+		ToolChoice:                   input.ToolChoice,
 	}
 	for _, skip := range input.WorkloadSkips {
 		options.WorkloadSkips = append(options.WorkloadSkips, benchmark.WorkloadSkip{
@@ -521,6 +561,10 @@ func decodeBenchmarkJobRequest(req *http.Request, client *benchmark.APIClient) (
 		return benchmark.RunOptions{}, err
 	}
 	return options, nil
+}
+
+func validBenchmarkToolChoice(mode benchmark.WorkloadMode, choice benchmark.ToolChoiceMode) bool {
+	return choice.Valid() && (choice == "" || mode == benchmark.WorkloadStandard)
 }
 
 func validateBenchmarkWorkloadSkips(mode benchmark.WorkloadMode, skips []benchmarkWorkloadSkip) error {
@@ -567,9 +611,30 @@ func applyBenchmarkWorkloadMode(options *benchmark.RunOptions, mode benchmark.Wo
 		return applyStressWorkloadMode(options, input)
 	case benchmark.WorkloadCacheSequence:
 		return applyCacheSequenceWorkloadMode(options, input)
+	case benchmark.WorkloadVision:
+		return applyVisionWorkloadMode(options, input)
 	default:
 		return errors.New("invalid workload mode")
 	}
+}
+
+func applyVisionWorkloadMode(options *benchmark.RunOptions, input *benchmarkJobRequest) error {
+	if benchmarkRetrievalFieldsPresent(input) || input.AllowStressWorkload {
+		return errors.New("vision workload does not accept retrieval settings or stress acknowledgement")
+	}
+	if !input.AllowUnknownVisionCapability {
+		return errors.New("vision workload requires explicit acknowledgement that capability is unknown")
+	}
+	if input.Streaming {
+		return errors.New("vision workload does not support streaming")
+	}
+	if input.MaxOutput != nil && (*input.MaxOutput < 1 || *input.MaxOutput > benchmark.MaxVisionOutputTokens) {
+		return fmt.Errorf("vision output limit must not exceed %d tokens", benchmark.MaxVisionOutputTokens)
+	}
+	options.MaxOutput = benchmark.MaxVisionOutputTokens
+	options.Repetitions = 1
+	options.AllowUnknownVisionCapability = true
+	return nil
 }
 
 // validateStandardWorkloadMode rejects retrieval fields and stress
@@ -683,6 +748,10 @@ func validateBenchmarkLimits(options benchmark.RunOptions) error {
 	} else if options.Repetitions > benchmark.MaxRepetitions {
 		return errors.New("repetitions exceeds maximum allowed value")
 	}
+	if options.WorkloadMode == benchmark.WorkloadVision &&
+		(options.Repetitions != 1 || options.MaxOutput > benchmark.MaxVisionOutputTokens) {
+		return errors.New("vision workload uses exactly one repetition and at most 32 output tokens")
+	}
 	return nil
 }
 
@@ -698,6 +767,8 @@ func normalizeBenchmarkWorkloadMode(mode benchmark.WorkloadMode) (benchmark.Work
 		return benchmark.WorkloadStress, nil
 	case benchmark.WorkloadCacheSequence:
 		return benchmark.WorkloadCacheSequence, nil
+	case benchmark.WorkloadVision:
+		return benchmark.WorkloadVision, nil
 	default:
 		return "", errors.New("invalid workload mode")
 	}

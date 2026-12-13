@@ -114,6 +114,53 @@ func TestRunUsesBoundedSyntheticRequestsAndPersistsNoResponseText(t *testing.T) 
 	assertAllSamplesCorrectAndDiagnosticsAvailable(t, record)
 	assertReportOmitsPrivateText(t, record)
 	assertRunPersistence(t, record)
+	if record.Validation == nil || record.Validation.ExpectedChecks != 7 ||
+		record.Validation.AttemptedChecks != 7 || record.Validation.CompletedChecks != 7 ||
+		record.Validation.PassedChecks != 7 || record.Validation.FailedChecks != 0 {
+		t.Fatalf("validation summary = %+v", record.Validation)
+	}
+}
+
+func TestValidationExpectedDenominatorIncludesFailedAndIncompleteChecks(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/diagnostics/v1/models":
+			snapshot := modeldiagnostics.ModelSnapshot{
+				Identity: modeldiagnostics.ModelIdentity{PublicID: "test-model", BackendID: "default", LocalID: "test-model"},
+				Lifecycle: &modeldiagnostics.ModelLifecycleSnapshot{
+					CurrentState: "ready", Observed: true, ObservedAt: timePointer(time.Now().UTC()),
+				},
+			}
+			_ = json.NewEncoder(w).Encode(modelsResponse{Records: []*modeldiagnostics.ModelSnapshot{&snapshot}})
+		case "/v1/chat/completions":
+			_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"PRIVATE_INVALID_RESPONSE"}}]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	client, err := NewAPIClient(server.URL, "test-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.diagnosticInterval = 0
+	record, err := Run(context.Background(), testRunOptions(client))
+	if err != nil {
+		t.Fatal(err)
+	}
+	summary := record.Validation
+	if summary == nil || summary.ExpectedChecks != 7 || summary.AttemptedChecks != 6 ||
+		summary.CompletedChecks != 6 || summary.PassedChecks != 0 ||
+		summary.FailedChecks != 6 || summary.NotEvaluatedChecks != 1 {
+		t.Fatalf("validation denominator shrank or outcomes were miscounted: %+v", summary)
+	}
+	report, err := json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(report), "PRIVATE_INVALID_RESPONSE") {
+		t.Fatal("validation report persisted generated response text")
+	}
 }
 
 func runBoundedSyntheticBenchmark(t *testing.T) RunRecord {
