@@ -270,45 +270,61 @@ func validateExperimentProfile(profile ExperimentProfile) error {
 }
 
 func experimentCandidates(profile ExperimentProfile) ([]experimentCandidate, error) {
-	candidates := make([]experimentCandidate, 0)
 	if len(profile.Axes) == 0 {
 		return []experimentCandidate{{assignments: []ExperimentAssignment{}}}, nil
 	}
 	if !profile.CartesianOptIn {
-		for _, axis := range profile.Axes {
-			for _, value := range axis.Values {
-				candidates = append(candidates, experimentCandidate{
-					assignments: []ExperimentAssignment{{Field: axis.Field, Value: value}},
-				})
-			}
-		}
-		if len(candidates) > MaxExperimentPreviewRuns {
-			return nil, errors.New("experiment matrix exceeds the run preview limit")
-		}
-		return candidates, nil
+		return independentExperimentCandidates(profile.Axes)
 	}
+	if !experimentProductWithinLimit(profile.Axes) {
+		return nil, errors.New("experiment matrix exceeds the run preview limit")
+	}
+	return cartesianExperimentCandidates(profile.Axes), nil
+}
+
+func independentExperimentCandidates(axes []ExperimentAxis) ([]experimentCandidate, error) {
+	candidates := make([]experimentCandidate, 0)
+	for _, axis := range axes {
+		for _, value := range axis.Values {
+			candidates = append(candidates, experimentCandidate{
+				assignments: []ExperimentAssignment{{Field: axis.Field, Value: value}},
+			})
+		}
+	}
+	if len(candidates) > MaxExperimentPreviewRuns {
+		return nil, errors.New("experiment matrix exceeds the run preview limit")
+	}
+	return candidates, nil
+}
+
+func experimentProductWithinLimit(axes []ExperimentAxis) bool {
 	product := 1
-	for _, axis := range profile.Axes {
+	for _, axis := range axes {
 		if product > MaxExperimentPreviewRuns/len(axis.Values) {
-			return nil, errors.New("experiment matrix exceeds the run preview limit")
+			return false
 		}
 		product *= len(axis.Values)
 	}
+	return true
+}
+
+func cartesianExperimentCandidates(axes []ExperimentAxis) []experimentCandidate {
+	candidates := make([]experimentCandidate, 0)
 	var expand func(int, []ExperimentAssignment)
 	expand = func(index int, selected []ExperimentAssignment) {
-		if index == len(profile.Axes) {
+		if index == len(axes) {
 			candidates = append(candidates, experimentCandidate{
 				assignments: append([]ExperimentAssignment(nil), selected...),
 			})
 			return
 		}
-		axis := profile.Axes[index]
+		axis := axes[index]
 		for _, value := range axis.Values {
 			expand(index+1, append(selected, ExperimentAssignment{Field: axis.Field, Value: value}))
 		}
 	}
 	expand(0, nil)
-	return candidates, nil
+	return candidates
 }
 
 func applyExperimentValue(base ExperimentSettings, field, value string) (ExperimentSettings, error) {
@@ -341,21 +357,7 @@ func applyExperimentValue(base ExperimentSettings, field, value string) (Experim
 		base.TokenBudget = parsed
 		return base, err
 	case "workload_mode":
-		base.WorkloadMode = WorkloadMode(value)
-		if base.WorkloadMode == WorkloadStress {
-			base.StressConsent = true
-			base.Repetitions = StressRepetitions
-		} else if base.WorkloadMode != WorkloadStress {
-			base.StressConsent = false
-		}
-		if base.WorkloadMode == WorkloadCacheSequence {
-			base.Repetitions = CacheSequenceRepetitions
-		}
-		if base.WorkloadMode != WorkloadRetrieval {
-			base.Retrieval = nil
-		} else if base.Retrieval == nil {
-			base.Retrieval = &RetrievalOptions{Seed: 17, Corpus: "technical", TargetTokens: MinRetrievalTargetTokens, Position: 0.5}
-		}
+		return applyExperimentWorkloadMode(base, value)
 	case "cache_state":
 		base.CacheState = CacheState(value)
 	case "streaming":
@@ -363,35 +365,56 @@ func applyExperimentValue(base ExperimentSettings, field, value string) (Experim
 		base.Streaming = parsed
 		return base, err
 	case "retrieval_seed":
-		if base.Retrieval == nil {
-			base.Retrieval = defaultExperimentRetrieval()
-		}
-		parsed, err := strconv.ParseInt(value, 10, 64)
-		base.Retrieval.Seed = parsed
-		return base, err
 	case "retrieval_corpus":
-		if base.Retrieval == nil {
-			base.Retrieval = defaultExperimentRetrieval()
-		}
-		base.Retrieval.Corpus = value
 	case "retrieval_target_tokens":
-		if base.Retrieval == nil {
-			base.Retrieval = defaultExperimentRetrieval()
-		}
-		parsed, err := strconv.Atoi(value)
-		base.Retrieval.TargetTokens = parsed
-		return base, err
 	case "retrieval_position":
-		if base.Retrieval == nil {
-			base.Retrieval = defaultExperimentRetrieval()
-		}
-		parsed, err := strconv.ParseFloat(value, 64)
-		base.Retrieval.Position = parsed
-		return base, err
+		return applyExperimentRetrievalValue(base, field, value)
 	default:
 		return base, errors.New("unsupported experiment field")
 	}
 	return base, nil
+}
+
+func applyExperimentWorkloadMode(base ExperimentSettings, value string) (ExperimentSettings, error) {
+	base.WorkloadMode = WorkloadMode(value)
+	base.StressConsent = base.WorkloadMode == WorkloadStress
+	if base.WorkloadMode == WorkloadStress {
+		base.Repetitions = StressRepetitions
+	}
+	if base.WorkloadMode == WorkloadCacheSequence {
+		base.Repetitions = CacheSequenceRepetitions
+	}
+	if base.WorkloadMode == WorkloadRetrieval {
+		if base.Retrieval == nil {
+			base.Retrieval = defaultExperimentRetrieval()
+		}
+	} else {
+		base.Retrieval = nil
+	}
+	return base, nil
+}
+
+func applyExperimentRetrievalValue(base ExperimentSettings, field, value string) (ExperimentSettings, error) {
+	if base.Retrieval == nil {
+		base.Retrieval = defaultExperimentRetrieval()
+	}
+	switch field {
+	case "retrieval_seed":
+		parsed, err := strconv.ParseInt(value, 10, 64)
+		base.Retrieval.Seed = parsed
+		return base, err
+	case "retrieval_corpus":
+		base.Retrieval.Corpus = value
+	case "retrieval_target_tokens":
+		parsed, err := strconv.Atoi(value)
+		base.Retrieval.TargetTokens = parsed
+		return base, err
+	case "retrieval_position":
+		parsed, err := strconv.ParseFloat(value, 64)
+		base.Retrieval.Position = parsed
+		return base, err
+	}
+	return base, errors.New("unsupported retrieval experiment field")
 }
 
 func defaultExperimentRetrieval() *RetrievalOptions {

@@ -72,18 +72,25 @@ func TestRunPersistsToolChoiceOnlyOnToolRoundTripRequest(t *testing.T) {
 	}
 	for _, workload := range record.Workloads {
 		for _, sample := range workload.Samples {
-			for _, request := range sample.Requests {
-				if workload.Name == "tool_round_trip" {
-					if len(sample.Requests) == 0 || sample.Requests[0].ToolChoice != ToolChoiceRequired {
-						t.Fatalf("tool request choice = %+v", sample.Requests)
-					}
-					if len(sample.Requests) > 1 && sample.Requests[1].ToolChoice != "" {
-						t.Fatalf("tool follow-up request unexpectedly declared a choice = %q", sample.Requests[1].ToolChoice)
-					}
-				} else if request.ToolChoice != "" {
-					t.Fatalf("non-tool workload %q recorded tool choice %q", workload.Name, request.ToolChoice)
-				}
-			}
+			assertToolChoiceRequestEvidence(t, workload, sample)
+		}
+	}
+}
+
+func assertToolChoiceRequestEvidence(t *testing.T, workload WorkloadResult, sample SampleResult) {
+	t.Helper()
+	if workload.Name == "tool_round_trip" {
+		if len(sample.Requests) == 0 || sample.Requests[0].ToolChoice != ToolChoiceRequired {
+			t.Fatalf("tool request choice = %+v", sample.Requests)
+		}
+		if len(sample.Requests) > 1 && sample.Requests[1].ToolChoice != "" {
+			t.Fatalf("tool follow-up request unexpectedly declared a choice = %q", sample.Requests[1].ToolChoice)
+		}
+		return
+	}
+	for _, request := range sample.Requests {
+		if request.ToolChoice != "" {
+			t.Fatalf("non-tool workload %q recorded tool choice %q", workload.Name, request.ToolChoice)
 		}
 	}
 }

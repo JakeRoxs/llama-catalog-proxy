@@ -204,28 +204,39 @@ func applyWorkloadModeConstraints(config *RequestedConfiguration, options RunOpt
 		return fmt.Errorf("cache sequence uses exactly %d repetitions", CacheSequenceRepetitions)
 	}
 	if mode == WorkloadVision {
-		if !options.AllowUnknownVisionCapability {
-			return errors.New("vision workload requires explicit acknowledgement that capability is unknown")
-		}
-		if config.Repetitions != 1 {
-			return errors.New("vision workload uses exactly one repetition")
-		}
-		if options.AllowStressWorkload || options.Streaming {
-			return errors.New("vision workload does not support stress acknowledgement or streaming")
-		}
-		if options.MaxOutput == 0 {
-			config.MaxOutput = MaxVisionOutputTokens
-		}
-		if config.MaxOutput > MaxVisionOutputTokens {
-			return fmt.Errorf("vision workload output limit must not exceed %d tokens", MaxVisionOutputTokens)
+		if err := applyVisionModeConstraints(config, options); err != nil {
+			return err
 		}
 	} else if options.AllowUnknownVisionCapability {
 		return errors.New("unknown vision capability acknowledgement is only valid in vision mode")
 	}
-	if !validToolChoiceMode(options.ToolChoice) {
+	return validateToolChoiceMode(options.ToolChoice, mode)
+}
+
+func applyVisionModeConstraints(config *RequestedConfiguration, options RunOptions) error {
+	if !options.AllowUnknownVisionCapability {
+		return errors.New("vision workload requires explicit acknowledgement that capability is unknown")
+	}
+	if config.Repetitions != 1 {
+		return errors.New("vision workload uses exactly one repetition")
+	}
+	if options.AllowStressWorkload || options.Streaming {
+		return errors.New("vision workload does not support stress acknowledgement or streaming")
+	}
+	if options.MaxOutput == 0 {
+		config.MaxOutput = MaxVisionOutputTokens
+	}
+	if config.MaxOutput > MaxVisionOutputTokens {
+		return fmt.Errorf("vision workload output limit must not exceed %d tokens", MaxVisionOutputTokens)
+	}
+	return nil
+}
+
+func validateToolChoiceMode(choice ToolChoiceMode, mode WorkloadMode) error {
+	if !validToolChoiceMode(choice) {
 		return errors.New("invalid tool choice")
 	}
-	if options.ToolChoice != "" && mode != WorkloadStandard {
+	if choice != "" && mode != WorkloadStandard {
 		return errors.New("tool choice is only supported in standard workload mode")
 	}
 	return nil
@@ -537,16 +548,19 @@ func observePostflightModel(runCtx context.Context, client *APIClient, backend, 
 // single workload. It preserves workload/iteration order and stops at the first
 // budget exhaustion or context cancellation.
 func runWorkloads(runCtx context.Context, client *APIClient, config RequestedConfiguration, record *RunRecord, skips map[string]WorkloadSkip, visionFixture VisionFixture) ([]WorkloadResult, bool) {
-	if config.workloadMode() == WorkloadRetrieval {
+	switch config.workloadMode() {
+	case WorkloadRetrieval:
 		return runRetrievalWorkloads(runCtx, client, config, record)
-	}
-	if config.workloadMode() == WorkloadGeneration || config.workloadMode() == WorkloadStress ||
-		config.workloadMode() == WorkloadCacheSequence {
+	case WorkloadGeneration, WorkloadStress, WorkloadCacheSequence:
 		return runGenerationWorkloads(runCtx, client, config, record)
-	}
-	if config.workloadMode() == WorkloadVision {
+	case WorkloadVision:
 		return runVisionWorkloads(runCtx, client, config, record, visionFixture)
 	}
+	return runStandardWorkloads(runCtx, client, config, record, skips)
+}
+
+func runStandardWorkloads(runCtx context.Context, client *APIClient, config RequestedConfiguration,
+	record *RunRecord, skips map[string]WorkloadSkip) ([]WorkloadResult, bool) {
 	partial := false
 	workloads := make([]WorkloadResult, 0, len(syntheticWorkloads))
 	for _, workload := range syntheticWorkloads {

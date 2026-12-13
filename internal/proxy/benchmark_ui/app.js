@@ -302,7 +302,7 @@ function renderWorkloadResults(content, workloads, record) {
 // identity, so those two columns are always "not reported" rather than zero
 // or inferred from catalog metadata.
 function renderInputMediaEvidence(content, workloads) {
-  const measured = workloads.filter((workload) => workload && workload.input_media);
+  const measured = workloads.filter((workload) => workload?.input_media);
   if (measured.length === 0) return;
   heading(content, "Input media evidence");
   paragraph(content, "Encoding, dimensions, and PNG file bytes come from the benchmark fixture before base64 transport encoding. The vision backend and image-token count are not reported by the benchmark client and remain unknown.");
@@ -322,42 +322,65 @@ function renderInputMediaEvidence(content, workloads) {
 }
 
 function renderSampleEvidence(content, workloads) {
+  renderRequestSampleEvidence(content, workloads);
+  renderStreamingSampleEvidence(content, workloads);
+}
+
+function renderRequestSampleEvidence(content, workloads) {
   const details = table(content, ["Workload", "Iteration", "Status", "Correctness", "Elapsed ms", "Diagnostics", "Transport", "Generation"]);
   for (const workload of workloads) {
     for (const sample of workload.samples || []) {
-      const requests = sample.requests || [];
-      const row = document.createElement("tr");
-      for (const value of [
-        workload.name, sample.iteration, sample.status, sample.correctness,
-        formatMetric(sample.duration_ms),
-        requests.length ? requests.map((r) => r.diagnostic_state || "unknown").join(", ") : "not recorded",
-        requests.length ? requests.map((r) => r.proxy_observation?.transport_outcome || "unknown").join(", ") : "not recorded",
-        requests.length ? requests.map((r) => r.proxy_observation?.generation_outcome || "unknown").join(", ") : "not recorded",
-      ]) cell(row, value);
-      details.appendChild(row);
+      appendRequestSampleRow(details, workload, sample);
     }
   }
+}
+
+function appendRequestSampleRow(details, workload, sample) {
+  const requests = sample.requests || [];
+  const requestValues = requests.length
+    ? requests.map((request) => ({
+      diagnostic: request.diagnostic_state || "unknown",
+      transport: request.proxy_observation?.transport_outcome || "unknown",
+      generation: request.proxy_observation?.generation_outcome || "unknown",
+    }))
+    : null;
+  const row = document.createElement("tr");
+  for (const value of [
+    workload.name, sample.iteration, sample.status, sample.correctness,
+    formatMetric(sample.duration_ms),
+    requestValues ? requestValues.map((request) => request.diagnostic).join(", ") : "not recorded",
+    requestValues ? requestValues.map((request) => request.transport).join(", ") : "not recorded",
+    requestValues ? requestValues.map((request) => request.generation).join(", ") : "not recorded",
+  ]) cell(row, value);
+  details.appendChild(row);
+}
+
+function renderStreamingSampleEvidence(content, workloads) {
   heading(content, "Streaming measurements");
   paragraph(content, "Streaming timings are client-observed relative to request start; unavailable event types remain unknown.");
   const streamTable = table(content, ["Workload", "Iteration", "Request", "Response start ms", "First output ms", "First reasoning ms", "First answer ms", "Stream end ms", "Finish reason", "Prompt tokens", "Completion tokens", "Draft tokens", "Draft accepted", "Error"]);
   for (const workload of workloads) {
     for (const sample of workload.samples || []) {
       for (let index = 0; index < (sample.requests || []).length; index++) {
-        const request = sample.requests[index];
-        const row = document.createElement("tr");
-        for (const value of [
-          workload.name, sample.iteration, index + 1,
-          formatMetric(request.response_start_ms), formatMetric(request.first_output_ms),
-          formatMetric(request.first_reasoning_ms), formatMetric(request.first_answer_ms),
-          formatMetric(request.stream_end_ms), request.finish_reason || "unknown",
-          formatInt(request.stream_prompt_tokens), formatInt(request.stream_completion_tokens),
-          formatInt(request.draft_tokens), formatInt(request.draft_tokens_accepted),
-          request.error_class || "none",
-        ]) cell(row, value);
-        streamTable.appendChild(row);
+        appendStreamingRequestRow(streamTable, workload, sample, index);
       }
     }
   }
+}
+
+function appendStreamingRequestRow(streamTable, workload, sample, index) {
+  const request = sample.requests[index];
+  const row = document.createElement("tr");
+  for (const value of [
+    workload.name, sample.iteration, index + 1,
+    formatMetric(request.response_start_ms), formatMetric(request.first_output_ms),
+    formatMetric(request.first_reasoning_ms), formatMetric(request.first_answer_ms),
+    formatMetric(request.stream_end_ms), request.finish_reason || "unknown",
+    formatInt(request.stream_prompt_tokens), formatInt(request.stream_completion_tokens),
+    formatInt(request.draft_tokens), formatInt(request.draft_tokens_accepted),
+    request.error_class || "none",
+  ]) cell(row, value);
+  streamTable.appendChild(row);
 }
 
 function renderLimitations(content, limitations) {

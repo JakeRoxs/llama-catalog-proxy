@@ -120,9 +120,10 @@ func TestVisionChatRequestRejectsImageAboveRawByteCap(t *testing.T) {
 	message := chatMessage{Role: "user", Content: "describe", Images: []imagePart{{
 		MIMEType: "image/png", Data: bytes.Repeat([]byte{1}, MaxVisionImageBytes+1),
 	}}}
-	request, _, err := buildChatRequest(context.Background(), origin,
-		RequestedConfiguration{Temperature: 0, TopP: 1}, "m", []chatMessage{message},
-		syntheticWorkload{}, 1, false)
+	request, _, err := buildChatRequest(context.Background(), origin, chatRequestOptions{
+		config: RequestedConfiguration{Temperature: 0, TopP: 1}, model: "m",
+		messages: []chatMessage{message}, workload: syntheticWorkload{}, maxTokens: 1,
+	})
 	if err == nil || request != nil {
 		t.Fatalf("oversized raw image accepted: request=%v err=%v", request, err)
 	}

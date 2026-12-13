@@ -119,45 +119,10 @@ type ComparisonReport struct {
 }
 
 func Compare(baseline, candidate RunRecord) (ComparisonReport, error) {
-	if err := baseline.Validate(); err != nil {
-		return ComparisonReport{}, fmt.Errorf("invalid baseline: %w", err)
-	}
-	if err := candidate.Validate(); err != nil {
-		return ComparisonReport{}, fmt.Errorf("invalid candidate: %w", err)
-	}
-	if baseline.WorkloadVersion != candidate.WorkloadVersion {
-		return ComparisonReport{}, errors.New("runs use different workload versions")
+	if err := validateComparableRuns(baseline, candidate); err != nil {
+		return ComparisonReport{}, err
 	}
 	baselineMode := baseline.Requested.workloadMode()
-	candidateMode := candidate.Requested.workloadMode()
-	if baselineMode != candidateMode {
-		return ComparisonReport{}, errors.New("runs use different workload modes")
-	}
-	if baseline.Requested.Streaming != candidate.Requested.Streaming {
-		return ComparisonReport{}, errors.New("runs use different streaming request modes")
-	}
-	if baselineMode == WorkloadRetrieval &&
-		!retrievalSettingsEqual(baseline.Requested.Retrieval, candidate.Requested.Retrieval) {
-		return ComparisonReport{}, errors.New("runs use different retrieval settings")
-	}
-	if baselineMode == WorkloadStandard && baseline.Requested.ToolChoice != candidate.Requested.ToolChoice {
-		return ComparisonReport{}, errors.New("runs use different tool_choice settings")
-	}
-	if baseline.Requested.TokenBudget != candidate.Requested.TokenBudget {
-		return ComparisonReport{}, errors.New("runs use different output-token reservation budgets")
-	}
-	if workload, sample, request, differs := effectiveRequestBudgetMismatch(baseline, candidate); differs {
-		return ComparisonReport{}, fmt.Errorf(
-			"effective output-token budget differs at workload %q sample %d request %d",
-			workload, sample, request,
-		)
-	}
-	if (baselineMode == WorkloadRetrieval || baselineMode == WorkloadGeneration ||
-		baselineMode == WorkloadStress || baselineMode == WorkloadCacheSequence ||
-		baselineMode == WorkloadVision) &&
-		!controlledRequestSettingsEqual(baseline.Requested, candidate.Requested) {
-		return ComparisonReport{}, errors.New("controlled workload runs use different request settings or cache evidence")
-	}
 	specs := baseline.Requested.workloadSpecs()
 	confounders := compareConfounders(baseline, candidate)
 	confounders = append(confounders, skipCoverageConfounders(specs, baseline, candidate)...)
@@ -201,6 +166,49 @@ func Compare(baseline, candidate RunRecord) (ComparisonReport, error) {
 		report.Workloads = append(report.Workloads, comparison)
 	}
 	return report, nil
+}
+
+func validateComparableRuns(baseline, candidate RunRecord) error {
+	if err := baseline.Validate(); err != nil {
+		return fmt.Errorf("invalid baseline: %w", err)
+	}
+	if err := candidate.Validate(); err != nil {
+		return fmt.Errorf("invalid candidate: %w", err)
+	}
+	if baseline.WorkloadVersion != candidate.WorkloadVersion {
+		return errors.New("runs use different workload versions")
+	}
+	baselineMode := baseline.Requested.workloadMode()
+	candidateMode := candidate.Requested.workloadMode()
+	if baselineMode != candidateMode {
+		return errors.New("runs use different workload modes")
+	}
+	if baseline.Requested.Streaming != candidate.Requested.Streaming {
+		return errors.New("runs use different streaming request modes")
+	}
+	if baselineMode == WorkloadRetrieval &&
+		!retrievalSettingsEqual(baseline.Requested.Retrieval, candidate.Requested.Retrieval) {
+		return errors.New("runs use different retrieval settings")
+	}
+	if baselineMode == WorkloadStandard && baseline.Requested.ToolChoice != candidate.Requested.ToolChoice {
+		return errors.New("runs use different tool_choice settings")
+	}
+	if baseline.Requested.TokenBudget != candidate.Requested.TokenBudget {
+		return errors.New("runs use different output-token reservation budgets")
+	}
+	if workload, sample, request, differs := effectiveRequestBudgetMismatch(baseline, candidate); differs {
+		return fmt.Errorf(
+			"effective output-token budget differs at workload %q sample %d request %d",
+			workload, sample, request,
+		)
+	}
+	if (baselineMode == WorkloadRetrieval || baselineMode == WorkloadGeneration ||
+		baselineMode == WorkloadStress || baselineMode == WorkloadCacheSequence ||
+		baselineMode == WorkloadVision) &&
+		!controlledRequestSettingsEqual(baseline.Requested, candidate.Requested) {
+		return errors.New("controlled workload runs use different request settings or cache evidence")
+	}
+	return nil
 }
 
 func effectiveRequestBudgetMismatch(a, b RunRecord) (string, int, int, bool) {

@@ -313,7 +313,9 @@ func (c *APIClient) Complete(ctx context.Context, model string, messages []chatM
 	if allowTools {
 		measurement.ToolChoice = config.ToolChoice
 	}
-	request, body, err := buildChatRequest(ctx, c.origin, config, model, messages, workload, maxTokens, allowTools)
+	request, body, err := buildChatRequest(ctx, c.origin, chatRequestOptions{
+		config: config, model: model, messages: messages, workload: workload, maxTokens: maxTokens, allowTools: allowTools,
+	})
 	measurement.RequestBytes = len(body)
 	if err != nil {
 		return failedRequest(&measurement, "request_failed")
@@ -344,13 +346,23 @@ func (c *APIClient) Complete(ctx context.Context, model string, messages []chatM
 // limit, and constructs the HTTP request. It returns the marshaled body so the
 // caller can record RequestBytes on the success path. Any returned error is a
 // "request_failed" condition for the caller.
-func buildChatRequest(ctx context.Context, origin *url.URL, config RequestedConfiguration, model string, messages []chatMessage, workload syntheticWorkload, maxTokens int, allowTools bool) (*http.Request, []byte, error) {
-	body, err := json.Marshal(chatRequestBody(config, model, messages, workload, maxTokens, allowTools))
-	limit := chatRequestLimit(config)
-	if messagesContainImages(messages) {
+type chatRequestOptions struct {
+	config     RequestedConfiguration
+	model      string
+	messages   []chatMessage
+	workload   syntheticWorkload
+	maxTokens  int
+	allowTools bool
+}
+
+func buildChatRequest(ctx context.Context, origin *url.URL, options chatRequestOptions) (*http.Request, []byte, error) {
+	body, err := json.Marshal(chatRequestBody(options.config, options.model, options.messages,
+		options.workload, options.maxTokens, options.allowTools))
+	limit := chatRequestLimit(options.config)
+	if messagesContainImages(options.messages) {
 		limit = MaxVisionRequestBytes
 	}
-	if err != nil || len(body) > limit || !validVisionImages(messages) {
+	if err != nil || len(body) > limit || !validVisionImages(options.messages) {
 		return nil, nil, errors.New("chat request failed or exceeds the size limit")
 	}
 	u := *origin
@@ -361,7 +373,7 @@ func buildChatRequest(ctx context.Context, origin *url.URL, config RequestedConf
 	if err != nil {
 		return nil, body, err
 	}
-	if config.Streaming {
+	if options.config.Streaming {
 		request.Header.Set("Accept", "text/event-stream")
 	} else {
 		request.Header.Set("Accept", contentTypeJSON)

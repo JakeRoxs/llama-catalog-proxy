@@ -264,6 +264,12 @@ func TestStressRunRequiresGateAndKeepsExistingBounds(t *testing.T) {
 		}
 	}
 
+	assertStressComparisonRules(t, client, record)
+	assertNoPrivateTextInReport(t, mustMarshal(t, record), "stress")
+}
+
+func assertStressComparisonRules(t *testing.T, client *APIClient, record RunRecord) {
+	t.Helper()
 	generationOptions := testRunOptions(client)
 	generationOptions.WorkloadMode = WorkloadGeneration
 	generation, err := Run(context.Background(), generationOptions)
@@ -274,33 +280,43 @@ func TestStressRunRequiresGateAndKeepsExistingBounds(t *testing.T) {
 		!strings.Contains(err.Error(), "different workload modes") {
 		t.Fatalf("stress/generation comparison error = %v", err)
 	}
+
 	compatible := record
 	compatible.RunID = "bench-00000000000000000000000000000041"
 	if _, err := Compare(record, compatible); err != nil {
 		t.Fatalf("compatible stress comparison failed: %v", err)
 	}
+	assertStressStreamingMismatch(t, record, compatible)
+	assertStressVersionMismatch(t, record, compatible)
+}
+
+func assertStressStreamingMismatch(t *testing.T, record, compatible RunRecord) {
+	t.Helper()
 	differentStreamMode := compatible
 	differentStreamMode.Requested.Streaming = true
 	if _, err := Compare(record, differentStreamMode); err == nil ||
 		!strings.Contains(err.Error(), "different streaming request modes") {
 		t.Fatalf("streaming mismatch comparison error = %v", err)
 	}
+}
+
+func assertStressVersionMismatch(t *testing.T, record, compatible RunRecord) {
+	t.Helper()
 	incompatibleVersion := compatible
 	incompatibleVersion.Workloads = append([]WorkloadResult(nil), compatible.Workloads...)
 	incompatibleVersion.Workloads[0].Version = "stress-generation-unsupported"
 	if _, err := Compare(record, incompatibleVersion); err == nil {
 		t.Fatal("stress comparison accepted an unsupported profile version")
 	}
+}
 
-	encoded, err := json.Marshal(record)
+func mustMarshal(t *testing.T, value any) []byte {
+	t.Helper()
+	encoded, err := json.Marshal(value)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, privateText := range []string{generationPrompt, "GENERATION_RESPONSE_PRIVATE_SENTINEL"} {
-		if strings.Contains(string(encoded), privateText) {
-			t.Fatalf("stress report persisted private text %q", privateText)
-		}
-	}
+	return encoded
 }
 
 func TestCacheSequencePreservesOrderedOptionalCacheObservations(t *testing.T) {

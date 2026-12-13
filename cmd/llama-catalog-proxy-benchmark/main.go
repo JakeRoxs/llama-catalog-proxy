@@ -16,6 +16,8 @@ import (
 	"github.com/JakeRoxs/llama-catalog-proxy/internal/benchmark"
 )
 
+const flagMaxOutputTokens = "max-output-tokens"
+
 func main() {
 	if err := execute(os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, "benchmark:", err)
@@ -240,7 +242,7 @@ func parseRunCommandOptions(args []string) (runCommandOptions, error) {
 	repetitions := flags.Int("repetitions", 1, "serial repetitions per normal workload (max 3; stress/cache sequence use fixed counts)")
 	temperature := flags.Float64("temperature", 0, "requested temperature")
 	topP := flags.Float64("top-p", 1, "requested top-p")
-	maxOutput := flags.Int("max-output-tokens", 64, "per-request output cap (max 128)")
+	maxOutput := flags.Int(flagMaxOutputTokens, 64, "per-request output cap (max 128)")
 	tokenBudget := flags.Int("token-budget", benchmark.MaxTotalTokenBudget, "total reserved output-token budget (max 4096)")
 	timeBudget := flags.Duration("time-budget", benchmark.MaxRunDuration, "overall run deadline (max 5m)")
 	cacheState := flags.String("cache-state", "unknown", "operator-declared cache state: unknown, warm, or cold")
@@ -268,28 +270,14 @@ func parseRunCommandOptions(args []string) (runCommandOptions, error) {
 	provided := make(map[string]bool)
 	flags.Visit(func(f *flag.Flag) { provided[f.Name] = true })
 	mode := benchmark.WorkloadMode(*workloadMode)
-	if *toolChoice != "" && mode != benchmark.WorkloadStandard {
-		return runCommandOptions{}, errors.New("--tool-choice is only supported in standard workload mode")
+	validation := runCommandValidation{
+		mode: mode, provided: provided, toolChoice: *toolChoice, allowStress: *allowStress,
+		allowUnknownVision: *allowUnknownVision, maxOutput: *maxOutput,
+		allowInterference: *allowInterference, skips: workloadSkips.skips,
 	}
-	choice := benchmark.ToolChoiceMode(*toolChoice)
-	if !choice.Valid() {
-		return runCommandOptions{}, errors.New("--tool-choice must be auto, required, or none")
-	}
-	if err := validateWorkloadMode(mode, provided, allowStress, allowUnknownVision); err != nil {
+	choice, err := validateRunCommandMode(validation)
+	if err != nil {
 		return runCommandOptions{}, err
-	}
-	if mode == benchmark.WorkloadVision && provided["max-output-tokens"] &&
-		*maxOutput > benchmark.MaxVisionOutputTokens {
-		return runCommandOptions{}, errors.New("vision output limit must not exceed 32 tokens")
-	}
-	if mode != benchmark.WorkloadVision && *allowUnknownVision {
-		return runCommandOptions{}, errors.New("--allow-unknown-vision-capability requires --workload-mode=vision")
-	}
-	if len(workloadSkips.skips) > 0 && mode != benchmark.WorkloadStandard {
-		return runCommandOptions{}, errors.New("workload skips are only valid in standard mode")
-	}
-	if !*allowInterference {
-		return runCommandOptions{}, errors.New("live benchmark requires --allow-active-inference-interference")
 	}
 	if err := validatePositiveLimits(*repetitions, *maxOutput, *tokenBudget, *timeBudget); err != nil {
 		return runCommandOptions{}, err
@@ -315,12 +303,8 @@ func parseRunCommandOptions(args []string) (runCommandOptions, error) {
 		options.repetitions = benchmark.StressRepetitions
 	} else if mode == benchmark.WorkloadCacheSequence {
 		options.repetitions = benchmark.CacheSequenceRepetitions
-	} else if mode == benchmark.WorkloadVision {
-		options.repetitions = 1
-		if !provided["max-output-tokens"] {
-			options.maxOutput = benchmark.MaxVisionOutputTokens
-		}
 	}
+	normalizeVisionOptions(&options, mode, provided)
 	if mode == benchmark.WorkloadRetrieval {
 		options.retrieval = &benchmark.RetrievalOptions{
 			Seed: *seed, Corpus: *corpus, TargetTokens: *targetTokens,
@@ -328,6 +312,54 @@ func parseRunCommandOptions(args []string) (runCommandOptions, error) {
 		}
 	}
 	return options, nil
+}
+
+type runCommandValidation struct {
+	mode               benchmark.WorkloadMode
+	provided           map[string]bool
+	toolChoice         string
+	allowStress        bool
+	allowUnknownVision bool
+	maxOutput          int
+	allowInterference  bool
+	skips              []benchmark.WorkloadSkip
+}
+
+func validateRunCommandMode(validation runCommandValidation) (benchmark.ToolChoiceMode, error) {
+	if validation.toolChoice != "" && validation.mode != benchmark.WorkloadStandard {
+		return "", errors.New("--tool-choice is only supported in standard workload mode")
+	}
+	choice := benchmark.ToolChoiceMode(validation.toolChoice)
+	if !choice.Valid() {
+		return "", errors.New("--tool-choice must be auto, required, or none")
+	}
+	if err := validateWorkloadMode(validation.mode, validation.provided, &validation.allowStress, &validation.allowUnknownVision); err != nil {
+		return "", err
+	}
+	if validation.mode == benchmark.WorkloadVision && validation.provided[flagMaxOutputTokens] &&
+		validation.maxOutput > benchmark.MaxVisionOutputTokens {
+		return "", errors.New("vision output limit must not exceed 32 tokens")
+	}
+	if validation.mode != benchmark.WorkloadVision && validation.allowUnknownVision {
+		return "", errors.New("--allow-unknown-vision-capability requires --workload-mode=vision")
+	}
+	if len(validation.skips) > 0 && validation.mode != benchmark.WorkloadStandard {
+		return "", errors.New("workload skips are only valid in standard mode")
+	}
+	if !validation.allowInterference {
+		return "", errors.New("live benchmark requires --allow-active-inference-interference")
+	}
+	return choice, nil
+}
+
+func normalizeVisionOptions(options *runCommandOptions, mode benchmark.WorkloadMode, provided map[string]bool) {
+	if mode != benchmark.WorkloadVision {
+		return
+	}
+	options.repetitions = 1
+	if !provided[flagMaxOutputTokens] {
+		options.maxOutput = benchmark.MaxVisionOutputTokens
+	}
 }
 
 func runCommandWithDir(args []string, directory string) error {

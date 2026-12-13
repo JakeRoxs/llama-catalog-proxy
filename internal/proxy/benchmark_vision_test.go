@@ -130,14 +130,14 @@ func TestVisionWorkloadDecodeRejectsRepetitionsOverride(t *testing.T) {
 // cap above the vision bound is rejected at decode time, covering both an
 // over-cap value and a below-floor value.
 func TestVisionWorkloadDecodeRejectsOutputCapAboveBound(t *testing.T) {
-	for name, cap := range map[string]int{
+	for name, outputCap := range map[string]int{
 		"above bound": benchmark.MaxVisionOutputTokens + 1,
 		"below floor": 0,
 	} {
-		body := fmt.Sprintf(`{"backend":"local","model":"m","workload_mode":"vision","allow_unknown_vision_capability":true,"max_output_tokens":%d}`, cap)
+		body := fmt.Sprintf(`{"backend":"local","model":"m","workload_mode":"vision","allow_unknown_vision_capability":true,"max_output_tokens":%d}`, outputCap)
 		_, err := decodeVisionRequest(t, body)
 		if err == nil || err.Error() != "vision output limit must not exceed 32 tokens" {
-			t.Errorf("%s cap (%d) not rejected: err=%v", name, cap, err)
+			t.Errorf("%s cap (%d) not rejected: err=%v", name, outputCap, err)
 		}
 	}
 }

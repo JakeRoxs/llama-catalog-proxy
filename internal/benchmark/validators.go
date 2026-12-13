@@ -89,20 +89,9 @@ func EvaluateWorkloadValidator(spec ValidatorSpec, content string, calls []toolC
 	}
 	switch spec.Kind {
 	case ValidatorExactString:
-		if spec.Exact != "" && len(spec.Exact) <= 1024 &&
-			utf8.ValidString(content) && strings.TrimSpace(content) == spec.Exact {
-			outcome.Status = CorrectnessPassed
-		} else {
-			outcome.ErrorClass = "correctness_mismatch"
-		}
+		return validateExactString(spec, content)
 	case ValidatorNumericTolerance:
-		value, err := strconv.ParseFloat(strings.TrimSpace(content), 64)
-		if err == nil && finiteNumber(spec.NumericTarget) && finiteNumber(spec.NumericTolerance) &&
-			spec.NumericTolerance >= 0 && math.Abs(value-spec.NumericTarget) <= spec.NumericTolerance {
-			outcome.Status = CorrectnessPassed
-		} else {
-			outcome.ErrorClass = "numeric_validation_failed"
-		}
+		return validateNumericTolerance(spec, content)
 	case ValidatorJSONFields:
 		valid, class := validateJSONFields(spec, content)
 		if valid {
@@ -123,49 +112,83 @@ func EvaluateWorkloadValidator(spec ValidatorSpec, content string, calls []toolC
 	return outcome
 }
 
+func validateExactString(spec ValidatorSpec, content string) ValidationOutcome {
+	outcome := ValidationOutcome{Kind: spec.Kind, Status: CorrectnessFailed}
+	if spec.Exact != "" && len(spec.Exact) <= 1024 &&
+		utf8.ValidString(content) && strings.TrimSpace(content) == spec.Exact {
+		outcome.Status = CorrectnessPassed
+	} else {
+		outcome.ErrorClass = "correctness_mismatch"
+	}
+	return outcome
+}
+
+func validateNumericTolerance(spec ValidatorSpec, content string) ValidationOutcome {
+	outcome := ValidationOutcome{Kind: spec.Kind, Status: CorrectnessFailed}
+	value, err := strconv.ParseFloat(strings.TrimSpace(content), 64)
+	if err == nil && finiteNumber(spec.NumericTarget) && finiteNumber(spec.NumericTolerance) &&
+		spec.NumericTolerance >= 0 && math.Abs(value-spec.NumericTarget) <= spec.NumericTolerance {
+		outcome.Status = CorrectnessPassed
+	} else {
+		outcome.ErrorClass = "numeric_validation_failed"
+	}
+	return outcome
+}
+
 func validateJSONFields(spec ValidatorSpec, content string) (bool, string) {
 	if len(content) > MaxValidationResponseBytes || !utf8.ValidString(content) ||
 		len(spec.JSONFields) == 0 || len(spec.JSONFields) > MaxValidationJSONFields ||
 		len(spec.SameRecordIDPaths) > MaxValidationJSONFields {
 		return false, "json_validation_failed"
 	}
-	var document any
-	decoder := json.NewDecoder(strings.NewReader(content))
-	decoder.UseNumber()
-	if decoder.Decode(&document) != nil {
-		return false, "json_validation_failed"
-	}
-	var trailing any
-	if err := decoder.Decode(&trailing); err != io.EOF {
+	document, ok := decodeSingleJSONDocument(content)
+	if !ok {
 		return false, "json_validation_failed"
 	}
 	seenFields := make(map[string]bool, len(spec.JSONFields))
 	for _, field := range spec.JSONFields {
-		if !validJSONPath(field.Path) || seenFields[field.Path] || len(field.ExpectedJSON) > 1024 {
+		if !validateJSONField(document, field, seenFields) {
 			return false, "json_validation_failed"
-		}
-		seenFields[field.Path] = true
-		value, ok := jsonPathValue(document, field.Path)
-		if !ok || !matchesJSONFieldType(value, field.Type) {
-			return false, "json_validation_failed"
-		}
-		if field.ExpectedJSON != "" {
-			var expected any
-			expectedDecoder := json.NewDecoder(strings.NewReader(field.ExpectedJSON))
-			expectedDecoder.UseNumber()
-			if expectedDecoder.Decode(&expected) != nil || !jsonValuesEqual(value, expected) {
-				return false, "json_validation_failed"
-			}
-			var extra any
-			if expectedDecoder.Decode(&extra) != io.EOF {
-				return false, "json_validation_failed"
-			}
 		}
 	}
 	if !sameJSONRecordGroup(document, spec.SameRecordIDPaths) {
 		return false, "inconsistent_record_group"
 	}
 	return true, ""
+}
+
+func decodeSingleJSONDocument(content string) (any, bool) {
+	var document any
+	decoder := json.NewDecoder(strings.NewReader(content))
+	decoder.UseNumber()
+	if decoder.Decode(&document) != nil {
+		return nil, false
+	}
+	var trailing any
+	return document, decoder.Decode(&trailing) == io.EOF
+}
+
+func validateJSONField(document any, field JSONFieldExpectation, seen map[string]bool) bool {
+	if !validJSONPath(field.Path) || seen[field.Path] || len(field.ExpectedJSON) > 1024 {
+		return false
+	}
+	seen[field.Path] = true
+	value, ok := jsonPathValue(document, field.Path)
+	if !ok || !matchesJSONFieldType(value, field.Type) {
+		return false
+	}
+	return field.ExpectedJSON == "" || jsonFieldMatchesExpected(value, field.ExpectedJSON)
+}
+
+func jsonFieldMatchesExpected(value any, expectedJSON string) bool {
+	expectedDecoder := json.NewDecoder(strings.NewReader(expectedJSON))
+	expectedDecoder.UseNumber()
+	var expected any
+	if expectedDecoder.Decode(&expected) != nil || !jsonValuesEqual(value, expected) {
+		return false
+	}
+	var extra any
+	return expectedDecoder.Decode(&extra) == io.EOF
 }
 
 func validateToolCall(spec ValidatorSpec, calls []toolCall) bool {
@@ -228,14 +251,21 @@ func validJSONPath(path string) bool {
 		return false
 	}
 	for _, part := range parts {
-		if part == "" || len(part) > 64 {
+		if !validJSONPathPart(part) {
 			return false
 		}
-		for _, c := range part {
-			if !(c == '_' || c == '-' || c >= 'a' && c <= 'z' ||
-				c >= 'A' && c <= 'Z' || c >= '0' && c <= '9') {
-				return false
-			}
+	}
+	return true
+}
+
+func validJSONPathPart(part string) bool {
+	if part == "" || len(part) > 64 {
+		return false
+	}
+	for _, c := range part {
+		if !(c == '_' || c == '-' || c >= 'a' && c <= 'z' ||
+			c >= 'A' && c <= 'Z' || c >= '0' && c <= '9') {
+			return false
 		}
 	}
 	return true

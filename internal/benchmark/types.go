@@ -270,18 +270,25 @@ func (r RunRecord) Validate() error {
 // tool-round-trip workload.
 func (r RunRecord) validateToolChoiceConsistency() error {
 	for _, workload := range r.Workloads {
-		toolWorkload := workloadIsToolWorkload(workload.Name)
-		for _, sample := range workload.Samples {
-			for _, request := range sample.Requests {
-				if request.ToolChoice == "" {
-					continue
-				}
-				if !toolWorkload {
-					return errors.New("benchmark run contains tool-choice evidence on a non-tool workload")
-				}
-				if request.ToolChoice != r.Requested.ToolChoice {
-					return errors.New("benchmark run contains a request tool choice inconsistent with the declared configuration")
-				}
+		if err := validateWorkloadToolChoices(workload, r.Requested.ToolChoice); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateWorkloadToolChoices(workload WorkloadResult, declared ToolChoiceMode) error {
+	toolWorkload := workloadIsToolWorkload(workload.Name)
+	for _, sample := range workload.Samples {
+		for _, request := range sample.Requests {
+			if request.ToolChoice == "" {
+				continue
+			}
+			if !toolWorkload {
+				return errors.New("benchmark run contains tool-choice evidence on a non-tool workload")
+			}
+			if request.ToolChoice != declared {
+				return errors.New("benchmark run contains a request tool choice inconsistent with the declared configuration")
 			}
 		}
 	}
@@ -431,46 +438,65 @@ func (r RunRecord) validateValidationSummary() error {
 		return nil
 	}
 	summary := r.Validation
-	if summary.ExpectedChecks < 0 || summary.AttemptedChecks < 0 ||
+	if !validValidationSummaryCounts(summary) {
+		return errors.New("benchmark run contains an invalid validation summary")
+	}
+	counts, err := validationOutcomeCounts(r.Workloads)
+	if err != nil {
+		return err
+	}
+	if counts.attempted != summary.AttemptedChecks || counts.completed != summary.CompletedChecks ||
+		counts.passed != summary.PassedChecks || counts.failed != summary.FailedChecks {
+		return errors.New("benchmark validation summary does not match sample outcomes")
+	}
+	return nil
+}
+
+func validValidationSummaryCounts(summary *ValidationSummary) bool {
+	return !(summary.ExpectedChecks < 0 || summary.AttemptedChecks < 0 ||
 		summary.CompletedChecks < 0 || summary.PassedChecks < 0 ||
 		summary.FailedChecks < 0 || summary.NotEvaluatedChecks < 0 ||
 		summary.AttemptedChecks > summary.ExpectedChecks ||
 		summary.CompletedChecks > summary.AttemptedChecks ||
 		summary.PassedChecks+summary.FailedChecks != summary.CompletedChecks ||
-		summary.NotEvaluatedChecks != summary.ExpectedChecks-summary.CompletedChecks {
-		return errors.New("benchmark run contains an invalid validation summary")
-	}
-	attempted, completed, passed, failed := 0, 0, 0, 0
-	for _, workload := range r.Workloads {
+		summary.NotEvaluatedChecks != summary.ExpectedChecks-summary.CompletedChecks)
+}
+
+type validationCounts struct {
+	attempted int
+	completed int
+	passed    int
+	failed    int
+}
+
+func validationOutcomeCounts(workloads []WorkloadResult) (validationCounts, error) {
+	var counts validationCounts
+	for _, workload := range workloads {
 		expectedPerSample := workloadValidatorCount(workload.Name)
 		for _, sample := range workload.Samples {
 			if sample.ValidationChecksExpected != expectedPerSample ||
 				sample.ValidationChecksAttempted < 0 ||
 				sample.ValidationChecksAttempted > sample.ValidationChecksExpected ||
 				len(sample.ValidationChecks) > sample.ValidationChecksAttempted {
-				return errors.New("benchmark run contains invalid sample validation checks")
+				return validationCounts{}, errors.New("benchmark run contains invalid sample validation checks")
 			}
-			attempted += sample.ValidationChecksAttempted
+			counts.attempted += sample.ValidationChecksAttempted
 			for _, check := range sample.ValidationChecks {
 				if !validValidatorKind(check.Kind) ||
 					(check.Status != CorrectnessPassed && check.Status != CorrectnessFailed) ||
 					!validValidationErrorClass(check.ErrorClass, check.Status) {
-					return errors.New("benchmark run contains invalid validation outcome")
+					return validationCounts{}, errors.New("benchmark run contains invalid validation outcome")
 				}
-				completed++
+				counts.completed++
 				if check.Status == CorrectnessPassed {
-					passed++
+					counts.passed++
 				} else {
-					failed++
+					counts.failed++
 				}
 			}
 		}
 	}
-	if attempted != summary.AttemptedChecks || completed != summary.CompletedChecks ||
-		passed != summary.PassedChecks || failed != summary.FailedChecks {
-		return errors.New("benchmark validation summary does not match sample outcomes")
-	}
-	return nil
+	return counts, nil
 }
 
 // validateWorkload validates a single workload's metadata and all of its samples.
@@ -537,20 +563,11 @@ func (r RunRecord) validateWorkloadSamples(workload WorkloadResult, requests *in
 		if err := r.validateSample(sample, iterations); err != nil {
 			return err
 		}
-		if r.Requested.workloadMode() == WorkloadVision {
-			if sample.RequestCount > 1 {
-				return errors.New("vision sample exceeded its request limit")
-			}
-			for _, request := range sample.Requests {
-				if request.RequestBytes > MaxVisionRequestBytes ||
-					request.ResponseBytes > MaxVisionResponseBytes ||
-					request.MaxTokens > MaxVisionOutputTokens {
-					return errors.New("vision request exceeded a media workload limit")
-				}
-			}
+		if err := r.validateVisionSampleRequests(sample); err != nil {
+			return err
 		}
 		iterations[sample.Iteration] = true
-		if sample.DurationMS != nil && (math.IsNaN(*sample.DurationMS) || math.IsInf(*sample.DurationMS, 0) || *sample.DurationMS < 0) {
+		if !validSampleDuration(sample.DurationMS) {
 			return errors.New("benchmark run contains an invalid sample duration")
 		}
 		*requests += sample.RequestCount
@@ -559,6 +576,28 @@ func (r RunRecord) validateWorkloadSamples(workload WorkloadResult, requests *in
 		}
 	}
 	return nil
+}
+
+func (r RunRecord) validateVisionSampleRequests(sample SampleResult) error {
+	if r.Requested.workloadMode() != WorkloadVision {
+		return nil
+	}
+	if sample.RequestCount > 1 {
+		return errors.New("vision sample exceeded its request limit")
+	}
+	for _, request := range sample.Requests {
+		if request.RequestBytes > MaxVisionRequestBytes ||
+			request.ResponseBytes > MaxVisionResponseBytes ||
+			request.MaxTokens > MaxVisionOutputTokens {
+			return errors.New("vision request exceeded a media workload limit")
+		}
+	}
+	return nil
+}
+
+func validSampleDuration(duration *float64) bool {
+	return duration == nil ||
+		(!math.IsNaN(*duration) && !math.IsInf(*duration, 0) && *duration >= 0)
 }
 
 // validateSample validates a single sample's fields and request list. The iterations
