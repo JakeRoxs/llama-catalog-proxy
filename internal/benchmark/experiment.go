@@ -347,7 +347,8 @@ func applyExperimentValue(base ExperimentSettings, field, value string) (Experim
 		return base, err
 	case "time_budget_seconds":
 		parsed, err := strconv.ParseInt(value, 10, 64)
-		if err == nil && (parsed < 1 || parsed > int64(MaxRunDuration/time.Second)) {
+		maxInt := int64(^uint(0) >> 1)
+		if err == nil && (parsed < 1 || parsed > int64(MaxRunDuration/time.Second) || parsed > maxInt) {
 			return base, errors.New("time budget outside supported range")
 		}
 		base.TimeBudgetSeconds = int(parsed)
