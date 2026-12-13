@@ -3,6 +3,7 @@
 const byId = (id) => document.getElementById(id);
 let baseline = "";
 let candidate = "";
+const exportSelection = new Set();
 let currentJob = "";
 let timer = null;
 // Generation the pending poll timer was scheduled under; a stale-generation
@@ -117,6 +118,37 @@ async function compareRequest(body) {
   return response.json();
 }
 
+async function exportSelectedRuns() {
+  if (!session || !hasRole("view") || !session.csrf_token) {
+    throw new Error("An admin session with the view role is required to export runs.");
+  }
+  if (exportSelection.size < 1 || exportSelection.size > 20) {
+    throw new Error("Select between 1 and 20 runs for CSV export.");
+  }
+  const response = await fetch("/benchmark/v1/runs/export", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Llama-Catalog-CSRF": session.csrf_token,
+    },
+    body: JSON.stringify({ run_ids: Array.from(exportSelection) }),
+    credentials: "same-origin",
+    cache: "no-store",
+    redirect: "error",
+  });
+  if (!response.ok) throw new Error(`CSV export failed (${response.status}).`);
+  const blob = await response.blob();
+  const url = window.URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = "benchmark-runs-v1.csv";
+  link.hidden = true;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  window.URL.revokeObjectURL(url);
+}
+
 // Admin-session BFF for explicit job mutations only (start, cancel). Reads
 // stay on the session-gated /benchmark/v1 helper above. Authentication rides
 // on the same-origin OIDC session cookie plus the per-session CSRF token.
@@ -224,10 +256,20 @@ function displayRun(record) {
   content.replaceChildren();
   paragraph(content, `Status: ${record.status} · ${record.requested.backend} / ${record.requested.model}`);
   paragraph(content, `Requested mode: ${record.requested.workload_mode == null ? "unknown" : String(record.requested.workload_mode)}`);
+  if (record.requested.tool_choice) {
+    paragraph(content, `Requested tool_choice for tool_round_trip: ${String(record.requested.tool_choice)} (request intent; server-side behavior is not independently verified).`);
+  }
+  if (Array.isArray(record.requested_workloads)) {
+    paragraph(content, `Requested workloads: ${record.requested_workloads.map((item) => item.name).join(", ") || "none"}`);
+  }
+  if (Array.isArray(record.effective_workloads)) {
+    paragraph(content, `Effective workloads: ${record.effective_workloads.map((item) => item.name).join(", ") || "none"}`);
+  }
   paragraph(content, "Requested settings are not proof of effective runtime settings.");
   heading(content, "Workload results");
   renderWorkloadResults(content, workloads, record);
   if (workloads.length === 0) paragraph(content, "No workload evidence was recorded.");
+  renderInputMediaEvidence(content, workloads);
   heading(content, "Sample evidence");
   paragraph(content, "Elapsed time is measured by the benchmark client around each request sequence. Missing proxy observations are unknown.");
   renderSampleEvidence(content, workloads);
@@ -239,12 +281,14 @@ function displayRun(record) {
 }
 
 function renderWorkloadResults(content, workloads, record) {
-  const body = table(content, ["Workload", "Samples", "Passed", "Failed", "Not evaluated", "Incomplete"]);
+  const body = table(content, ["Workload", "Selection", "Samples", "Passed", "Failed", "Not evaluated", "Incomplete"]);
   for (const workload of workloads) {
     const samples = workload.samples || [];
+    const skipped = workload.skipped && typeof workload.skipped === "object";
     const row = document.createElement("tr");
     cell(row, workload.name);
-    cell(row, `${samples.length} / ${record.requested.repetitions}`);
+    cell(row, skipped ? `skipped: ${workload.skipped.reason || "unknown reason"}` : "effective");
+    cell(row, skipped ? "0 / 0" : `${samples.length} / ${record.requested.repetitions}`);
     cell(row, samples.filter((s) => s.correctness === "passed").length);
     cell(row, samples.filter((s) => s.correctness === "failed").length);
     cell(row, samples.filter((s) => s.correctness === "not_evaluated").length);
@@ -253,22 +297,90 @@ function renderWorkloadResults(content, workloads, record) {
   }
 }
 
+// Vision workloads persist bounded fixture media measurements only. The
+// benchmark client records no image-token count and no vision backend
+// identity, so those two columns are always "not reported" rather than zero
+// or inferred from catalog metadata.
+function renderInputMediaEvidence(content, workloads) {
+  const measured = workloads.filter((workload) => workload?.input_media);
+  if (measured.length === 0) return;
+  heading(content, "Input media evidence");
+  paragraph(content, "Encoding, dimensions, and PNG file bytes come from the benchmark fixture before base64 transport encoding. The vision backend and image-token count are not reported by the benchmark client and remain unknown.");
+  const body = table(content, ["Workload", "Encoding", "Width", "Height", "PNG bytes", "Image tokens", "Vision backend"]);
+  for (const workload of measured) {
+    const media = workload.input_media;
+    const row = document.createElement("tr");
+    cell(row, workload.name);
+    cell(row, formatText(media.encoding));
+    cell(row, formatInt(media.width));
+    cell(row, formatInt(media.height));
+    cell(row, formatInt(media.encoded_bytes));
+    cell(row, "not reported");
+    cell(row, "not reported");
+    body.appendChild(row);
+  }
+}
+
 function renderSampleEvidence(content, workloads) {
+  renderRequestSampleEvidence(content, workloads);
+  renderStreamingSampleEvidence(content, workloads);
+}
+
+function renderRequestSampleEvidence(content, workloads) {
   const details = table(content, ["Workload", "Iteration", "Status", "Correctness", "Elapsed ms", "Diagnostics", "Transport", "Generation"]);
   for (const workload of workloads) {
     for (const sample of workload.samples || []) {
-      const requests = sample.requests || [];
-      const row = document.createElement("tr");
-      for (const value of [
-        workload.name, sample.iteration, sample.status, sample.correctness,
-        formatMetric(sample.duration_ms),
-        requests.length ? requests.map((r) => r.diagnostic_state || "unknown").join(", ") : "not recorded",
-        requests.length ? requests.map((r) => r.proxy_observation?.transport_outcome || "unknown").join(", ") : "not recorded",
-        requests.length ? requests.map((r) => r.proxy_observation?.generation_outcome || "unknown").join(", ") : "not recorded",
-      ]) cell(row, value);
-      details.appendChild(row);
+      appendRequestSampleRow(details, workload, sample);
     }
   }
+}
+
+function appendRequestSampleRow(details, workload, sample) {
+  const requests = sample.requests || [];
+  const requestValues = requests.length
+    ? requests.map((request) => ({
+      diagnostic: request.diagnostic_state || "unknown",
+      transport: request.proxy_observation?.transport_outcome || "unknown",
+      generation: request.proxy_observation?.generation_outcome || "unknown",
+    }))
+    : null;
+  const row = document.createElement("tr");
+  for (const value of [
+    workload.name, sample.iteration, sample.status, sample.correctness,
+    formatMetric(sample.duration_ms),
+    requestValues ? requestValues.map((request) => request.diagnostic).join(", ") : "not recorded",
+    requestValues ? requestValues.map((request) => request.transport).join(", ") : "not recorded",
+    requestValues ? requestValues.map((request) => request.generation).join(", ") : "not recorded",
+  ]) cell(row, value);
+  details.appendChild(row);
+}
+
+function renderStreamingSampleEvidence(content, workloads) {
+  heading(content, "Streaming measurements");
+  paragraph(content, "Streaming timings are client-observed relative to request start; unavailable event types remain unknown.");
+  const streamTable = table(content, ["Workload", "Iteration", "Request", "Response start ms", "First output ms", "First reasoning ms", "First answer ms", "Stream end ms", "Finish reason", "Prompt tokens", "Completion tokens", "Draft tokens", "Draft accepted", "Error"]);
+  for (const workload of workloads) {
+    for (const sample of workload.samples || []) {
+      for (let index = 0; index < (sample.requests || []).length; index++) {
+        appendStreamingRequestRow(streamTable, workload, sample, index);
+      }
+    }
+  }
+}
+
+function appendStreamingRequestRow(streamTable, workload, sample, index) {
+  const request = sample.requests[index];
+  const row = document.createElement("tr");
+  for (const value of [
+    workload.name, sample.iteration, index + 1,
+    formatMetric(request.response_start_ms), formatMetric(request.first_output_ms),
+    formatMetric(request.first_reasoning_ms), formatMetric(request.first_answer_ms),
+    formatMetric(request.stream_end_ms), request.finish_reason || "unknown",
+    formatInt(request.stream_prompt_tokens), formatInt(request.stream_completion_tokens),
+    formatInt(request.draft_tokens), formatInt(request.draft_tokens_accepted),
+    request.error_class || "none",
+  ]) cell(row, value);
+  streamTable.appendChild(row);
 }
 
 function renderLimitations(content, limitations) {
@@ -281,6 +393,10 @@ function formatMetric(value) {
 
 function formatInt(value) {
   return typeof value === "number" && Number.isFinite(value) && Number.isInteger(value) ? String(value) : "unknown";
+}
+
+function formatText(value) {
+  return typeof value === "string" && value.trim() !== "" ? value : "unknown";
 }
 
 function derivedRate(tokens, milliseconds) {
@@ -395,65 +511,119 @@ async function refreshRuns() {
   if (generation !== authGeneration) return;
   const rows = byId("runs");
   rows.replaceChildren();
-  if (!result.runs.some((run) => run.run_id === baseline)) baseline = "";
-  if (!result.runs.some((run) => run.run_id === candidate)) candidate = "";
+  syncExportControls(result);
   for (const run of result.runs) {
-    const row = document.createElement("tr");
-    cell(row, run.started_at);
-    cell(row, `${run.backend} / ${run.model}`);
-    cell(row, run.status);
-    const inspect = document.createElement("button");
-    inspect.type = "button";
-    inspect.textContent = publicReadOnlyMode ? "Sign in to inspect" : "View";
-    inspect.addEventListener("click", async () => {
-      if (publicReadOnlyMode) {
-        byId("signin-panel").hidden = false;
-        message("Sign in with the administrator identity provider to inspect full reports or run benchmarks.");
-        return;
-      }
-      const generation = authGeneration;
-      try {
-        const record = await api(`/runs/${encodeURIComponent(run.run_id)}`);
-        if (generation !== authGeneration) return;
-        displayRun(record);
-        message("");
-      } catch (error) {
-        if (generation !== authGeneration) return;
-        handleSessionExpiry(error);
-      }
-    });
-    const action = document.createElement("td");
-    action.appendChild(inspect);
-    row.appendChild(action);
-    for (const side of ["baseline", "candidate"]) {
-      const td = document.createElement("td");
-      td.className = "comparison-column";
-      const radio = document.createElement("input");
-      radio.type = "radio";
-      radio.name = side;
-      radio.value = run.run_id;
-      radio.checked = (side === "baseline" ? baseline : candidate) === run.run_id;
-      radio.setAttribute("aria-label", `${side} ${run.run_id}`);
-      radio.addEventListener("change", () => {
-        if (side === "baseline") baseline = run.run_id;
-        else candidate = run.run_id;
-        byId("compare").disabled = !baseline || !candidate;
-      });
-      td.appendChild(radio);
-      row.appendChild(td);
-    }
-    rows.appendChild(row);
+    appendRunRow(byId("runs"), run, result);
   }
   byId("compare").disabled = !baseline || !candidate;
-  let historyNote;
-  if (result.truncated) {
-    historyNote = "Showing at most 100 reports, selected by file modification time.";
-  } else if (result.runs.length) {
-    historyNote = "Select a report to inspect it or choose two runs to compare.";
-  } else {
-    historyNote = "No saved reports.";
+  byId("history-note").textContent = historyNoteFor(result);
+}
+
+// syncExportControls reconciles the export selection against the live run
+// list and refreshes the export button state.
+function syncExportControls(result) {
+  for (const selected of Array.from(exportSelection)) {
+    if (!result.runs.some((run) => run.run_id === selected)) exportSelection.delete(selected);
   }
-  byId("history-note").textContent = historyNote;
+  byId("export-selected").hidden = publicReadOnlyMode || !hasRole("view");
+  byId("export-selected").disabled = exportSelection.size === 0;
+  if (!result.runs.some((run) => run.run_id === baseline)) baseline = "";
+  if (!result.runs.some((run) => run.run_id === candidate)) candidate = "";
+}
+
+// appendRunRow renders one run summary row, including the inspect button, the
+// CSV export checkbox, and the baseline/candidate radios.
+function appendRunRow(rows, run, result) {
+  const row = document.createElement("tr");
+  cell(row, run.started_at);
+  cell(row, `${run.backend} / ${run.model}`);
+  cell(row, run.status);
+  row.appendChild(runInspectCell(run, result));
+  row.appendChild(runExportCell(run));
+  for (const side of ["baseline", "candidate"]) {
+    row.appendChild(runSideCell(side, run));
+  }
+  rows.appendChild(row);
+}
+
+// runInspectCell builds the inspect button cell for a run row.
+function runInspectCell(run, result) {
+  const td = document.createElement("td");
+  const inspect = document.createElement("button");
+  inspect.type = "button";
+  inspect.textContent = publicReadOnlyMode ? "Sign in to inspect" : "View";
+  inspect.addEventListener("click", async () => {
+    if (publicReadOnlyMode) {
+      byId("signin-panel").hidden = false;
+      message("Sign in with the administrator identity provider to inspect full reports or run benchmarks.");
+      return;
+    }
+    const generation = authGeneration;
+    try {
+      const record = await api(`/runs/${encodeURIComponent(run.run_id)}`);
+      if (generation !== authGeneration) return;
+      displayRun(record);
+      message("");
+    } catch (error) {
+      if (generation !== authGeneration) return;
+      handleSessionExpiry(error);
+    }
+  });
+  td.appendChild(inspect);
+  return td;
+}
+
+// runExportCell builds the CSV export checkbox cell for a run row. The cap of
+// 20 selected runs is enforced here.
+function runExportCell(run) {
+  const td = document.createElement("td");
+  const exportCheckbox = document.createElement("input");
+  exportCheckbox.type = "checkbox";
+  exportCheckbox.setAttribute("aria-label", `Select ${run.run_id} for CSV export`);
+  exportCheckbox.checked = exportSelection.has(run.run_id);
+  exportCheckbox.disabled = publicReadOnlyMode || !hasRole("view");
+  exportCheckbox.addEventListener("change", () => {
+    if (exportCheckbox.checked && exportSelection.size >= 20) {
+      exportCheckbox.checked = false;
+      message("CSV export is limited to 20 selected runs.");
+      return;
+    }
+    if (exportCheckbox.checked) exportSelection.add(run.run_id);
+    else exportSelection.delete(run.run_id);
+    byId("export-selected").disabled = exportSelection.size === 0;
+  });
+  td.appendChild(exportCheckbox);
+  return td;
+}
+
+// runSideCell builds the baseline or candidate radio cell for a run row.
+function runSideCell(side, run) {
+  const td = document.createElement("td");
+  td.className = "comparison-column";
+  const radio = document.createElement("input");
+  radio.type = "radio";
+  radio.name = side;
+  radio.value = run.run_id;
+  radio.checked = (side === "baseline" ? baseline : candidate) === run.run_id;
+  radio.setAttribute("aria-label", `${side} ${run.run_id}`);
+  radio.addEventListener("change", () => {
+    if (side === "baseline") baseline = run.run_id;
+    else candidate = run.run_id;
+    byId("compare").disabled = !baseline || !candidate;
+  });
+  td.appendChild(radio);
+  return td;
+}
+
+// historyNoteFor picks the notice text for the run history list.
+function historyNoteFor(result) {
+  if (result.truncated) {
+    return "Showing at most 100 reports, selected by file modification time.";
+  }
+  if (result.runs.length) {
+    return "Select a report to inspect it or choose two runs to compare.";
+  }
+  return "No saved reports.";
 }
 
 async function enterPublicReadOnlyView() {
@@ -766,12 +936,81 @@ byId("refresh-catalog").addEventListener("click", async () => {
   if (ok) message("Cached catalog refreshed. Discovery is not readiness; nothing was started.");
 });
 
-function updateRetrievalControlsVisibility() {
-  const retrieval = byId("workload-mode").value === "retrieval";
+// Fixed workload modes pin their own bounds; the server enforces the same
+// bounds, so the pin exists to keep the form honest rather than to protect
+// against a malformed request.
+const VISION_REPETITIONS = 1;
+const VISION_MAX_OUTPUT_TOKENS = 32;
+const STREAMING_MAX_OUTPUT_TOKENS = 128;
+const DEFAULT_MAX_OUTPUT_TOKENS = 64;
+
+// True only while vision mode has pinned max output. Leaving the mode restores
+// the editable range without clobbering a value the operator chose
+// independently of the pin.
+let maxOutputPinnedByVision = false;
+let maxOutputBeforeVision = null;
+let streamingBeforeVision = false;
+
+function updateModeControlsVisibility() {
+  const mode = byId("workload-mode").value;
+  const retrieval = mode === "retrieval";
+  const stress = mode === "stress";
+  const cacheSequence = mode === "cache-sequence";
+  const vision = mode === "vision";
+  byId("tool-choice-control").hidden = mode !== "standard";
   byId("retrieval-controls").hidden = !retrieval;
+  byId("stress-controls").hidden = !stress;
+  byId("vision-controls").hidden = !vision;
+  byId("stress-acknowledgement").checked = false;
+  byId("vision-acknowledgement").checked = false;
+  const repetitions = byId("repetitions");
+  const note = byId("repetitions-note");
+  const maxOutput = byId("max-output");
+  const streaming = byId("streaming");
+  if (stress) {
+    repetitions.value = "16";
+    repetitions.max = "16";
+    repetitions.disabled = true;
+    note.textContent = "Fixed at 16 serial requests.";
+  } else if (cacheSequence) {
+    repetitions.value = "3";
+    repetitions.max = "3";
+    repetitions.disabled = true;
+    note.textContent = "Fixed at 3 serial requests.";
+  } else if (vision) {
+    repetitions.value = String(VISION_REPETITIONS);
+    repetitions.max = String(VISION_REPETITIONS);
+    repetitions.disabled = true;
+    if (!maxOutputPinnedByVision) {
+      maxOutputBeforeVision = maxOutput.value;
+      streamingBeforeVision = streaming.checked;
+    }
+    maxOutput.value = String(VISION_MAX_OUTPUT_TOKENS);
+    maxOutput.max = String(VISION_MAX_OUTPUT_TOKENS);
+    maxOutput.disabled = true;
+    // Streaming is unsupported in vision mode, so the opt-in is pinned off.
+    streaming.checked = false;
+    streaming.disabled = true;
+    maxOutputPinnedByVision = true;
+    note.textContent = `Fixed at 1 request with a ${VISION_MAX_OUTPUT_TOKENS}-token output limit. Streaming is not available.`;
+  } else {
+    repetitions.max = "3";
+    repetitions.disabled = false;
+    if (Number(repetitions.value) > 3) repetitions.value = "1";
+    maxOutput.max = String(STREAMING_MAX_OUTPUT_TOKENS);
+    maxOutput.disabled = false;
+    if (maxOutputPinnedByVision) {
+      maxOutput.value = maxOutputBeforeVision || String(DEFAULT_MAX_OUTPUT_TOKENS);
+      streaming.checked = streamingBeforeVision;
+      maxOutputPinnedByVision = false;
+      maxOutputBeforeVision = null;
+    }
+    streaming.disabled = false;
+    note.textContent = "";
+  }
 }
-byId("workload-mode").addEventListener("change", updateRetrievalControlsVisibility);
-updateRetrievalControlsVisibility();
+byId("workload-mode").addEventListener("change", updateModeControlsVisibility);
+updateModeControlsVisibility();
 
 async function loadSession() {
   const response = await fetch("/admin/api/v1/session", {
@@ -994,14 +1233,15 @@ byId("run-form").addEventListener("submit", async (event) => {
   const generation = authGeneration;
   try {
     const mode = byId("workload-mode").value || "standard";
-    const body = {
-      backend: backendID, model: modelID,
-      repetitions: Number(byId("repetitions").value), max_output_tokens: Number(byId("max-output").value),
-      temperature: Number(byId("temperature").value), top_p: Number(byId("top-p").value),
-      time_budget_seconds: Number(byId("time-budget").value), token_budget: Number(byId("token-budget").value),
-      cache_state: byId("cache-state").value, workload_mode: mode, allow_interference: true,
-    };
-    if (mode === "retrieval") applyRetrievalSettings(body);
+    if (mode === "stress" && !byId("stress-acknowledgement").checked) {
+      throw new Error("Stress mode requires the separate 16-request acknowledgement.");
+    }
+    // The proxy exposes no reliable runtime vision-capability signal, so the
+    // operator must acknowledge the unknown explicitly before the run starts.
+    if (mode === "vision" && !byId("vision-acknowledgement").checked) {
+      throw new Error("Vision mode requires acknowledgement that vision capability is unknown.");
+    }
+    const body = buildRunRequestPayload(backendID, modelID, mode);
     const job = await adminBenchmarkRequest("/jobs", body);
     if (generation !== authGeneration) return;
     currentJob = job.id;
@@ -1011,13 +1251,43 @@ byId("run-form").addEventListener("submit", async (event) => {
     // read-retry policy instead of surfacing a hard error.
     await refreshJobAfterMutation();
   } catch (error) {
-    if (generation !== authGeneration) return;
-    syncStartAvailability();
-    message(error.sent
-      ? `${error.message} The outcome may be unknown; refresh job status before considering a retry.`
-      : error.message);
+    handleRunSubmitFailure(error, generation);
   }
 });
+
+// buildRunRequestPayload assembles the job-start body from the form controls.
+// Retrieval controls are attached only in retrieval mode. The unknown-capability
+// acknowledgement is carried only in vision mode; the server rejects it
+// anywhere else, so other modes report it false. Vision mode never streams.
+function buildRunRequestPayload(backendID, modelID, mode) {
+  const vision = mode === "vision";
+  const body = {
+    backend: backendID, model: modelID,
+    repetitions: Number(byId("repetitions").value), max_output_tokens: Number(byId("max-output").value),
+    temperature: Number(byId("temperature").value), top_p: Number(byId("top-p").value),
+    time_budget_seconds: Number(byId("time-budget").value), token_budget: Number(byId("token-budget").value),
+    cache_state: byId("cache-state").value, workload_mode: mode, allow_interference: true,
+    allow_stress_workload: mode === "stress" && byId("stress-acknowledgement").checked,
+    allow_unknown_vision_capability: vision && byId("vision-acknowledgement").checked,
+    streaming: vision ? false : byId("streaming").checked,
+  };
+  if (mode === "retrieval") applyRetrievalSettings(body);
+  if (mode === "standard" && byId("tool-choice").value) {
+    body.tool_choice = byId("tool-choice").value;
+  }
+  return body;
+}
+
+// handleRunSubmitFailure restores the start button and surfaces the failure.
+// A request that the server may have accepted reports the unknown-outcome
+// suffix instead of implying a clean retry.
+function handleRunSubmitFailure(error, generation) {
+  if (generation !== authGeneration) return;
+  syncStartAvailability();
+  message(error.sent
+    ? `${error.message} The outcome may be unknown; refresh job status before considering a retry.`
+    : error.message);
+}
 
 byId("cancel").addEventListener("click", async () => {
   if (!currentJob) return;
@@ -1059,6 +1329,14 @@ async function runComparison() {
 }
 
 byId("compare").addEventListener("click", runComparison);
+byId("export-selected").addEventListener("click", async () => {
+  try {
+    await exportSelectedRuns();
+    message("CSV export downloaded.");
+  } catch (error) {
+    message(error.message);
+  }
+});
 
 if (!window.isSecureContext) {
   byId("security-warning").hidden = false;

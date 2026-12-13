@@ -114,17 +114,19 @@ Each report includes the following logical envelope:
     "config_write": "disabled"
   },
   "coverage": "partial",
-  "observations": [{
-    "identity": {
-      "owner_node_id": "node-a",
-      "backend_id": "local",
-      "local_id": "example-model"
-    },
-    "state": "supported",
-    "observed_at": "2026-11-14T00:00:00Z",
-    "freshness": "fresh",
-    "coverage": "complete"
-  }]
+  "observations": [
+    {
+      "identity": {
+        "owner_node_id": "node-a",
+        "backend_id": "local",
+        "local_id": "example-model"
+      },
+      "state": "supported",
+      "observed_at": "2026-11-14T00:00:00Z",
+      "freshness": "fresh",
+      "coverage": "complete"
+    }
+  ]
 }
 ```
 
@@ -136,7 +138,14 @@ grant in addition to `catalog_read`. Each entry includes `backend_id`, `status` 
 readiness was not supplied; an unknown result has no timestamp. The last completed `/ready` probe is
 the only source; report requests do not cause backend traffic. This is endpoint health evidence, not
 proof that a model is loaded or inference will succeed. Unsupported measurements remain unknown.
-Older v1 peers may omit or ignore this optional field.
+
+Supported model observations may include optional `metadata` from the owner's cached `/v1/models`
+row: `context_length`, `context_window`, `n_ctx` (from `meta.n_ctx`), and an allowlisted `llamaswap`
+object (from `meta.llamaswap`). The object can carry a declared `context_length`, `type` (`model`,
+`peer`, `selector`), `role` (`chat`), and boolean `reasoning` and `vision`. Aliases remain in the
+observation's existing `aliases` field. The aggregate restores each field to its original catalog
+location without changing the public model ID. The limits are independent positive integers; missing
+values are not filled from one another, and none imply verified runtime capacity.
 
 Reports contain only bounded, typed projections, never raw upstream metadata,
 commands, credentials, inference content, or arbitrary peer-supplied URLs. The validator limits the

@@ -282,12 +282,12 @@ func IsAliasModelRow(model map[string]any) bool {
 	return typeName == "alias"
 }
 
-// VisitCachedModelIDs visits explicitly selected cached backends and their
-// canonical model IDs and aliases without copying upstream objects or making
+// VisitCachedModels visits explicitly selected cached backends and projects their
+// canonical model IDs, aliases, and metadata without copying upstream objects or making
 // network requests.
 // Callbacks run under the individual backend's cache lock and must not call
 // back into the service. Context cancellation interrupts lock waits and scans.
-func (s *Service) VisitCachedModelIDs(ctx context.Context, selected map[string]bool, backend func(string, time.Time) error, model func(string, []string) error) error {
+func (s *Service) VisitCachedModels(ctx context.Context, selected map[string]bool, backend func(string, time.Time) error, model func(string, []string, *AdvertisedModelMetadata) error) error {
 	for _, bs := range s.backends {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -295,14 +295,14 @@ func (s *Service) VisitCachedModelIDs(ctx context.Context, selected map[string]b
 		if !selected[bs.ID] {
 			continue
 		}
-		if err := bs.visitCachedModelIDs(ctx, backend, model); err != nil {
+		if err := bs.visitCachedModels(ctx, backend, model); err != nil {
 			return err
 		}
 	}
 	return ctx.Err()
 }
 
-func (bs *backendState) visitCachedModelIDs(ctx context.Context, backend func(string, time.Time) error, model func(string, []string) error) error {
+func (bs *backendState) visitCachedModels(ctx context.Context, backend func(string, time.Time) error, model func(string, []string, *AdvertisedModelMetadata) error) error {
 	if !bs.mu.TryLock() {
 		ticker := time.NewTicker(5 * time.Millisecond)
 		defer ticker.Stop()
@@ -330,7 +330,7 @@ func (bs *backendState) visitCachedModelIDs(ctx context.Context, backend func(st
 			continue
 		}
 		id, _ := row["id"].(string)
-		if err := model(id, ModelAliases(row)); err != nil {
+		if err := model(id, ModelAliases(row), ModelMetadata(row)); err != nil {
 			return err
 		}
 	}

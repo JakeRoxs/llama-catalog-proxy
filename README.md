@@ -147,6 +147,16 @@ Federated model IDs use `@peer/<node>/<backend>/<model>`; the backend and local 
 encode the exact UTF-8 IDs using unpadded base64url. Copy the public ID from the catalog rather than
 constructing it by hand.
 
+### Benchmarks
+
+The benchmark CLI and optional web UI run real inference against a ready model;
+review workload limits and acknowledge possible interference before starting.
+For CLI setup, workload modes (including retrieval, generation, stress,
+cache-sequence, vision), comparison rules, and request-setting semantics, see
+the [benchmark CLI guide on the GitHub
+Wiki](https://github.com/JakeRoxs/llama-catalog-proxy/wiki/Benchmarks-CLI) and
+its [retrieval guide](https://github.com/JakeRoxs/llama-catalog-proxy/wiki/Benchmarks-Retrieval).
+
 ## Development
 
 The proxy uses Go's `net/http` and `httputil.ReverseProxy`, YAML v3 for configuration, and Docker

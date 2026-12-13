@@ -197,11 +197,12 @@ func isLlamaSwapReadOnlyRoute(req *http.Request) bool {
 		return false
 	}
 	switch req.URL.Path {
-	case "/", "/ui", "/api/version", "/api/profiles", "/favicon.ico",
+	case "/", "/ui", "/api/ui/session", "/api/version", "/api/profiles", "/favicon.ico",
 		"/v1/models", "/models", "/running", "/health", "/wol-health",
 		"/metrics", "/logs", "/logs/stream",
 		"/api/events", "/api/events/logs",
 		"/api/metrics/activity", "/api/metrics/stats",
+		"/api/metrics/overview", "/api/metrics/diagnostics",
 		"/api/performance", "/api/hardware", "/api/tailcat", "/api/peers":
 		return true
 	}

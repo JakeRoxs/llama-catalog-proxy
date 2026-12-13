@@ -128,6 +128,270 @@ func TestRetrievalRunExecutesBoundedCorrectWorkload(t *testing.T) {
 	assertRetrievalRunRoundTrip(t, record)
 }
 
+func assertNoPrivateTextInReport(t *testing.T, encoded []byte, label string) {
+	t.Helper()
+	for _, privateText := range []string{generationPrompt, "GENERATION_RESPONSE_PRIVATE_SENTINEL"} {
+		if strings.Contains(string(encoded), privateText) {
+			t.Fatalf("%s report persisted private text %q", label, privateText)
+		}
+	}
+}
+
+func assertGenerationSampleEvidence(t *testing.T, sample SampleResult) {
+	t.Helper()
+	observation := sample.Requests[0].ProxyObservation
+	if observation == nil || observation.PredictedN == nil || observation.PredictedMS == nil ||
+		observation.FirstOutputMs == nil {
+		t.Fatalf("generation request lacks available proxy timing evidence: %+v", observation)
+	}
+}
+
+func assertCacheSequenceSampleOrdering(t *testing.T, workload WorkloadResult) {
+	t.Helper()
+	for i, sample := range workload.Samples {
+		if sample.Iteration != i+1 || sample.RequestCount != 1 || len(sample.Requests) != 1 {
+			t.Fatalf("sequence sample %d out of order or invalid: %+v", i, sample)
+		}
+		if got := sample.Requests[0].ProxyObservation.CachedTokens; got == nil || *got != int64(i+1) {
+			t.Fatalf("sample %d cached-token observation = %v, want %d", i+1, got, i+1)
+		}
+	}
+}
+
+func TestGenerationRunUsesBoundedOutputAndComparesObservedMetrics(t *testing.T) {
+	server := newFakeProxy(t, false)
+	defer server.Close()
+	client, err := NewAPIClient(server.URL, "test-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.diagnosticInterval = 0
+	options := testRunOptions(client)
+	options.WorkloadMode = WorkloadGeneration
+	options.MaxOutput = MaxOutputTokens
+
+	baseline, err := Run(context.Background(), options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	candidate, err := Run(context.Background(), options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if baseline.Status != RunCompleted || len(baseline.Workloads) != 1 {
+		t.Fatalf("baseline status/workloads = %s/%d", baseline.Status, len(baseline.Workloads))
+	}
+	workload := baseline.Workloads[0]
+	if workload.Name != generationWorkloadName ||
+		workload.Category != generationWorkloadCategory ||
+		workload.Version != GenerationWorkloadVersion {
+		t.Fatalf("generation workload identity = %+v", workload)
+	}
+	if len(workload.Samples) != 1 {
+		t.Fatalf("generation samples = %d, want 1", len(workload.Samples))
+	}
+	sample := workload.Samples[0]
+	if sample.Status != SampleCompleted || sample.Correctness != CorrectnessNotEvaluated {
+		t.Fatalf("generation sample status/correctness = %s/%s", sample.Status, sample.Correctness)
+	}
+	if sample.RequestCount != 1 || sample.Requests[0].MaxTokens != MaxOutputTokens ||
+		baseline.OutputTokensReserved != MaxOutputTokens {
+		t.Fatalf("generation output bounds were not applied: %+v", sample)
+	}
+	assertGenerationSampleEvidence(t, sample)
+	encoded, err := json.Marshal(baseline)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertNoPrivateTextInReport(t, encoded, "generation")
+
+	comparison, err := Compare(baseline, candidate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if comparison.WorkloadMode != WorkloadGeneration || len(comparison.Workloads) != 1 {
+		t.Fatalf("generation comparison = %+v", comparison)
+	}
+	metrics := make(map[string]bool)
+	for _, metric := range comparison.Workloads[0].Metrics {
+		metrics[metric.Name] = true
+	}
+	if !metrics["decode_tokens_per_second"] || !metrics["first_output_ms"] {
+		t.Fatalf("generation comparison omitted observed metrics: %v", metrics)
+	}
+}
+
+func TestStressRunRequiresGateAndKeepsExistingBounds(t *testing.T) {
+	server := newFakeProxy(t, false)
+	defer server.Close()
+	client, err := NewAPIClient(server.URL, "test-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.diagnosticInterval = 0
+
+	ungated := testRunOptions(client)
+	ungated.WorkloadMode = WorkloadStress
+	ungated.Repetitions = StressRepetitions
+	if _, err := Run(context.Background(), ungated); err == nil ||
+		!strings.Contains(err.Error(), "stress-load acknowledgement") {
+		t.Fatalf("ungated stress run error = %v", err)
+	}
+
+	options := testRunOptions(client)
+	options.WorkloadMode = WorkloadStress
+	options.Repetitions = StressRepetitions
+	options.AllowStressWorkload = true
+	options.MaxOutput = MaxOutputTokens
+	record, err := Run(context.Background(), options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if record.Status != RunCompleted || record.Requested.WorkloadMode != WorkloadStress ||
+		!record.Requested.StressAcknowledged || record.Requested.Repetitions != StressRepetitions ||
+		record.Requested.Concurrency != RequiredConcurrency {
+		t.Fatalf("stress run profile/config = %s/%+v", record.Status, record.Requested)
+	}
+	workload := record.Workloads[0]
+	if workload.Name != stressWorkloadName || workload.Version != StressWorkloadVersion ||
+		len(workload.Samples) != StressRepetitions || record.OutputTokensReserved != StressRepetitions*MaxOutputTokens {
+		t.Fatalf("stress workload identity/budget = %+v reserved=%d", workload, record.OutputTokensReserved)
+	}
+	for _, sample := range workload.Samples {
+		if sample.Status != SampleCompleted || sample.Correctness != CorrectnessNotEvaluated ||
+			sample.RequestCount != 1 || sample.Requests[0].MaxTokens > MaxOutputTokens {
+			t.Fatalf("stress sample exceeded its execution contract: %+v", sample)
+		}
+	}
+
+	assertStressComparisonRules(t, client, record)
+	assertNoPrivateTextInReport(t, mustMarshal(t, record), "stress")
+}
+
+func assertStressComparisonRules(t *testing.T, client *APIClient, record RunRecord) {
+	t.Helper()
+	generationOptions := testRunOptions(client)
+	generationOptions.WorkloadMode = WorkloadGeneration
+	generation, err := Run(context.Background(), generationOptions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Compare(record, generation); err == nil ||
+		!strings.Contains(err.Error(), "different workload modes") {
+		t.Fatalf("stress/generation comparison error = %v", err)
+	}
+
+	compatible := record
+	compatible.RunID = "bench-00000000000000000000000000000041"
+	if _, err := Compare(record, compatible); err != nil {
+		t.Fatalf("compatible stress comparison failed: %v", err)
+	}
+	assertStressStreamingMismatch(t, record, compatible)
+	assertStressVersionMismatch(t, record, compatible)
+}
+
+func assertStressStreamingMismatch(t *testing.T, record, compatible RunRecord) {
+	t.Helper()
+	differentStreamMode := compatible
+	differentStreamMode.Requested.Streaming = true
+	if _, err := Compare(record, differentStreamMode); err == nil ||
+		!strings.Contains(err.Error(), "different streaming request modes") {
+		t.Fatalf("streaming mismatch comparison error = %v", err)
+	}
+}
+
+func assertStressVersionMismatch(t *testing.T, record, compatible RunRecord) {
+	t.Helper()
+	incompatibleVersion := compatible
+	incompatibleVersion.Workloads = append([]WorkloadResult(nil), compatible.Workloads...)
+	incompatibleVersion.Workloads[0].Version = "stress-generation-unsupported"
+	if _, err := Compare(record, incompatibleVersion); err == nil {
+		t.Fatal("stress comparison accepted an unsupported profile version")
+	}
+}
+
+func mustMarshal(t *testing.T, value any) []byte {
+	t.Helper()
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return encoded
+}
+
+func TestCacheSequencePreservesOrderedOptionalCacheObservations(t *testing.T) {
+	handler := fakeProxyHandler(t, false)
+	state := handler.(*fakeProxyState)
+	state.includeCachedTokens = true
+	server := httptest.NewServer(handler)
+	defer server.Close()
+	client, err := NewAPIClient(server.URL, "test-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.diagnosticInterval = 0
+	options := testRunOptions(client)
+	options.WorkloadMode = WorkloadCacheSequence
+	options.Repetitions = CacheSequenceRepetitions
+	options.CacheState = CacheUnknown
+	record, err := Run(context.Background(), options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if record.Status != RunCompleted || record.Requested.WorkloadMode != WorkloadCacheSequence ||
+		record.Requested.CacheState != CacheUnknown || record.Requested.CacheEvidence != "declared_unverified" {
+		t.Fatalf("cache sequence run metadata = %s/%+v", record.Status, record.Requested)
+	}
+	workload := record.Workloads[0]
+	if workload.Name != cacheSequenceWorkloadName || workload.Version != CacheSequenceWorkloadVersion ||
+		len(workload.Samples) != CacheSequenceRepetitions {
+		t.Fatalf("cache sequence workload = %+v", workload)
+	}
+	assertCacheSequenceSampleOrdering(t, workload)
+
+	candidate := record
+	candidate.RunID = "bench-00000000000000000000000000000042"
+	comparison, err := Compare(record, candidate)
+	if err != nil {
+		t.Fatalf("compatible cache-sequence comparison failed: %v", err)
+	}
+	if comparison.WorkloadMode != WorkloadCacheSequence || len(comparison.Workloads) != 1 {
+		t.Fatalf("cache-sequence comparison = %+v", comparison)
+	}
+	if _, err := Compare(record, comparisonRun("bench-00000000000000000000000000000043", 10, CorrectnessPassed, 0.5, 7000)); err == nil {
+		t.Fatal("cache-sequence comparison accepted a standard-mode run")
+	}
+
+	encoded, err := json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertNoPrivateTextInReport(t, encoded, "cache-sequence")
+}
+
+func TestCacheSequenceKeepsMissingCacheEvidenceUnknown(t *testing.T) {
+	server := newFakeProxy(t, false)
+	defer server.Close()
+	client, err := NewAPIClient(server.URL, "test-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.diagnosticInterval = 0
+	options := testRunOptions(client)
+	options.WorkloadMode = WorkloadCacheSequence
+	options.Repetitions = CacheSequenceRepetitions
+	record, err := Run(context.Background(), options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sample := range record.Workloads[0].Samples {
+		observation := sample.Requests[0].ProxyObservation
+		if observation == nil || observation.CachedTokens != nil {
+			t.Fatalf("missing cached-token evidence was inferred: %+v", observation)
+		}
+	}
+}
+
 // assertRetrievalRunRecord validates status, workload identity, correctness,
 // request bounds, and reported limitations for a completed retrieval run.
 func assertRetrievalRunRecord(t *testing.T, record RunRecord) {

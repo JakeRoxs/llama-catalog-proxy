@@ -3,6 +3,7 @@ package benchmark
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -49,10 +50,57 @@ type modelsResponse struct {
 }
 
 type chatMessage struct {
-	Role       string     `json:"role"`
-	Content    string     `json:"content,omitempty"`
-	ToolCallID string     `json:"tool_call_id,omitempty"`
-	ToolCalls  []toolCall `json:"tool_calls,omitempty"`
+	Role       string      `json:"role"`
+	Content    string      `json:"content,omitempty"`
+	ToolCallID string      `json:"tool_call_id,omitempty"`
+	ToolCalls  []toolCall  `json:"tool_calls,omitempty"`
+	Images     []imagePart `json:"-"`
+}
+
+type imagePart struct {
+	MIMEType string
+	Data     []byte
+}
+
+// MarshalJSON preserves the OpenAI-compatible string content shape for text
+// messages and emits the multimodal content array only when images are present.
+func (m chatMessage) MarshalJSON() ([]byte, error) {
+	type textMessage struct {
+		Role       string     `json:"role"`
+		Content    string     `json:"content,omitempty"`
+		ToolCallID string     `json:"tool_call_id,omitempty"`
+		ToolCalls  []toolCall `json:"tool_calls,omitempty"`
+	}
+	if len(m.Images) == 0 {
+		return json.Marshal(textMessage{
+			Role: m.Role, Content: m.Content, ToolCallID: m.ToolCallID, ToolCalls: m.ToolCalls,
+		})
+	}
+	type contentPart struct {
+		Type     string `json:"type"`
+		Text     string `json:"text,omitempty"`
+		ImageURL *struct {
+			URL string `json:"url"`
+		} `json:"image_url,omitempty"`
+	}
+	parts := make([]contentPart, 0, len(m.Images)+1)
+	if m.Content != "" {
+		parts = append(parts, contentPart{Type: "text", Text: m.Content})
+	}
+	for _, image := range m.Images {
+		parts = append(parts, contentPart{
+			Type: "image_url",
+			ImageURL: &struct {
+				URL string `json:"url"`
+			}{URL: "data:" + image.MIMEType + ";base64," + base64.StdEncoding.EncodeToString(image.Data)},
+		})
+	}
+	return json.Marshal(struct {
+		Role       string        `json:"role"`
+		Content    []contentPart `json:"content"`
+		ToolCallID string        `json:"tool_call_id,omitempty"`
+		ToolCalls  []toolCall    `json:"tool_calls,omitempty"`
+	}{Role: m.Role, Content: parts, ToolCallID: m.ToolCallID, ToolCalls: m.ToolCalls})
 }
 
 type toolCall struct {
@@ -252,6 +300,9 @@ func (c *APIClient) waitDiagnosticSlot(ctx context.Context) error {
 	return nil
 }
 
+// Complete sends one chat-completions request and classifies the outcome. It
+// coordinates the request build, transport, and response classification; each
+// stage lives in its own helper so the branches remain reviewable.
 func (c *APIClient) Complete(ctx context.Context, model string, messages []chatMessage, workload syntheticWorkload, config RequestedConfiguration, maxTokens int, allowTools bool) (chatResult, string) {
 	measurement := RequestMeasurement{
 		StartedAt:       time.Now(),
@@ -259,13 +310,87 @@ func (c *APIClient) Complete(ctx context.Context, model string, messages []chatM
 		MaxTokens:       maxTokens,
 		DiagnosticState: "pending",
 	}
+	if allowTools {
+		measurement.ToolChoice = config.ToolChoice
+	}
+	request, body, err := buildChatRequest(ctx, c.origin, chatRequestOptions{
+		config: config, model: model, messages: messages, workload: workload, maxTokens: maxTokens, allowTools: allowTools,
+	})
+	measurement.RequestBytes = len(body)
+	if err != nil {
+		return failedRequest(&measurement, "request_failed")
+	}
+	response, err := c.http.Do(request)
+	measurement.EndedAt = time.Now()
+	if err != nil {
+		class := classifyChatTransportError(ctx)
+		measurement.ErrorClass = class
+		return chatResult{Measure: measurement}, class
+	}
+	defer response.Body.Close()
+	responseStarted := measurement.EndedAt
+	measurement.HTTPStatus = response.StatusCode
+	if requestID := response.Header.Get("X-Request-ID"); validRequestID(requestID) {
+		measurement.RequestID = requestID
+	}
+	if config.Streaming {
+		return readStreamingChat(ctx, config, response, &measurement, responseStarted)
+	}
+	if messagesContainImages(messages) {
+		return readJSONChatResponseLimit(response, &measurement, MaxVisionResponseBytes)
+	}
+	return readJSONChatResponse(response, &measurement)
+}
+
+// buildChatRequest marshals the chat request body, enforces the request size
+// limit, and constructs the HTTP request. It returns the marshaled body so the
+// caller can record RequestBytes on the success path. Any returned error is a
+// "request_failed" condition for the caller.
+type chatRequestOptions struct {
+	config     RequestedConfiguration
+	model      string
+	messages   []chatMessage
+	workload   syntheticWorkload
+	maxTokens  int
+	allowTools bool
+}
+
+func buildChatRequest(ctx context.Context, origin *url.URL, options chatRequestOptions) (*http.Request, []byte, error) {
+	body, err := json.Marshal(chatRequestBody(options.config, options.model, options.messages,
+		options.workload, options.maxTokens, options.allowTools))
+	limit := chatRequestLimit(options.config)
+	if messagesContainImages(options.messages) {
+		limit = MaxVisionRequestBytes
+	}
+	if err != nil || len(body) > limit || !validVisionImages(options.messages) {
+		return nil, nil, errors.New("chat request failed or exceeds the size limit")
+	}
+	u := *origin
+	u.Path = "/v1/chat/completions"
+	u.RawPath = ""
+	u.RawQuery = ""
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), bytes.NewReader(body))
+	if err != nil {
+		return nil, body, err
+	}
+	if options.config.Streaming {
+		request.Header.Set("Accept", "text/event-stream")
+	} else {
+		request.Header.Set("Accept", contentTypeJSON)
+	}
+	request.Header.Set("Content-Type", contentTypeJSON)
+	return request, body, nil
+}
+
+// chatRequestBody assembles the OpenAI-compatible chat-completions payload.
+func chatRequestBody(config RequestedConfiguration, model string, messages []chatMessage, workload syntheticWorkload, maxTokens int, allowTools bool) map[string]any {
 	requestBody := map[string]any{
 		"model":       model,
 		"messages":    messages,
 		"temperature": config.Temperature,
 		"top_p":       config.TopP,
 		"max_tokens":  maxTokens,
-		"stream":      false,
+		"stream":      config.Streaming,
 	}
 	if workload.ReasoningEffort != "" {
 		requestBody["reasoning_effort"] = workload.ReasoningEffort
@@ -284,73 +409,118 @@ func (c *APIClient) Complete(ctx context.Context, model string, messages []chatM
 				},
 			},
 		}}
-	}
-	body, err := json.Marshal(requestBody)
-	if err != nil || len(body) > chatRequestLimit(config) {
-		measurement.EndedAt = time.Now()
-		measurement.ErrorClass = "request_failed"
-		return chatResult{Measure: measurement}, "request_failed"
-	}
-	measurement.RequestBytes = len(body)
-	u := *c.origin
-	u.Path = "/v1/chat/completions"
-	u.RawPath = ""
-	u.RawQuery = ""
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), bytes.NewReader(body))
-	if err != nil {
-		measurement.EndedAt = time.Now()
-		measurement.ErrorClass = "request_failed"
-		return chatResult{Measure: measurement}, "request_failed"
-	}
-	request.Header.Set("Accept", contentTypeJSON)
-	request.Header.Set("Content-Type", contentTypeJSON)
-	response, err := c.http.Do(request)
-	measurement.EndedAt = time.Now()
-	if err != nil {
-		switch {
-		case errors.Is(ctx.Err(), context.Canceled):
-			measurement.ErrorClass = "request_canceled"
-			return chatResult{Measure: measurement}, "request_canceled"
-		case errors.Is(ctx.Err(), context.DeadlineExceeded):
-			measurement.ErrorClass = "request_timeout"
-			return chatResult{Measure: measurement}, "request_timeout"
-		default:
-			measurement.ErrorClass = "request_failed"
-			return chatResult{Measure: measurement}, "request_failed"
+		if config.ToolChoice != "" {
+			requestBody["tool_choice"] = string(config.ToolChoice)
 		}
 	}
-	defer response.Body.Close()
-	measurement.EndedAt = time.Now()
-	measurement.HTTPStatus = response.StatusCode
-	if requestID := response.Header.Get("X-Request-ID"); validRequestID(requestID) {
-		measurement.RequestID = requestID
+	return requestBody
+}
+
+// classifyChatTransportError maps a transport failure of the chat request to
+// its stable error class.
+func classifyChatTransportError(ctx context.Context) string {
+	switch {
+	case errors.Is(ctx.Err(), context.Canceled):
+		return "request_canceled"
+	case errors.Is(ctx.Err(), context.DeadlineExceeded):
+		return "request_timeout"
+	default:
+		return "request_failed"
 	}
-	responseBody, readErr := io.ReadAll(io.LimitReader(response.Body, maxChatResponseBytes+1))
+}
+
+// failedRequest stamps a failed request measurement and returns it with the
+// given error class.
+func failedRequest(measurement *RequestMeasurement, class string) (chatResult, string) {
+	measurement.EndedAt = time.Now()
+	measurement.ErrorClass = class
+	return chatResult{Measure: *measurement}, class
+}
+
+// readStreamingChat handles the SSE path of Complete. It reports the
+// streaming parse result and its error class.
+func readStreamingChat(ctx context.Context, config RequestedConfiguration, response *http.Response, measurement *RequestMeasurement, responseStarted time.Time) (chatResult, string) {
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		responseBody, readErr := io.ReadAll(io.LimitReader(response.Body, maxChatResponseBytes+1))
+		measurement.ResponseBytes = len(responseBody)
+		measurement.EndedAt = time.Now()
+		class := "request_failed"
+		if readErr == nil && len(responseBody) > maxChatResponseBytes {
+			class = "stream_limit"
+		}
+		measurement.ErrorClass = class
+		return chatResult{Measure: *measurement}, class
+	}
+	return readStreamingCompletion(ctx, response.Body, measurement.StartedAt, responseStarted, *measurement)
+}
+
+// readJSONChatResponse reads and classifies a non-streaming chat response.
+func readJSONChatResponse(response *http.Response, measurement *RequestMeasurement) (chatResult, string) {
+	return readJSONChatResponseLimit(response, measurement, maxChatResponseBytes)
+}
+
+func readJSONChatResponseLimit(response *http.Response, measurement *RequestMeasurement, responseLimit int) (chatResult, string) {
+	responseBody, readErr := io.ReadAll(io.LimitReader(response.Body, int64(responseLimit)+1))
 	measurement.ResponseBytes = len(responseBody)
 	measurement.EndedAt = time.Now()
-	if readErr != nil || len(responseBody) > maxChatResponseBytes || response.StatusCode < 200 || response.StatusCode >= 300 {
-		measurement.ErrorClass = "request_failed"
-		if readErr == nil && response.StatusCode >= 200 && response.StatusCode < 300 {
-			measurement.ErrorClass = "response_invalid"
-		}
-		return chatResult{Measure: measurement}, measurement.ErrorClass
+	if class := chatResponseErrorClassLimit(readErr, len(responseBody), response.StatusCode, responseLimit); class != "" {
+		measurement.ErrorClass = class
+		return chatResult{Measure: *measurement}, class
 	}
-	var completion chatResponse
-	if err := json.Unmarshal(responseBody, &completion); err != nil || len(completion.Choices) == 0 {
+	completion, ok := decodeChatCompletion(responseBody)
+	if !ok {
 		measurement.ErrorClass = "response_invalid"
-		return chatResult{Measure: measurement}, "response_invalid"
+		return chatResult{Measure: *measurement}, "response_invalid"
 	}
 	choice := completion.Choices[0]
+	measurement.OutputBytes = chatOutputBytes(choice)
+	return chatResult{
+		Content:   choice.Message.Content,
+		ToolCalls: choice.Message.ToolCalls,
+		Measure:   *measurement,
+	}, ""
+}
+
+// chatResponseErrorClass classifies a non-streaming chat response. An empty
+// class means the response is usable; the caller parses it.
+func chatResponseErrorClass(readErr error, size int, status int) string {
+	return chatResponseErrorClassLimit(readErr, size, status, maxChatResponseBytes)
+}
+
+func chatResponseErrorClassLimit(readErr error, size int, status int, responseLimit int) string {
+	if readErr != nil {
+		return "request_failed"
+	}
+	if size > responseLimit {
+		if status >= 200 && status < 300 {
+			return "response_invalid"
+		}
+		return "request_failed"
+	}
+	if status < 200 || status >= 300 {
+		return "request_failed"
+	}
+	return ""
+}
+
+// decodeChatCompletion parses a chat-completions response body and reports
+// whether it contains at least one choice.
+func decodeChatCompletion(body []byte) (chatResponse, bool) {
+	var completion chatResponse
+	if err := json.Unmarshal(body, &completion); err != nil || len(completion.Choices) == 0 {
+		return chatResponse{}, false
+	}
+	return completion, true
+}
+
+// chatOutputBytes counts the measured output bytes of a chat choice: its
+// content plus every tool call's serialized arguments.
+func chatOutputBytes(choice chatChoice) int {
 	outputBytes := len(choice.Message.Content)
 	for _, call := range choice.Message.ToolCalls {
 		outputBytes += len(call.Function.Arguments)
 	}
-	measurement.OutputBytes = outputBytes
-	return chatResult{
-		Content:   choice.Message.Content,
-		ToolCalls: choice.Message.ToolCalls,
-		Measure:   measurement,
-	}, ""
+	return outputBytes
 }
 
 func (c *APIClient) attachObservation(ctx context.Context, measurement *RequestMeasurement, backend string) {
@@ -370,10 +540,34 @@ func chatRequestLimit(config RequestedConfiguration) int {
 	return maxChatRequestBytes
 }
 
+func messagesContainImages(messages []chatMessage) bool {
+	for _, message := range messages {
+		if len(message.Images) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func validVisionImages(messages []chatMessage) bool {
+	for _, message := range messages {
+		for _, image := range message.Images {
+			if image.MIMEType != "image/png" || len(image.Data) == 0 ||
+				len(image.Data) > MaxVisionImageBytes {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func promptBytes(messages []chatMessage) int {
 	total := 0
 	for _, message := range messages {
 		total += len(message.Content)
+		for _, image := range message.Images {
+			total += len(image.Data)
+		}
 		for _, call := range message.ToolCalls {
 			total += len(call.Function.Arguments)
 		}

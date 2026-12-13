@@ -534,10 +534,63 @@ func newTwoPeerBackend(t *testing.T, id string, events chan<- peerInferenceEvent
 
 func servePeerExchangeCatalog(w http.ResponseWriter, id string) {
 	if id == "model-b" {
-		_, _ = io.WriteString(w, `{"data":[{"id":"model-b","meta":{"llamaswap":{"aliases":["model-b-alias"]}}}]}`)
+		_, _ = io.WriteString(w, `{"data":[{
+			"id":"model-b","context_length":393216,"context_window":262144,"private":"not exported",
+			"meta":{"n_ctx":245760,"private":"not exported","llamaswap":{
+				"aliases":["model-b-alias"],"type":"model","role":"chat","reasoning":true,
+				"vision":false,"context_length":131072,"private":"not exported"
+			}}
+		}]}`)
 		return
 	}
 	_, _ = fmt.Fprintf(w, `{"data":[{"id":%q}]}`, id)
+}
+
+func TestTwoPeerModelListPreservesAdvertisedMetadata(t *testing.T) {
+	h := newTwoPeerExchangeHarness(t)
+	list := func(server *httptest.Server, id string) map[string]any {
+		t.Helper()
+		response, err := server.Client().Get(server.URL + "/v1/models")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer response.Body.Close()
+		var models struct {
+			Data []map[string]any `json:"data"`
+		}
+		if response.StatusCode != http.StatusOK {
+			t.Fatalf("model list status = %d", response.StatusCode)
+		}
+		if err := json.NewDecoder(response.Body).Decode(&models); err != nil {
+			t.Fatal(err)
+		}
+		for _, model := range models.Data {
+			if model["id"] == id {
+				return model
+			}
+		}
+		t.Fatalf("model list missing unchanged public ID %q", id)
+		return nil
+	}
+
+	row := list(h.clientServerA, "bigboi/model-b")
+	got, err := json.Marshal(map[string]any{
+		"context_length": row["context_length"], "context_window": row["context_window"], "meta": row["meta"],
+	})
+	const want = `{"context_length":393216,"context_window":262144,"meta":{"llamaswap":{"aliases":["model-b-alias"],"context_length":131072,"reasoning":true,"role":"chat","type":"model","vision":false},"n_ctx":245760}}`
+	if err != nil || string(got) != want {
+		t.Fatalf("remote metadata = %s, err = %v; want %s", got, err, want)
+	}
+	if _, ok := row["private"]; ok {
+		t.Fatal("remote row carried private upstream fields")
+	}
+
+	unknown := list(h.clientServer, "udms/model-a")
+	for _, key := range []string{"context_length", "context_window", "meta"} {
+		if _, ok := unknown[key]; ok {
+			t.Errorf("remote model without metadata gained %q", key)
+		}
+	}
 }
 
 func servePeerExchangeLocalInference(t *testing.T, w http.ResponseWriter, request *http.Request, localInference *atomic.Int32) {

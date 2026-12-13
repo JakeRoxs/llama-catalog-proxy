@@ -38,8 +38,26 @@ func newBenchmarkAPIFixture(t *testing.T) *benchmarkAPIFixture {
 		started:    make(chan struct{}),
 		release:    make(chan struct{}),
 	}
+	fixture.server = newBenchmarkFakeBackend(t, fixture)
+	fixture.path = writeBenchmarkFixtureConfig(t, fixture)
+	fixture.installBenchmarkSessions()
+	handler := benchmarkFixtureHandler(t, fixture.reloader)
+	handler.catalog.RefreshBackendModels(t.Context(), []string{"local"}, time.Minute)
+	if len(handler.catalog.BackendModels()) == 0 {
+		t.Fatal("benchmark catalog warm-up returned no models")
+	}
+	// Warm-up consumed backend catalog fetches; job tests assert zero calls.
+	fixture.calls.Store(0)
+	t.Cleanup(fixture.reloader.Stop)
+	return fixture
+}
+
+// newBenchmarkFakeBackend starts the fake llama-swap backend that the fixture
+// proxies against and registers its cleanup with the test.
+func newBenchmarkFakeBackend(t *testing.T, fixture *benchmarkAPIFixture) *httptest.Server {
+	t.Helper()
 	var once sync.Once
-	fixture.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		fixture.calls.Add(1)
 		switch req.URL.Path {
 		case "/diagnostics/v1/models":
@@ -61,15 +79,22 @@ func newBenchmarkAPIFixture(t *testing.T) *benchmarkAPIFixture {
 	}))
 	t.Cleanup(func() {
 		close(fixture.release)
-		fixture.server.Close()
+		server.Close()
 	})
+	return server
+}
 
+// writeBenchmarkFixtureConfig writes the fixture proxy config, loads the
+// reloader from it, and stores the resulting reloader and config path on the
+// fixture.
+func writeBenchmarkFixtureConfig(t *testing.T, fixture *benchmarkAPIFixture) string {
+	t.Helper()
 	directory := t.TempDir()
 	if err := os.Chmod(directory, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	fixture.path = configPath(t)
-	fixture.configText = fmt.Sprintf(`default_backend: local
+	path := configPath(t)
+	configText := fmt.Sprintf(`default_backend: local
 backends: {local: {url: %q}}
 diagnostics_api_key: %q
 benchmark: {proxy_origin: %q, report_directory: %q, public_read_only: true}
@@ -79,32 +104,45 @@ management_ui:
   client_secret: %q
   redirect_url: "https://catalog.example/admin/auth/callback"
   role_groups: {view: ["viewers"], operate: ["operators"]}
-`, fixture.server.URL, fixture.diagnostic, fixture.server.URL, directory, strings.Repeat("s", 32))
-	if err := os.WriteFile(fixture.path, []byte(fixture.configText), 0o600); err != nil {
+ `, fixture.server.URL, fixture.diagnostic, fixture.server.URL, directory, strings.Repeat("s", 32))
+	if err := os.WriteFile(path, []byte(configText), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	reloader, _, err := NewReloader(fixture.path, discardLogger(), nil, nil, nil, nil, nil)
+	fixture.configText = configText
+	reloader, _, err := NewReloader(path, discardLogger(), nil, nil, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	fixture.reloader = reloader
+	return path
+}
+
+// benchmarkFixtureHandler returns the request handler installed by the
+// fixture's reloader.
+func benchmarkFixtureHandler(t *testing.T, reloader *Reloader) *Handler {
+	t.Helper()
 	state := reloader.state.Load()
 	handler, ok := state.handler.(*Handler)
 	if !ok {
 		t.Fatal("reloader state did not install a handler")
 	}
-	handler.catalog.RefreshBackendModels(t.Context(), []string{"local"}, time.Minute)
-	if len(handler.catalog.BackendModels()) == 0 {
-		t.Fatal("benchmark catalog warm-up returned no models")
-	}
-	// Warm-up consumed backend catalog fetches; job tests assert zero calls.
-	fixture.calls.Store(0)
+	return handler
+}
+
+// installBenchmarkSessions registers fixed view and operate admin sessions so
+// tests can address roles by name.
+func (f *benchmarkAPIFixture) installBenchmarkSessions() {
 	now := time.Now()
-	reloader.adminAuth.sessions["view"] = adminSession{subject: "viewer-1", roles: []string{"view"},
+	f.reloader.adminAuth.sessions["view"] = adminSession{subject: "viewer-1", roles: []string{"view"},
 		csrf: "view-csrf", lastSeen: now, expiresAt: now.Add(time.Hour)}
-	reloader.adminAuth.sessions["operate"] = adminSession{subject: "operator-1", roles: []string{"operate"},
+	f.reloader.adminAuth.sessions["operate"] = adminSession{subject: "operator-1", roles: []string{"operate"},
 		csrf: "operate-csrf", lastSeen: now, expiresAt: now.Add(time.Hour)}
-	fixture.request = func(method, path, role, csrf, origin, body string) *httptest.ResponseRecorder {
+	f.request = f.benchmarkRequest()
+}
+
+// benchmarkRequest returns the fixture's HTTP request helper.
+func (f *benchmarkAPIFixture) benchmarkRequest() func(method, path, role, csrf, origin, body string) *httptest.ResponseRecorder {
+	return func(method, path, role, csrf, origin, body string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(method, "http://proxy.test"+path, strings.NewReader(body))
 		if role != "" {
 			req.AddCookie(&http.Cookie{Name: adminSessionCookie, Value: role})
@@ -115,13 +153,11 @@ management_ui:
 		if origin != "" {
 			req.Header.Set("Origin", origin)
 		}
-		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(contentTypeHeader, contentTypeJSON)
 		recorder := httptest.NewRecorder()
-		fixture.reloader.ServeHTTP(recorder, req)
+		f.reloader.ServeHTTP(recorder, req)
 		return recorder
 	}
-	t.Cleanup(fixture.reloader.Stop)
-	return fixture
 }
 
 func serveBenchmarkModelObservation(t *testing.T, w http.ResponseWriter, req *http.Request, diagnostic string, model string) {
@@ -181,6 +217,28 @@ func TestBenchmarkCatalogDiscovery(t *testing.T) {
 	}
 }
 
+func TestBenchmarkExperimentPreviewDoesNotStartInference(t *testing.T) {
+	fixture := newBenchmarkAPIFixture(t)
+	profiles := fixture.request(http.MethodGet, benchmarkProfilesPath, "view", "", "https://proxy.test", "")
+	if profiles.Code != http.StatusOK ||
+		!strings.Contains(profiles.Body.String(), `"standard-default-v1"`) {
+		t.Fatalf("experiment profiles = %d %s", profiles.Code, profiles.Body.String())
+	}
+	body := `{"profile_id":"standard-default-v1","axes":[{"field":"top_p","values":["0.8","1"]}]}`
+	preview := fixture.request(http.MethodPost, benchmarkPreviewPath, "view", "view-csrf", "https://proxy.test", body)
+	if preview.Code != http.StatusOK {
+		t.Fatalf("experiment preview = %d %s", preview.Code, preview.Body.String())
+	}
+	for _, want := range []string{`"planned_runs":2`, `"total_planned_requests":14`, `"effective_configuration_state":"unknown_not_observed"`} {
+		if !strings.Contains(preview.Body.String(), want) {
+			t.Fatalf("preview missing %s: %s", want, preview.Body.String())
+		}
+	}
+	if fixture.calls.Load() != 0 {
+		t.Fatalf("experiment preview started backend inference: %d backend calls", fixture.calls.Load())
+	}
+}
+
 // TestBenchmarkLegacyBearerCannotAuthorize verifies the retired benchmark
 // bearer credential no longer authorizes anything: a request carrying a
 // well-formed Bearer token but no administrator session is rejected 401.
@@ -214,7 +272,14 @@ func TestDecodeBenchmarkJobRequestWorkloadModes(t *testing.T) {
 		req.Header.Set("Content-Type", "application/json")
 		return decodeBenchmarkJobRequest(req, nil)
 	}
+	assertStandardModeDecode(t, decode)
+	assertRetrievalModeDecode(t, decode)
+	assertFixedModeDecode(t, decode)
+	assertRejectedWorkloadModes(t, decode)
+}
 
+func assertStandardModeDecode(t *testing.T, decode func(string) (benchmark.RunOptions, error)) {
+	t.Helper()
 	standard, err := decode(`{"backend":"local","model":"m","allow_interference":true}`)
 	if err != nil {
 		t.Fatalf("omitted mode rejected: %v", err)
@@ -222,7 +287,21 @@ func TestDecodeBenchmarkJobRequestWorkloadModes(t *testing.T) {
 	if standard.WorkloadMode != benchmark.WorkloadStandard || standard.Retrieval != nil {
 		t.Fatalf("omitted mode mapped to %+v", standard)
 	}
+	streaming, err := decode(`{"backend":"local","model":"m","allow_interference":true,"streaming":true}`)
+	if err != nil || !streaming.Streaming {
+		t.Fatalf("streaming opt-in = %v, err=%v", streaming.Streaming, err)
+	}
+	withSkip, err := decode(`{"backend":"local","model":"m","allow_interference":true,"workload_skips":[{"workload":"reasoning_control_low","reason":"operator_excluded","evidence":"operator excluded"}]}`)
+	if err != nil || len(withSkip.WorkloadSkips) != 1 ||
+		withSkip.WorkloadSkips[0].Workload != "reasoning_control_low" ||
+		withSkip.WorkloadSkips[0].Reason != benchmark.SkipReasonOperatorExcluded {
+		t.Fatalf("operator-declared skip mapped to %+v, err=%v", withSkip.WorkloadSkips, err)
+	}
+	assertRejectedWorkloadSkips(t)
+}
 
+func assertRetrievalModeDecode(t *testing.T, decode func(string) (benchmark.RunOptions, error)) {
+	t.Helper()
 	retrieval, err := decode(`{"backend":"local","model":"m","allow_interference":true,"workload_mode":"retrieval","prompt_target_tokens":8192,"needle_position":0.75,"corpus_style":"technical","seed":42}`)
 	if err != nil {
 		t.Fatalf("retrieval mode rejected: %v", err)
@@ -233,15 +312,81 @@ func TestDecodeBenchmarkJobRequestWorkloadModes(t *testing.T) {
 		retrieval.Retrieval.MaxRequestBytes != benchmark.MaxRetrievalRequestBytes {
 		t.Fatalf("retrieval mode mapped to %+v", retrieval)
 	}
+}
 
+func assertFixedModeDecode(t *testing.T, decode func(string) (benchmark.RunOptions, error)) {
+	t.Helper()
+	generation, err := decode(`{"backend":"local","model":"m","allow_interference":true,"workload_mode":"generation"}`)
+	if err != nil || generation.WorkloadMode != benchmark.WorkloadGeneration ||
+		generation.Retrieval != nil || generation.Repetitions != 1 {
+		t.Fatalf("generation mode = %+v, err=%v", generation, err)
+	}
+	stress, err := decode(`{"backend":"local","model":"m","allow_interference":true,"workload_mode":"stress","allow_stress_workload":true}`)
+	if err != nil || stress.WorkloadMode != benchmark.WorkloadStress ||
+		!stress.AllowStressWorkload || stress.Repetitions != benchmark.StressRepetitions {
+		t.Fatalf("stress mode = %+v, err=%v", stress, err)
+	}
+	cacheSequence, err := decode(`{"backend":"local","model":"m","allow_interference":true,"workload_mode":"cache-sequence"}`)
+	if err != nil || cacheSequence.WorkloadMode != benchmark.WorkloadCacheSequence ||
+		cacheSequence.Retrieval != nil || cacheSequence.Repetitions != benchmark.CacheSequenceRepetitions {
+		t.Fatalf("cache-sequence mode = %+v, err=%v", cacheSequence, err)
+	}
+	vision, err := decode(`{"backend":"local","model":"m","allow_interference":true,"workload_mode":"vision","allow_unknown_vision_capability":true}`)
+	if err != nil || vision.WorkloadMode != benchmark.WorkloadVision ||
+		!vision.AllowUnknownVisionCapability || vision.Repetitions != 1 ||
+		vision.MaxOutput != benchmark.MaxVisionOutputTokens {
+		t.Fatalf("vision mode = %+v, err=%v", vision, err)
+	}
+}
+
+func assertRejectedWorkloadModes(t *testing.T, decode func(string) (benchmark.RunOptions, error)) {
+	t.Helper()
 	for name, body := range map[string]string{
-		"unknown mode":                      `{"backend":"local","model":"m","allow_interference":true,"workload_mode":"future"}`,
-		"missing retrieval fields":          `{"backend":"local","model":"m","allow_interference":true,"workload_mode":"retrieval"}`,
-		"retrieval fields in standard mode": `{"backend":"local","model":"m","allow_interference":true,"prompt_target_tokens":4096}`,
+		"unknown mode":                                      `{"backend":"local","model":"m","allow_interference":true,"workload_mode":"future"}`,
+		"missing retrieval fields":                          `{"backend":"local","model":"m","allow_interference":true,"workload_mode":"retrieval"}`,
+		"retrieval fields in standard mode":                 `{"backend":"local","model":"m","allow_interference":true,"prompt_target_tokens":4096}`,
+		"retrieval fields in generation mode":               `{"backend":"local","model":"m","allow_interference":true,"workload_mode":"generation","prompt_target_tokens":4096}`,
+		"stress missing acknowledgement":                    `{"backend":"local","model":"m","allow_interference":true,"workload_mode":"stress"}`,
+		"stress acknowledgement outside stress":             `{"backend":"local","model":"m","allow_interference":true,"allow_stress_workload":true}`,
+		"stress repetitions differ":                         `{"backend":"local","model":"m","allow_interference":true,"workload_mode":"stress","allow_stress_workload":true,"repetitions":3}`,
+		"cache-sequence repetitions differ":                 `{"backend":"local","model":"m","allow_interference":true,"workload_mode":"cache-sequence","repetitions":1}`,
+		"vision missing unknown-capability acknowledgement": `{"backend":"local","model":"m","allow_interference":true,"workload_mode":"vision"}`,
+		"vision streaming":                                  `{"backend":"local","model":"m","allow_interference":true,"workload_mode":"vision","allow_unknown_vision_capability":true,"streaming":true}`,
+		"vision repetitions overridden":                     `{"backend":"local","model":"m","allow_interference":true,"workload_mode":"vision","allow_unknown_vision_capability":true,"repetitions":2}`,
+		"vision output cap exceeds bound":                   `{"backend":"local","model":"m","allow_interference":true,"workload_mode":"vision","allow_unknown_vision_capability":true,"max_output_tokens":33}`,
 	} {
 		if _, err := decode(body); err == nil {
 			t.Errorf("%s was accepted", name)
 		}
+	}
+}
+
+// assertRejectedWorkloadSkips verifies validateBenchmarkWorkloadSkips rejects
+// unknown workloads, unknown reasons, duplicates, non-standard modes, and
+// oversized evidence.
+func assertRejectedWorkloadSkips(t *testing.T) {
+	t.Helper()
+	for name, skips := range map[string][]benchmarkWorkloadSkip{
+		"unknown workload": {{Workload: "not_registered", Reason: benchmark.SkipReasonOperatorExcluded, Evidence: "operator excluded"}},
+		"unknown reason":   {{Workload: "reasoning_control_low", Reason: benchmark.SkipReason("unknown"), Evidence: "evidence"}},
+		"duplicate workload": {
+			{Workload: "reasoning_control_low", Reason: benchmark.SkipReasonOperatorExcluded, Evidence: "first"},
+			{Workload: "reasoning_control_low", Reason: benchmark.SkipReasonOperatorExcluded, Evidence: "second"},
+		},
+	} {
+		if err := validateBenchmarkWorkloadSkips(benchmark.WorkloadStandard, skips); err == nil {
+			t.Errorf("%s skip was accepted", name)
+		}
+	}
+	if err := validateBenchmarkWorkloadSkips(benchmark.WorkloadGeneration, []benchmarkWorkloadSkip{{
+		Workload: "reasoning_control_low", Reason: benchmark.SkipReasonOperatorExcluded, Evidence: "operator excluded",
+	}}); err == nil {
+		t.Fatal("non-standard mode accepted declared workload skip")
+	}
+	if err := validateBenchmarkWorkloadSkips(benchmark.WorkloadStandard, []benchmarkWorkloadSkip{{
+		Workload: "reasoning_control_low", Reason: benchmark.SkipReasonOperatorExcluded, Evidence: strings.Repeat("x", 257),
+	}}); err == nil {
+		t.Fatal("oversized skip evidence was accepted")
 	}
 }
 
@@ -288,7 +433,11 @@ func assertBenchmarkUIAndInvalidRequests(t *testing.T, fixture *benchmarkAPIFixt
 	page := fixture.request(http.MethodGet, "/benchmark/", "", "", "", "")
 	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), "Benchmark Lab") ||
 		!strings.Contains(page.Header().Get("Content-Security-Policy"), "script-src 'self'") ||
-		!strings.Contains(page.Body.String(), `data-public-read-only="true"`) {
+		!strings.Contains(page.Body.String(), `data-public-read-only="true"`) ||
+		!strings.Contains(page.Body.String(), `value="generation"`) ||
+		!strings.Contains(page.Body.String(), `value="stress"`) ||
+		!strings.Contains(page.Body.String(), `value="cache-sequence"`) ||
+		!strings.Contains(page.Body.String(), "I separately authorize the fixed 16-request stress workload.") {
 		t.Fatalf("benchmark page = %d, CSP %q", page.Code, page.Header().Get("Content-Security-Policy"))
 	}
 	for _, asset := range []string{"/benchmark/app.js", "/benchmark/style.css"} {
@@ -312,6 +461,11 @@ func assertBenchmarkUIAndInvalidRequests(t *testing.T, fixture *benchmarkAPIFixt
 		{"operate", "operate-csrf", "", `{"backend":"local","model":"m","allow_interference":true,"workload_mode":"unknown"}`, http.StatusBadRequest},
 		{"operate", "operate-csrf", "", `{"backend":"local","model":"m","allow_interference":true,"workload_mode":"retrieval","prompt_target_tokens":1,"needle_position":0.5,"corpus_style":"repetitive","seed":1}`, http.StatusBadRequest},
 		{"operate", "operate-csrf", "", `{"backend":"local","model":"m","allow_interference":true,"workload_mode":"retrieval","prompt_target_tokens":4096,"needle_position":0.5,"corpus_style":"unsupported","seed":1}`, http.StatusBadRequest},
+		{"operate", "operate-csrf", "", `{"backend":"local","model":"m","allow_interference":true,"workload_mode":"generation","prompt_target_tokens":4096}`, http.StatusBadRequest},
+		{"operate", "operate-csrf", "", `{"backend":"local","model":"m","allow_interference":true,"workload_mode":"stress"}`, http.StatusBadRequest},
+		{"operate", "operate-csrf", "", `{"backend":"local","model":"m","allow_interference":true,"workload_mode":"stress","allow_stress_workload":true,"repetitions":3}`, http.StatusBadRequest},
+		{"operate", "operate-csrf", "", `{"backend":"local","model":"m","allow_interference":true,"workload_mode":"cache-sequence","repetitions":1}`, http.StatusBadRequest},
+		{"operate", "operate-csrf", "", `{"backend":"local","model":"m","allow_interference":true,"workload_mode":"cache-sequence","seed":1}`, http.StatusBadRequest},
 	} {
 		response := fixture.request(http.MethodPost, "/benchmark/v1/jobs", invalid.role, invalid.csrf, invalid.origin, invalid.body)
 		if response.Code != invalid.status {
@@ -380,6 +534,16 @@ func waitForCanceledBenchmark(t *testing.T, fixture *benchmarkAPIFixture, jobID 
 
 func assertBenchmarkReportAccess(t *testing.T, fixture *benchmarkAPIFixture, runID, jobID string) {
 	t.Helper()
+	assertBenchmarkRunListingAccess(t, fixture, runID, jobID)
+	assertBenchmarkCompareAccess(t, fixture, runID)
+	assertBenchmarkCSVExportAccess(t, fixture, runID)
+}
+
+// assertBenchmarkRunListingAccess verifies the run listing routes: the
+// authorized listing, the public read-only listing, and the anonymous
+// denials for public read-only mode.
+func assertBenchmarkRunListingAccess(t *testing.T, fixture *benchmarkAPIFixture, runID, jobID string) {
+	t.Helper()
 	got := fixture.request(http.MethodGet, "/benchmark/v1/runs", "view", "", "", "")
 	if got.Code != http.StatusOK || !strings.Contains(got.Body.String(), runID) {
 		t.Fatalf("run listing = %d %s", got.Code, got.Body.String())
@@ -401,10 +565,44 @@ func assertBenchmarkReportAccess(t *testing.T, fixture *benchmarkAPIFixture, run
 	if got.Code != http.StatusOK || strings.Contains(got.Body.String(), "TOOL_ROUND_TRIP_OK") {
 		t.Fatalf("saved report = %d", got.Code)
 	}
+}
+
+// assertBenchmarkCompareAccess verifies the session-gated compare route.
+func assertBenchmarkCompareAccess(t *testing.T, fixture *benchmarkAPIFixture, runID string) {
+	t.Helper()
 	compare := fmt.Sprintf(`{"baseline":%q,"candidate":%q}`, runID, runID)
-	got = fixture.request(http.MethodPost, "/benchmark/v1/compare", "view", "view-csrf", "", compare)
+	got := fixture.request(http.MethodPost, "/benchmark/v1/compare", "view", "view-csrf", "", compare)
 	if got.Code != http.StatusOK || !strings.Contains(got.Body.String(), `"coverage"`) {
 		t.Fatalf("compare = %d %s", got.Code, got.Body.String())
+	}
+}
+
+// assertBenchmarkCSVExportAccess verifies the CSV export route gates: anonymous
+// and missing-CSRF denials, a successful authorized export, and the duplicate
+// and oversized selection rejections.
+func assertBenchmarkCSVExportAccess(t *testing.T, fixture *benchmarkAPIFixture, runID string) {
+	t.Helper()
+	exportBody := fmt.Sprintf(`{"run_ids":[%q]}`, runID)
+	if got := fixture.request(http.MethodPost, "/benchmark/v1/runs/export", "", "", "", exportBody); got.Code != http.StatusUnauthorized {
+		t.Fatalf("anonymous CSV export = %d", got.Code)
+	}
+	if got := fixture.request(http.MethodPost, "/benchmark/v1/runs/export", "view", "", "", exportBody); got.Code != http.StatusForbidden {
+		t.Fatalf("CSV export without CSRF = %d", got.Code)
+	}
+	exported := fixture.request(http.MethodPost, "/benchmark/v1/runs/export", "view", "view-csrf", "", exportBody)
+	if exported.Code != http.StatusOK || exported.Header().Get("Content-Type") != "text/csv; charset=utf-8" ||
+		!strings.Contains(exported.Body.String(), "export_schema_version") ||
+		strings.Contains(exported.Body.String(), "TOOL_ROUND_TRIP_OK") {
+		t.Fatalf("CSV export = %d %q %s", exported.Code, exported.Header().Get("Content-Type"), exported.Body.String())
+	}
+	duplicate := fixture.request(http.MethodPost, "/benchmark/v1/runs/export", "view", "view-csrf", "",
+		fmt.Sprintf(`{"run_ids":[%q,%q]}`, runID, runID))
+	if duplicate.Code != http.StatusBadRequest {
+		t.Fatalf("duplicate CSV selection = %d", duplicate.Code)
+	}
+	tooMany := `{"run_ids":[` + strings.TrimSuffix(strings.Repeat(`"`+runID+`",`, benchmark.MaxCSVRunIDs+1), ",") + `]}`
+	if got := fixture.request(http.MethodPost, "/benchmark/v1/runs/export", "view", "view-csrf", "", tooMany); got.Code != http.StatusBadRequest {
+		t.Fatalf("oversized CSV selection = %d", got.Code)
 	}
 }
 

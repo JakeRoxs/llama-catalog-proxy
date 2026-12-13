@@ -8,25 +8,18 @@ import (
 	"strings"
 )
 
-// WorkloadMode selects the bounded workload set a run executes. The standard
-// mode is the default and preserves the pre-retrieval synthetic suite; the
-// retrieval mode executes a single deterministic long-context retrieval
-// workload.
-type WorkloadMode string
-
-const (
-	WorkloadStandard  WorkloadMode = "standard"
-	WorkloadRetrieval WorkloadMode = "retrieval"
-)
-
 // normalizeWorkloadMode maps the empty (omitted) mode to the standard default
-// and rejects any value outside the two supported modes.
+// and rejects any unsupported mode.
 func normalizeWorkloadMode(mode WorkloadMode) (WorkloadMode, error) {
 	switch mode {
 	case "", WorkloadStandard:
 		return WorkloadStandard, nil
-	case WorkloadRetrieval:
-		return WorkloadRetrieval, nil
+	case WorkloadRetrieval, WorkloadGeneration, WorkloadStress:
+		return mode, nil
+	case WorkloadCacheSequence:
+		return mode, nil
+	case WorkloadVision:
+		return mode, nil
 	default:
 		return mode, errors.New("invalid workload mode")
 	}
@@ -35,14 +28,35 @@ func normalizeWorkloadMode(mode WorkloadMode) (WorkloadMode, error) {
 // The fixed identity of the single retrieval workload. Reports and comparisons
 // match on this identity instead of trusting user-supplied names.
 const (
-	retrievalWorkloadName     = "retrieval"
-	retrievalWorkloadCategory = "long_context_retrieval"
+	retrievalWorkloadName      = "retrieval"
+	retrievalWorkloadCategory  = "long_context_retrieval"
+	generationWorkloadName     = "technical_generation"
+	generationWorkloadCategory = "bounded_generation"
+	stressWorkloadName         = "technical_generation_stress"
+	stressWorkloadCategory     = "bounded_stress"
+	StressRepetitions          = 16
+	cacheSequenceWorkloadName  = "cache_observation_sequence"
+	cacheSequenceCategory      = "cache_observation"
+	CacheSequenceRepetitions   = 3
 )
 
 // RetrievalWorkloadVersion is the fixed workload version reported for retrieval
 // runs. It is distinct from the standard WorkloadVersion so reports and
 // comparisons can tell the two workload types apart without trusting names.
 const RetrievalWorkloadVersion = "retrieval-1"
+
+// GenerationWorkloadVersion identifies the fixed technical-generation prompt.
+const GenerationWorkloadVersion = "generation-1"
+
+// StressWorkloadVersion identifies the fixed repeated-generation stress profile.
+const StressWorkloadVersion = "stress-generation-1"
+
+// CacheSequenceWorkloadVersion identifies the fixed repeated-prompt sequence.
+const CacheSequenceWorkloadVersion = "cache-sequence-1"
+
+// generationPrompt is versioned by GenerationWorkloadVersion. It is sent to the
+// model for measurement but is never persisted in run reports.
+const generationPrompt = `Write an implementation-focused guide for a reliable PostgreSQL-backed distributed job queue in Python. Cover schema and indexes, transactional job claiming, worker concurrency, leases and heartbeat renewal, idempotency, retries with jitter, dead-letter handling, crash recovery, metrics, deployment, and integration tests. Use concrete implementation details and continue beyond a high-level outline.`
 
 // Retrieval target-size and request-ceiling bounds. The target size is an
 // approximate raw token target (character-derived, never tokenized in this
@@ -91,20 +105,7 @@ func (c RequestedConfiguration) workloadSpecs() []WorkloadSpec {
 	if err != nil {
 		return nil
 	}
-	if mode == WorkloadRetrieval {
-		return []WorkloadSpec{{
-			Name: retrievalWorkloadName, Category: retrievalWorkloadCategory,
-			Version: RetrievalWorkloadVersion,
-		}}
-	}
-	specs := make([]WorkloadSpec, 0, len(syntheticWorkloads))
-	for _, workload := range syntheticWorkloads {
-		specs = append(specs, WorkloadSpec{
-			Name: workload.Name, Category: workload.Category,
-			Version: workload.Version, Reasoning: workload.ReasoningEffort,
-		})
-	}
-	return specs
+	return workloadsForMode(mode)
 }
 
 // workloadMode resolves the run's normalized workload mode.
@@ -123,21 +124,32 @@ func (r *RetrievalOptions) validate() error {
 	if r == nil {
 		return errRetrievalSettingsRequired
 	}
-	if r.Seed < 0 || r.Seed > 999999999 {
+	descriptor, ok := WorkloadDescriptorFor(retrievalWorkloadName)
+	if !ok || descriptor.Mode != WorkloadRetrieval {
+		return errors.New("retrieval workload is missing from the registry")
+	}
+	schema := descriptor.RetrievalParameters
+	if r.Seed < schema.SeedMin || r.Seed > schema.SeedMax {
 		return errRetrievalSeedRange
 	}
-	switch r.Corpus {
-	case "repetitive", "technical", "code", "mixed":
-	default:
+	corpusSupported := false
+	for _, corpus := range schema.CorpusStyles {
+		if r.Corpus == corpus {
+			corpusSupported = true
+			break
+		}
+	}
+	if !corpusSupported {
 		return errRetrievalCorpus
 	}
-	if r.TargetTokens < MinRetrievalTargetTokens || r.TargetTokens > MaxRetrievalTargetTokens {
+	if r.TargetTokens < schema.TargetTokensMin || r.TargetTokens > schema.TargetTokensMax {
 		return errRetrievalTargetSize
 	}
-	if math.IsNaN(r.Position) || math.IsInf(r.Position, 0) || r.Position < 0 || r.Position > 1 {
+	if math.IsNaN(r.Position) || math.IsInf(r.Position, 0) ||
+		r.Position < schema.PositionMin || r.Position > schema.PositionMax {
 		return errRetrievalPosition
 	}
-	if r.MaxRequestBytes < 0 || r.MaxRequestBytes > MaxRetrievalRequestBytes {
+	if r.MaxRequestBytes < 0 || r.MaxRequestBytes > schema.MaxRequestBytesMax {
 		return errRetrievalRequestCeiling
 	}
 	return nil

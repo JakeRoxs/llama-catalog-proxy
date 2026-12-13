@@ -30,24 +30,26 @@
       <section class="workspace">
         <article class="panel" id="run-panel">
           <div class="panel-title"><span>02</span><div><p class="eyebrow">CONTROLLED RUN</p><h3>Configure a benchmark</h3></div></div>
-          <p>Use a public model ID uniquely observed ready on the selected backend. Standard is the default and unchanged; retrieval is a bounded synthetic workload with explicit, deterministic settings.</p>
+          <p>Use a public model ID uniquely observed ready on the selected backend. Standard is the default. Retrieval and generation are bounded workloads; stress requires an additional acknowledgement, cache-sequence is fixed to three serial requests, and vision is fixed to one request with a 32-token output limit.</p>
           <p class="small-note">This lab lists only backends attached directly to this proxy. For federated models, open Benchmark Lab on the owning node.</p>
           <p id="catalog-note" class="small-note" aria-live="polite"></p>
           <div class="catalog-refresh"><button type="button" id="refresh-catalog" class="quiet">Refresh cached catalog</button><span class="small-note">Re-reads the proxy's cached catalog only; no backend fetch or inference happens here.</span></div>
           <form id="run-form">
             <div class="fields">
-              <div><label for="workload-mode">Workload mode</label><select id="workload-mode"><option value="standard" selected>Standard</option><option value="retrieval">Retrieval</option></select></div>
+              <div><label for="workload-mode">Workload mode</label><select id="workload-mode"><option value="standard" selected>Standard</option><option value="retrieval">Retrieval</option><option value="generation">Generation</option><option value="stress">Stress (16 requests)</option><option value="cache-sequence">Cache sequence (3 requests)</option><option value="vision">Vision (unknown capability)</option></select></div>
               <div><label for="backend">Backend</label><select id="backend" required disabled><option value="">Select a backend</option></select></div>
               <div><label for="model">Public model ID</label><select id="model" required disabled><option value="">Select a backend first</option></select></div>
               <div class="field-note"><span id="model-count" class="small-note"></span></div>
-              <div><label for="repetitions">Repetitions / workload</label><input id="repetitions" type="number" min="1" max="3" value="1" required></div>
+              <div><label for="repetitions">Repetitions / workload</label><input id="repetitions" type="number" min="1" max="16" value="1" required><span id="repetitions-note" class="small-note"></span></div>
               <div><label for="max-output">Max output tokens</label><input id="max-output" type="number" min="1" max="128" value="64" required></div>
               <div><label for="temperature">Temperature</label><input id="temperature" type="number" min="0" max="2" step="0.01" value="0" required></div>
               <div><label for="top-p">Top P</label><input id="top-p" type="number" min="0.01" max="1" step="0.01" value="1" required></div>
               <div><label for="time-budget">Time budget (seconds)</label><input id="time-budget" type="number" min="1" max="300" value="300" required></div>
               <div><label for="token-budget">Total output token budget</label><input id="token-budget" type="number" min="1" max="4096" value="4096" required></div>
               <div><label for="cache-state">Declared cache state</label><select id="cache-state"><option value="unknown">Unknown</option><option value="warm">Warm</option><option value="cold">Cold</option></select></div>
+              <div id="tool-choice-control" hidden><label for="tool-choice">Tool choice for tool_round_trip</label><select id="tool-choice"><option value="">Server default</option><option value="auto">Auto</option><option value="required">Required</option><option value="none">None</option></select><span class="small-note">Request intent only; server-side tool behavior is not independently verified.</span></div>
             </div>
+            <label class="consent"><input id="streaming" type="checkbox"><span>Use bounded SSE streaming and record available first-output timing. The response text is never persisted.</span></label>
             <div id="retrieval-controls" class="retrieval-controls" hidden>
               <p class="retrieval-note">Retrieval prompts are synthetic, bounded, and deterministic. Prompt token sizes are approximate character-derived estimates because no tokenizer route is available. Retrieval requests have a 1 MiB hard body limit. These controls are omitted from the request in standard mode and do not change the standard suite.</p>
               <div class="fields">
@@ -56,6 +58,14 @@
                 <div><label for="corpus-style">Corpus style</label><select id="corpus-style"><option value="repetitive" selected>Repetitive</option><option value="technical">Technical</option><option value="code">Code</option><option value="mixed">Mixed</option></select></div>
                 <div><label for="seed">Seed</label><input id="seed" type="number" min="0" max="999999999" step="1" value="1" required></div>
               </div>
+            </div>
+            <div id="stress-controls" class="retrieval-controls" hidden>
+              <p class="retrieval-note">Stress executes exactly 16 serial inference requests and can disrupt active users. The standard time/token/request ceilings remain in force.</p>
+              <label class="consent"><input id="stress-acknowledgement" type="checkbox"><span>I separately authorize the fixed 16-request stress workload.</span></label>
+            </div>
+            <div id="vision-controls" class="retrieval-controls" hidden>
+              <p class="retrieval-note">Vision runs the deterministic quadrant-color-identification workload exactly once with a 32-token output limit. Streaming is unsupported and no response text is persisted. The proxy API exposes no reliable runtime vision-capability signal for the selected backend, so capability evidence is unknown; a passing run measures response correctness only and does not establish that the model can interpret images.</p>
+              <label class="consent"><input id="vision-acknowledgement" type="checkbox"><span>I acknowledge that vision capability for the selected backend is unknown and I accept this run despite that.</span></label>
             </div>
             <label class="consent"><input id="consent" type="checkbox" required><span>I accept that this run sends inference requests and may interfere with active users.</span></label>
             <p id="operate-note" class="small-note" hidden>Your session has the view role only; the operate role is required to start or cancel runs.</p>
@@ -77,8 +87,9 @@
         <div class="section-head"><div><p class="eyebrow">04 / HISTORY</p><h3>Saved runs</h3></div><button id="refresh" type="button">Refresh</button></div>
         <p id="history-note">Select a report to inspect it or choose two runs to compare.</p>
         <p id="read-only-note" class="warning" hidden>Read-only public view. Anyone who can reach this listener can see saved run IDs, model names, times, and statuses; use only on a trusted network. Sign in with the administrator identity provider to inspect full reports or run benchmarks.</p>
-        <div class="table-wrap"><table><thead><tr><th>Started</th><th>Model</th><th>Status</th><th>Inspect</th><th class="comparison-column">Baseline</th><th class="comparison-column">Candidate</th></tr></thead><tbody id="runs"></tbody></table></div>
+        <div class="table-wrap"><table><thead><tr><th>Started</th><th>Model</th><th>Status</th><th>Inspect</th><th>CSV export</th><th class="comparison-column">Baseline</th><th class="comparison-column">Candidate</th></tr></thead><tbody id="runs"></tbody></table></div>
         <button id="compare" type="button" disabled>Compare selected runs</button>
+        <button id="export-selected" type="button" disabled hidden>Export selected runs as CSV</button>
       </section>
       <section class="panel evidence" id="evidence" hidden aria-live="polite">
         <div class="section-head"><div><p class="eyebrow">05 / EVIDENCE</p><h3 id="evidence-title">Results</h3></div></div>
