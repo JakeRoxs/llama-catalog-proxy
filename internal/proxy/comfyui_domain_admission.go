@@ -202,6 +202,7 @@ func isLlamaSwapReadOnlyRoute(req *http.Request) bool {
 		"/metrics", "/logs", "/logs/stream",
 		"/api/events", "/api/events/logs",
 		"/api/metrics/activity", "/api/metrics/stats",
+		"/api/metrics/overview", "/api/metrics/diagnostics",
 		"/api/performance", "/api/hardware", "/api/tailcat", "/api/peers":
 		return true
 	}
