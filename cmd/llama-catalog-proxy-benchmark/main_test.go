@@ -201,6 +201,170 @@ func TestRunCommandStandardModeRemainsDefault(t *testing.T) {
 	if options.workloadMode != benchmark.WorkloadStandard || options.retrieval != nil {
 		t.Fatalf("default mode/options = %q/%+v, want standard without retrieval settings", options.workloadMode, options.retrieval)
 	}
+	if len(options.workloadSkips) != 0 {
+		t.Fatalf("workloadSkips = %v, want empty when no skip flag is present", options.workloadSkips)
+	}
+	if options.streaming {
+		t.Fatal("streaming must remain disabled by default")
+	}
+}
+
+func TestRunCommandStreamingOptIn(t *testing.T) {
+	options, err := parseRunCommandOptions([]string{
+		"--endpoint=http://127.0.0.1:1",
+		"--allow-active-inference-interference",
+		"--stream",
+	})
+	if err != nil || !options.streaming {
+		t.Fatalf("stream opt-in = %v, err=%v", options.streaming, err)
+	}
+}
+
+func TestRunCommandWorkloadSkipValidParsing(t *testing.T) {
+	options, err := parseRunCommandOptions([]string{
+		"--endpoint=http://127.0.0.1:1",
+		"--allow-active-inference-interference",
+		"--workload-skip=tool_round_trip:unsupported_workload:operator declared no tool support in configured metadata",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(options.workloadSkips) != 1 {
+		t.Fatalf("workloadSkips = %v, want exactly one entry", options.workloadSkips)
+	}
+	skip := options.workloadSkips[0]
+	if skip.Workload != "tool_round_trip" || skip.Reason != benchmark.SkipReasonUnsupportedWorkload ||
+		skip.Evidence != "operator declared no tool support in configured metadata" {
+		t.Fatalf("skip = %+v, want tool_round_trip/unsupported_workload/declared evidence", skip)
+	}
+}
+
+func TestRunCommandWorkloadSkipMultipleDistinctEntries(t *testing.T) {
+	options, err := parseRunCommandOptions([]string{
+		"--endpoint=http://127.0.0.1:1",
+		"--allow-active-inference-interference",
+		"--workload-skip=tool_round_trip:unsupported_workload:no tool support",
+		"--workload-skip=system_defaults:operator_excluded:operator excluded: deliberate; not inference",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(options.workloadSkips) != 2 {
+		t.Fatalf("workloadSkips = %v, want two entries", options.workloadSkips)
+	}
+	if options.workloadSkips[1].Evidence != "operator excluded: deliberate; not inference" {
+		t.Fatalf("evidence was truncated at a delimiter: %q", options.workloadSkips[1].Evidence)
+	}
+	if options.workloadSkips[1].Reason != benchmark.SkipReasonOperatorExcluded {
+		t.Fatalf("second skip reason = %q, want operator_excluded", options.workloadSkips[1].Reason)
+	}
+}
+
+func TestRunCommandWorkloadSkipValidationErrors(t *testing.T) {
+	base := []string{
+		"--endpoint=http://127.0.0.1:1",
+		"--allow-active-inference-interference",
+	}
+	cases := []struct {
+		name  string
+		extra []string
+		want  string
+	}{
+		{
+			name:  "malformed format without evidence field",
+			extra: []string{"--workload-skip=tool_round_trip:unsupported_workload"},
+			want:  "workload skip must be formatted as WORKLOAD:REASON:EVIDENCE",
+		},
+		{
+			name:  "unknown workload",
+			extra: []string{"--workload-skip=bogus_workload:unsupported_workload:some evidence"},
+			want:  "workload skip names an unknown workload",
+		},
+		{
+			name:  "unknown reason",
+			extra: []string{"--workload-skip=tool_round_trip:not_a_reason:some evidence"},
+			want:  "workload skip reason must be unsupported_workload or operator_excluded",
+		},
+		{
+			name:  "empty evidence",
+			extra: []string{"--workload-skip=tool_round_trip:unsupported_workload:"},
+			want:  "workload skip must specify a workload, a reason, and evidence",
+		},
+		{
+			name:  "oversized evidence",
+			extra: []string{"--workload-skip=tool_round_trip:unsupported_workload:" + strings.Repeat("x", 257)},
+			want:  "workload skip evidence exceeds 256 bytes",
+		},
+		{
+			name:  "invalid UTF-8 evidence",
+			extra: []string{"--workload-skip=tool_round_trip:unsupported_workload:bad\xffbyte"},
+			want:  "workload skip evidence must be valid UTF-8",
+		},
+		{
+			name: "duplicate workload across entries",
+			extra: []string{
+				"--workload-skip=tool_round_trip:unsupported_workload:first evidence",
+				"--workload-skip=tool_round_trip:operator_excluded:second evidence",
+			},
+			want: "duplicate workload skip",
+		},
+		{
+			name: "skip with generation mode",
+			extra: []string{
+				"--workload-mode=generation",
+				"--workload-skip=tool_round_trip:unsupported_workload:evidence",
+			},
+			want: "workload skips are only valid in standard mode",
+		},
+		{
+			name: "skip with cache-sequence mode",
+			extra: []string{
+				"--workload-mode=cache-sequence",
+				"--workload-skip=tool_round_trip:unsupported_workload:evidence",
+			},
+			want: "workload skips are only valid in standard mode",
+		},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			args := append(append([]string{}, base...), tt.extra...)
+			_, err := parseRunCommandOptions(args)
+			if err == nil {
+				t.Fatalf("parseRunCommandOptions(%v) succeeded, want error containing %q", args, tt.want)
+			}
+			if !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("parseRunCommandOptions(%v) error = %v, want substring %q", args, err, tt.want)
+			}
+		})
+	}
+}
+
+func TestRunCommandWorkloadSkipRejectedBeforeNetwork(t *testing.T) {
+	err := runCommandWithDir([]string{
+		"--endpoint=http://127.0.0.1:1",
+		"--backend=default",
+		"--model=test-model",
+		"--allow-active-inference-interference",
+		"--workload-skip=tool_round_trip:not_a_reason:some evidence",
+	}, t.TempDir())
+	if err == nil || !strings.Contains(err.Error(), "workload skip reason must be") {
+		t.Fatalf("runCommandWithDir error = %v, want CLI skip validation error (not a network error)", err)
+	}
+}
+
+func TestRunCommandWorkloadSkipAtBoundAccepted(t *testing.T) {
+	evidence := strings.Repeat("e", 256)
+	options, err := parseRunCommandOptions([]string{
+		"--endpoint=http://127.0.0.1:1",
+		"--allow-active-inference-interference",
+		"--workload-skip=tool_round_trip:unsupported_workload:" + evidence,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(options.workloadSkips) != 1 || options.workloadSkips[0].Evidence != evidence {
+		t.Fatalf("skip = %+v, want 256-byte evidence accepted verbatim", options.workloadSkips)
+	}
 }
 
 func TestRunCommandStressProfileIsExplicitAndFixed(t *testing.T) {
@@ -321,60 +485,114 @@ func TestRunCommandGenerationWritesPrivateReport(t *testing.T) {
 	}
 }
 
+func serveRetrievalModels(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("Authorization") != "Bearer test-key" {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	now := time.Now().UTC()
+	snapshot := modeldiagnostics.ModelSnapshot{
+		Identity: modeldiagnostics.ModelIdentity{
+			PublicID: "test-model", BackendID: "default", LocalID: "test-model",
+		},
+		Lifecycle: &modeldiagnostics.ModelLifecycleSnapshot{
+			CurrentState: "ready", Observed: true, ObservedAt: &now,
+		},
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"models": []*modeldiagnostics.ModelSnapshot{&snapshot}, "coverage": "complete"})
+}
+
+func serveRetrievalCompletion(w http.ResponseWriter, r *http.Request, requests *atomic.Int32, needlePattern *regexp.Regexp) {
+	var body struct {
+		Messages []struct {
+			Role    string `json:"role"`
+			Content string `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || len(body.Messages) != 1 {
+		http.Error(w, "invalid request", http.StatusBadRequest)
+		return
+	}
+	match := needlePattern.FindString(body.Messages[0].Content)
+	if match == "" {
+		http.Error(w, "retrieval needle not found", http.StatusBadRequest)
+		return
+	}
+	id := fmt.Sprintf("%032x", requests.Add(1))
+	w.Header().Set("X-Request-ID", id)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"choices": []any{map[string]any{"message": map[string]string{"content": match}}},
+	})
+}
+
+func serveRetrievalRequestObservation(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("Authorization") != "Bearer test-key" {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	id := strings.TrimPrefix(r.URL.Path, "/diagnostics/v1/requests/")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"request_id": id, "backend_id": "default",
+		"proxy_observation": map[string]any{
+			"transport_outcome": "returned", "generation_outcome": "completed",
+			"inspection_state": "full",
+		},
+	})
+}
+
+func readRetrievalReport(t *testing.T, reportDir string) benchmark.RunRecord {
+	t.Helper()
+	entries, err := os.ReadDir(reportDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reportPath string
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".json") && strings.HasPrefix(entry.Name(), "bench-") {
+			reportPath = filepath.Join(reportDir, entry.Name())
+		}
+	}
+	if reportPath == "" {
+		t.Fatal("retrieval run report was not written")
+	}
+	data, err := os.ReadFile(reportPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var report benchmark.RunRecord
+	if err := json.Unmarshal(data, &report); err != nil {
+		t.Fatal(err)
+	}
+	return report
+}
+
+func assertRetrievalReport(t *testing.T, report benchmark.RunRecord) {
+	t.Helper()
+	if report.Requested.WorkloadMode != benchmark.WorkloadRetrieval ||
+		report.Requested.Retrieval == nil ||
+		report.Requested.Retrieval.Seed != 12345 ||
+		report.Requested.Retrieval.Corpus != "mixed" ||
+		report.Requested.Retrieval.TargetTokens != 256 ||
+		report.Requested.Retrieval.Position != 0.5 {
+		t.Fatalf("retrieval configuration was not recorded: %+v", report.Requested)
+	}
+	if len(report.Workloads) != 1 || report.Workloads[0].Name != "retrieval" ||
+		report.Workloads[0].Samples[0].Correctness != benchmark.CorrectnessPassed {
+		t.Fatalf("retrieval result = %+v", report.Workloads)
+	}
+}
+
 func TestRunCommandRetrievalWritesReport(t *testing.T) {
 	var requests atomic.Int32
 	needlePattern := regexp.MustCompile(`SYNTH-\d{10}-ZXQ`)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == "/diagnostics/v1/models":
-			if r.Header.Get("Authorization") != "Bearer test-key" {
-				http.Error(w, "unauthorized", http.StatusUnauthorized)
-				return
-			}
-			now := time.Now().UTC()
-			snapshot := modeldiagnostics.ModelSnapshot{
-				Identity: modeldiagnostics.ModelIdentity{
-					PublicID: "test-model", BackendID: "default", LocalID: "test-model",
-				},
-				Lifecycle: &modeldiagnostics.ModelLifecycleSnapshot{
-					CurrentState: "ready", Observed: true, ObservedAt: &now,
-				},
-			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"models": []*modeldiagnostics.ModelSnapshot{&snapshot}, "coverage": "complete"})
+			serveRetrievalModels(w, r)
 		case r.URL.Path == "/v1/chat/completions":
-			var body struct {
-				Messages []struct {
-					Role    string `json:"role"`
-					Content string `json:"content"`
-				} `json:"messages"`
-			}
-			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || len(body.Messages) != 1 {
-				http.Error(w, "invalid request", http.StatusBadRequest)
-				return
-			}
-			match := needlePattern.FindString(body.Messages[0].Content)
-			if match == "" {
-				http.Error(w, "retrieval needle not found", http.StatusBadRequest)
-				return
-			}
-			id := fmt.Sprintf("%032x", requests.Add(1))
-			w.Header().Set("X-Request-ID", id)
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"choices": []any{map[string]any{"message": map[string]string{"content": match}}},
-			})
+			serveRetrievalCompletion(w, r, &requests, needlePattern)
 		case strings.HasPrefix(r.URL.Path, "/diagnostics/v1/requests/"):
-			if r.Header.Get("Authorization") != "Bearer test-key" {
-				http.Error(w, "unauthorized", http.StatusUnauthorized)
-				return
-			}
-			id := strings.TrimPrefix(r.URL.Path, "/diagnostics/v1/requests/")
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"request_id": id, "backend_id": "default",
-				"proxy_observation": map[string]any{
-					"transport_outcome": "returned", "generation_outcome": "completed",
-					"inspection_state": "full",
-				},
-			})
+			serveRetrievalRequestObservation(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -401,39 +619,8 @@ func TestRunCommandRetrievalWritesReport(t *testing.T) {
 		t.Fatalf("chat requests = %d, want 1", requests.Load())
 	}
 
-	entries, err := os.ReadDir(reportDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var reportPath string
-	for _, entry := range entries {
-		if strings.HasSuffix(entry.Name(), ".json") && strings.HasPrefix(entry.Name(), "bench-") {
-			reportPath = filepath.Join(reportDir, entry.Name())
-		}
-	}
-	if reportPath == "" {
-		t.Fatal("retrieval run report was not written")
-	}
-	data, err := os.ReadFile(reportPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var report benchmark.RunRecord
-	if err := json.Unmarshal(data, &report); err != nil {
-		t.Fatal(err)
-	}
-	if report.Requested.WorkloadMode != benchmark.WorkloadRetrieval ||
-		report.Requested.Retrieval == nil ||
-		report.Requested.Retrieval.Seed != 12345 ||
-		report.Requested.Retrieval.Corpus != "mixed" ||
-		report.Requested.Retrieval.TargetTokens != 256 ||
-		report.Requested.Retrieval.Position != 0.5 {
-		t.Fatalf("retrieval configuration was not recorded: %+v", report.Requested)
-	}
-	if len(report.Workloads) != 1 || report.Workloads[0].Name != "retrieval" ||
-		report.Workloads[0].Samples[0].Correctness != benchmark.CorrectnessPassed {
-		t.Fatalf("retrieval result = %+v", report.Workloads)
-	}
+	report := readRetrievalReport(t, reportDir)
+	assertRetrievalReport(t, report)
 }
 
 func TestRunCommandRetrievalUsesEngineValidationBeforeNetwork(t *testing.T) {

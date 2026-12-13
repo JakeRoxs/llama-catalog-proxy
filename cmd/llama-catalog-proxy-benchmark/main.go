@@ -11,6 +11,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/JakeRoxs/llama-catalog-proxy/internal/benchmark"
 )
@@ -57,8 +58,159 @@ type runCommandOptions struct {
 	cacheState        benchmark.CacheState
 	allowInterference bool
 	allowStress       bool
+	streaming         bool
 	workloadMode      benchmark.WorkloadMode
 	retrieval         *benchmark.RetrievalOptions
+	workloadSkips     []benchmark.WorkloadSkip
+}
+
+// workloadSkipFlag collects repeatable --workload-skip entries. Each value is
+// validated at parse time so an invalid declaration fails before any client or
+// network activity. The format is WORKLOAD:REASON:EVIDENCE; evidence is the
+// remainder of the value so it may itself contain ':' and other delimiters.
+type workloadSkipFlag struct {
+	skips []benchmark.WorkloadSkip
+	seen  map[string]bool
+}
+
+func (f *workloadSkipFlag) String() string { return "" }
+
+func (f *workloadSkipFlag) Set(value string) error {
+	parts := strings.SplitN(value, ":", 3)
+	if len(parts) != 3 {
+		return errors.New("workload skip must be formatted as WORKLOAD:REASON:EVIDENCE")
+	}
+	workload, reason, evidence := parts[0], parts[1], parts[2]
+	if workload == "" || reason == "" || evidence == "" {
+		return errors.New("workload skip must specify a workload, a reason, and evidence")
+	}
+	if !isKnownWorkloadSkipName(workload) {
+		return fmt.Errorf("workload skip names an unknown workload %q", workload)
+	}
+	if reason != string(benchmark.SkipReasonUnsupportedWorkload) &&
+		reason != string(benchmark.SkipReasonOperatorExcluded) {
+		return errors.New("workload skip reason must be unsupported_workload or operator_excluded")
+	}
+	if !utf8.ValidString(evidence) {
+		return errors.New("workload skip evidence must be valid UTF-8")
+	}
+	if len(evidence) > benchmark.MaxWorkloadSkipEvidenceBytes {
+		return fmt.Errorf("workload skip evidence exceeds %d bytes", benchmark.MaxWorkloadSkipEvidenceBytes)
+	}
+	if f.seen == nil {
+		f.seen = make(map[string]bool)
+	}
+	if f.seen[workload] {
+		return errors.New("duplicate workload skip")
+	}
+	f.seen[workload] = true
+	f.skips = append(f.skips, benchmark.WorkloadSkip{
+		Workload: workload,
+		Reason:   benchmark.SkipReason(reason),
+		Evidence: evidence,
+	})
+	return nil
+}
+
+// isKnownWorkloadSkipName checks the workload name against the exported
+// standard registry. The CLI never infers workload identity from skip text.
+func isKnownWorkloadSkipName(name string) bool {
+	for _, descriptor := range benchmark.StandardWorkloadDescriptors() {
+		if descriptor.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+const (
+	flagSeed               = "seed"
+	flagCorpusStyle        = "corpus-style"
+	flagPromptTargetTokens = "prompt-target-tokens"
+	flagNeedlePosition     = "needle-position"
+)
+
+// retrievalFlags lists the CLI flag names that are only valid in retrieval mode.
+var retrievalFlags = []string{flagSeed, flagCorpusStyle, flagPromptTargetTokens, flagNeedlePosition}
+
+func validateStandardModeOptions(provided map[string]bool, allowStress *bool) error {
+	if provided[flagSeed] || provided[flagCorpusStyle] || provided[flagPromptTargetTokens] || provided[flagNeedlePosition] {
+		return errors.New("retrieval settings require --workload-mode=retrieval")
+	}
+	if *allowStress {
+		return errors.New("--allow-stress-workload requires --workload-mode=stress")
+	}
+	return nil
+}
+
+func validateRetrievalModeOptions(provided map[string]bool, allowStress *bool) error {
+	if *allowStress {
+		return errors.New("--allow-stress-workload requires --workload-mode=stress")
+	}
+	for _, name := range retrievalFlags {
+		if !provided[name] {
+			return fmt.Errorf("--%s is required in retrieval mode", name)
+		}
+	}
+	return nil
+}
+
+func validateStressModeOptions(provided map[string]bool, allowStress *bool) error {
+	if !*allowStress {
+		return errors.New("stress workload requires --allow-stress-workload")
+	}
+	if provided["repetitions"] {
+		return errors.New("stress workload uses a fixed repetition count; do not set --repetitions")
+	}
+	if provided[flagSeed] || provided[flagCorpusStyle] || provided[flagPromptTargetTokens] || provided[flagNeedlePosition] {
+		return errors.New("retrieval settings require --workload-mode=retrieval")
+	}
+	return nil
+}
+
+func validateCacheSequenceModeOptions(provided map[string]bool, allowStress *bool) error {
+	if *allowStress {
+		return errors.New("--allow-stress-workload requires --workload-mode=stress")
+	}
+	if provided["repetitions"] {
+		return errors.New("cache sequence uses a fixed repetition count; do not set --repetitions")
+	}
+	if provided[flagSeed] || provided[flagCorpusStyle] || provided[flagPromptTargetTokens] || provided[flagNeedlePosition] {
+		return errors.New("retrieval settings require --workload-mode=retrieval")
+	}
+	return nil
+}
+
+func validateWorkloadMode(mode benchmark.WorkloadMode, provided map[string]bool, allowStress *bool) error {
+	switch mode {
+	case benchmark.WorkloadStandard, benchmark.WorkloadGeneration:
+		return validateStandardModeOptions(provided, allowStress)
+	case benchmark.WorkloadRetrieval:
+		return validateRetrievalModeOptions(provided, allowStress)
+	case benchmark.WorkloadStress:
+		return validateStressModeOptions(provided, allowStress)
+	case benchmark.WorkloadCacheSequence:
+		return validateCacheSequenceModeOptions(provided, allowStress)
+	default:
+		return errors.New("workload mode must be standard, retrieval, generation, stress, or cache-sequence")
+	}
+}
+
+func validateCacheState(cacheState string) (benchmark.CacheState, error) {
+	cache := benchmark.CacheState(cacheState)
+	switch cache {
+	case benchmark.CacheUnknown, benchmark.CacheCold, benchmark.CacheWarm:
+		return cache, nil
+	default:
+		return "", errors.New("cache state must be unknown, warm, or cold")
+	}
+}
+
+func validatePositiveLimits(repetitions, maxOutput, tokenBudget int, timeBudget time.Duration) error {
+	if repetitions < 1 || maxOutput < 1 || tokenBudget < 1 || timeBudget <= 0 {
+		return errors.New("repetitions, output-token limit, token budget, and time budget must be positive")
+	}
+	return nil
 }
 
 func parseRunCommandOptions(args []string) (runCommandOptions, error) {
@@ -75,11 +227,17 @@ func parseRunCommandOptions(args []string) (runCommandOptions, error) {
 	cacheState := flags.String("cache-state", "unknown", "operator-declared cache state: unknown, warm, or cold")
 	allowInterference := flags.Bool("allow-active-inference-interference", false, "required opt-in to generate inference load")
 	allowStress := flags.Bool("allow-stress-workload", false, "additional required acknowledgement for repeated stress inference")
+	streaming := flags.Bool("stream", false, "request bounded SSE streaming and record output timing evidence")
 	workloadMode := flags.String("workload-mode", string(benchmark.WorkloadStandard), "workload mode: standard, retrieval, generation, stress, or cache-sequence")
-	seed := flags.Int64("seed", 0, "deterministic retrieval seed (required in retrieval mode)")
-	corpus := flags.String("corpus-style", "", "retrieval corpus: repetitive, technical, code, or mixed (required in retrieval mode)")
-	targetTokens := flags.Int("prompt-target-tokens", 0, "approximate retrieval prompt target in tokens (required in retrieval mode)")
-	needlePosition := flags.Float64("needle-position", -1, "retrieval needle position from 0 to 1 (required in retrieval mode)")
+	seed := flags.Int64(flagSeed, 0, "deterministic retrieval seed (required in retrieval mode)")
+	corpus := flags.String(flagCorpusStyle, "", "retrieval corpus: repetitive, technical, code, or mixed (required in retrieval mode)")
+	targetTokens := flags.Int(flagPromptTargetTokens, 0, "approximate retrieval prompt target in tokens (required in retrieval mode)")
+	needlePosition := flags.Float64(flagNeedlePosition, -1, "retrieval needle position from 0 to 1 (required in retrieval mode)")
+	var workloadSkips workloadSkipFlag
+	flags.Var(&workloadSkips, "workload-skip", fmt.Sprintf(
+		"standard-mode workload skip: WORKLOAD:REASON:EVIDENCE (repeatable; reason is unsupported_workload or operator_excluded; evidence is required and bounded to %d bytes)",
+		benchmark.MaxWorkloadSkipEvidenceBytes,
+	))
 	if err := flags.Parse(args); err != nil {
 		return runCommandOptions{}, err
 	}
@@ -89,57 +247,21 @@ func parseRunCommandOptions(args []string) (runCommandOptions, error) {
 	provided := make(map[string]bool)
 	flags.Visit(func(f *flag.Flag) { provided[f.Name] = true })
 	mode := benchmark.WorkloadMode(*workloadMode)
-	switch mode {
-	case benchmark.WorkloadStandard, benchmark.WorkloadGeneration:
-		if provided["seed"] || provided["corpus-style"] || provided["prompt-target-tokens"] || provided["needle-position"] {
-			return runCommandOptions{}, errors.New("retrieval settings require --workload-mode=retrieval")
-		}
-		if *allowStress {
-			return runCommandOptions{}, errors.New("--allow-stress-workload requires --workload-mode=stress")
-		}
-	case benchmark.WorkloadRetrieval:
-		if *allowStress {
-			return runCommandOptions{}, errors.New("--allow-stress-workload requires --workload-mode=stress")
-		}
-		for _, name := range []string{"seed", "corpus-style", "prompt-target-tokens", "needle-position"} {
-			if !provided[name] {
-				return runCommandOptions{}, fmt.Errorf("--%s is required in retrieval mode", name)
-			}
-		}
-	case benchmark.WorkloadStress:
-		if !*allowStress {
-			return runCommandOptions{}, errors.New("stress workload requires --allow-stress-workload")
-		}
-		if provided["repetitions"] {
-			return runCommandOptions{}, errors.New("stress workload uses a fixed repetition count; do not set --repetitions")
-		}
-		if provided["seed"] || provided["corpus-style"] || provided["prompt-target-tokens"] || provided["needle-position"] {
-			return runCommandOptions{}, errors.New("retrieval settings require --workload-mode=retrieval")
-		}
-	case benchmark.WorkloadCacheSequence:
-		if *allowStress {
-			return runCommandOptions{}, errors.New("--allow-stress-workload requires --workload-mode=stress")
-		}
-		if provided["repetitions"] {
-			return runCommandOptions{}, errors.New("cache sequence uses a fixed repetition count; do not set --repetitions")
-		}
-		if provided["seed"] || provided["corpus-style"] || provided["prompt-target-tokens"] || provided["needle-position"] {
-			return runCommandOptions{}, errors.New("retrieval settings require --workload-mode=retrieval")
-		}
-	default:
-		return runCommandOptions{}, errors.New("workload mode must be standard, retrieval, generation, stress, or cache-sequence")
+	if err := validateWorkloadMode(mode, provided, allowStress); err != nil {
+		return runCommandOptions{}, err
+	}
+	if len(workloadSkips.skips) > 0 && mode != benchmark.WorkloadStandard {
+		return runCommandOptions{}, errors.New("workload skips are only valid in standard mode")
 	}
 	if !*allowInterference {
 		return runCommandOptions{}, errors.New("live benchmark requires --allow-active-inference-interference")
 	}
-	if *repetitions < 1 || *maxOutput < 1 || *tokenBudget < 1 || *timeBudget <= 0 {
-		return runCommandOptions{}, errors.New("repetitions, output-token limit, token budget, and time budget must be positive")
+	if err := validatePositiveLimits(*repetitions, *maxOutput, *tokenBudget, *timeBudget); err != nil {
+		return runCommandOptions{}, err
 	}
-	cache := benchmark.CacheState(*cacheState)
-	switch cache {
-	case benchmark.CacheUnknown, benchmark.CacheCold, benchmark.CacheWarm:
-	default:
-		return runCommandOptions{}, errors.New("cache state must be unknown, warm, or cold")
+	cache, err := validateCacheState(*cacheState)
+	if err != nil {
+		return runCommandOptions{}, err
 	}
 	if *endpoint == "" {
 		return runCommandOptions{}, errors.New("set --endpoint or LLAMA_CATALOG_DIAGNOSTICS_URL")
@@ -149,6 +271,8 @@ func parseRunCommandOptions(args []string) (runCommandOptions, error) {
 		repetitions: *repetitions, temperature: *temperature, topP: *topP,
 		maxOutput: *maxOutput, tokenBudget: *tokenBudget, timeBudget: *timeBudget,
 		cacheState: cache, allowInterference: *allowInterference, allowStress: *allowStress, workloadMode: mode,
+		streaming:     *streaming,
+		workloadSkips: workloadSkips.skips,
 	}
 	if mode == benchmark.WorkloadStress {
 		options.repetitions = benchmark.StressRepetitions
@@ -190,8 +314,10 @@ func runCommandWithDir(args []string, directory string) error {
 		TokenBudget:         parsed.tokenBudget,
 		AllowInterference:   parsed.allowInterference,
 		AllowStressWorkload: parsed.allowStress,
+		Streaming:           parsed.streaming,
 		WorkloadMode:        parsed.workloadMode,
 		Retrieval:           parsed.retrieval,
+		WorkloadSkips:       parsed.workloadSkips,
 	})
 	if err != nil {
 		return err

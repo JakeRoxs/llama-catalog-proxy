@@ -39,17 +39,23 @@ function createUI(publicReadOnly = false, fragmentHash = undefined, uiOptions = 
     setAttribute(name, value) { (this.attributes ??= {})[name] = value; }
     replaceChildren() { this.children = []; }
     addEventListener(type, fn) { this.listeners.push({ type, fn }); }
+    click() { this.clicked = true; }
+    remove() { this.removed = true; }
   }
   const elements = new Map();
   const document = {
     documentElement: { dataset: { publicReadOnly: publicReadOnly ? "true" : "false" } },
+    body: new Element("body"),
     getElementById(id) {
       if (!elements.has(id)) elements.set(id, new Element("div"));
       return elements.get(id);
     },
     createElement(tag) { return new Element(tag); },
   };
-  const windowStub = { isSecureContext: true };
+  const windowStub = {
+    isSecureContext: true,
+    URL: { createObjectURL: () => "blob:test-csv", revokeObjectURL() {} },
+  };
   if (fragmentHash !== undefined) windowStub.location = { hash: fragmentHash };
   const context = vm.createContext({
     document,
@@ -92,6 +98,10 @@ function createUI(publicReadOnly = false, fragmentHash = undefined, uiOptions = 
           interpretation: "descriptive only", confounders: [],
           context: { per_round_acceptance_state: "unsupported" }, workloads: [],
         }) };
+      }
+      if (url === "/benchmark/v1/runs/export") {
+        if (uiOptions.exportFailure) return { ok: false, status: uiOptions.exportFailure };
+        return { ok: true, blob: async () => ({ type: "text/csv" }) };
       }
       if (url === "/admin/auth/logout") {
         if (uiOptions.logoutNetworkFailure) throw new Error("network disconnected");
@@ -635,6 +645,10 @@ test("mode selector is explicit and defaulted to standard", () => {
   assert.match(html, /<select id="workload-mode">/);
   assert.match(html, /<option value="standard" selected>Standard<\/option>/);
   assert.match(html, /<option value="retrieval">Retrieval<\/option>/);
+  assert.match(html, /<option value="generation">Generation<\/option>/);
+  assert.match(html, /<option value="stress">Stress \(16 requests\)<\/option>/);
+  assert.match(html, /<option value="cache-sequence">Cache sequence \(3 requests\)<\/option>/);
+  assert.match(html, /id="stress-acknowledgement"/);
   assert.match(html, /<div id="retrieval-controls"[^>]*hidden/);
   assert.match(html, /id="prompt-target-tokens" type="number" min="256" max="32768"/);
   assert.match(html, /id="needle-position" type="number" min="0" max="1"/);
@@ -752,6 +766,95 @@ test("retrieval mode rejects out-of-bounds controls without sending a job", asyn
   assert.match(document.getElementById("message").textContent, /256 and 32768/);
 });
 
+test("generation mode submits without retrieval settings or stress acknowledgement", async () => {
+  const { context, requests, ready } = createUI();
+  await ready;
+  const document = context.document;
+  document.getElementById("consent").checked = true;
+  document.getElementById("workload-mode").value = "generation";
+  document.getElementById("backend").value = "backend-a";
+  document.getElementById("model").value = "repo/model-a";
+  document.getElementById("repetitions").value = "1";
+  document.getElementById("max-output").value = "64";
+  document.getElementById("temperature").value = "0";
+  document.getElementById("top-p").value = "1";
+  document.getElementById("time-budget").value = "300";
+  document.getElementById("token-budget").value = "4096";
+  document.getElementById("cache-state").value = "unknown";
+  const select = document.getElementById("workload-mode");
+  select.listeners.find((l) => l.type === "change").fn();
+  await document.getElementById("run-form").listeners.find((l) => l.type === "submit").fn({ preventDefault() {} });
+  const jobRequest = requests.find((r) => r.url === "/admin/api/v1/benchmark/jobs");
+  assert.ok(jobRequest);
+  const body = JSON.parse(jobRequest.options.body);
+  assert.equal(body.workload_mode, "generation");
+  assert.equal(body.repetitions, 1);
+  assert.equal(body.allow_stress_workload, false);
+  assert.equal(body.prompt_target_tokens, undefined);
+});
+
+test("streaming is an explicit opt-in in the UI request", async () => {
+  const { context, requests, ready } = createUI();
+  await ready;
+  const document = context.document;
+  document.getElementById("consent").checked = true;
+  document.getElementById("backend").value = "backend-a";
+  document.getElementById("model").value = "repo/model-a";
+  document.getElementById("streaming").checked = true;
+  const submit = document.getElementById("run-form").listeners.find((l) => l.type === "submit").fn;
+  await submit({ preventDefault() {} });
+  const request = requests.find((r) => r.url === "/admin/api/v1/benchmark/jobs");
+  assert.ok(request);
+  assert.equal(JSON.parse(request.options.body).streaming, true);
+});
+
+test("stress mode pins 16 repetitions and requires a separate acknowledgement", async () => {
+  const { context, requests, ready } = createUI();
+  await ready;
+  const document = context.document;
+  document.getElementById("consent").checked = true;
+  document.getElementById("workload-mode").value = "stress";
+  document.getElementById("backend").value = "backend-a";
+  document.getElementById("model").value = "repo/model-a";
+  document.getElementById("workload-mode").listeners.find((l) => l.type === "change").fn();
+  assert.equal(document.getElementById("stress-controls").hidden, false);
+  assert.equal(document.getElementById("repetitions").value, "16");
+  assert.equal(document.getElementById("repetitions").disabled, true);
+  const submit = document.getElementById("run-form").listeners.find((l) => l.type === "submit").fn;
+  await submit({ preventDefault() {} });
+  assert.equal(requests.find((r) => r.url === "/admin/api/v1/benchmark/jobs"), undefined);
+  assert.match(document.getElementById("message").textContent, /separate 16-request acknowledgement/);
+  document.getElementById("stress-acknowledgement").checked = true;
+  await submit({ preventDefault() {} });
+  const jobRequest = requests.find((r) => r.url === "/admin/api/v1/benchmark/jobs");
+  assert.ok(jobRequest);
+  const body = JSON.parse(jobRequest.options.body);
+  assert.equal(body.workload_mode, "stress");
+  assert.equal(body.repetitions, 16);
+  assert.equal(body.allow_stress_workload, true);
+});
+
+test("cache-sequence mode pins three serial requests", async () => {
+  const { context, requests, ready } = createUI();
+  await ready;
+  const document = context.document;
+  document.getElementById("consent").checked = true;
+  document.getElementById("workload-mode").value = "cache-sequence";
+  document.getElementById("backend").value = "backend-a";
+  document.getElementById("model").value = "repo/model-a";
+  document.getElementById("workload-mode").listeners.find((l) => l.type === "change").fn();
+  assert.equal(document.getElementById("repetitions").value, "3");
+  assert.equal(document.getElementById("repetitions").disabled, true);
+  await document.getElementById("run-form").listeners.find((l) => l.type === "submit").fn({ preventDefault() {} });
+  const jobRequest = requests.find((r) => r.url === "/admin/api/v1/benchmark/jobs");
+  assert.ok(jobRequest);
+  const body = JSON.parse(jobRequest.options.body);
+  assert.equal(body.workload_mode, "cache-sequence");
+  assert.equal(body.repetitions, 3);
+  assert.equal(body.allow_stress_workload, false);
+  assert.equal(body.prompt_target_tokens, undefined);
+});
+
 test("saved run displays measured and unknown sample evidence distinctly", () => {
   const { context, content } = createUI();
   context.record = {
@@ -770,6 +873,48 @@ test("saved run displays measured and unknown sample evidence distinctly", () =>
   assert.ok(output.includes("request_id_unavailable"));
   assert.ok(output.filter((value) => value === "unknown").length >= 3);
   assert.ok(output.includes("not recorded"));
+});
+
+test("saved run displays requested/effective selections and skip reason", () => {
+  const { context, content } = createUI();
+  context.record = {
+    run_id: "fixture", status: "completed",
+    requested: { backend: "local", model: "fake", repetitions: 1, workload_mode: "standard" },
+    requested_workloads: [
+      { name: "reasoning_control_low" },
+      { name: "reasoning_control_high" },
+    ],
+    effective_workloads: [{ name: "reasoning_control_high" }],
+    workloads: [
+      { name: "reasoning_control_low", samples: [], skipped: { reason: "operator_excluded" } },
+      { name: "reasoning_control_high", samples: [{ iteration: 1, status: "completed", correctness: "passed", requests: [] }] },
+    ],
+    limitations: [],
+  };
+  vm.runInContext("displayRun(record)", context);
+  const output = text(content);
+  assert.ok(output.includes("Requested workloads: reasoning_control_low, reasoning_control_high"));
+  assert.ok(output.includes("Effective workloads: reasoning_control_high"));
+  assert.ok(output.includes("skipped: operator_excluded"));
+});
+
+test("CSV export posts explicitly selected run IDs with view-session CSRF", async () => {
+  const run = { run_id: "bench-0123456789abcdef0123456789abcdef", started_at: "t", backend: "b", model: "m", status: "completed" };
+  const { context, requests, ready } = createUI(false, undefined, { runsFixture: { runs: [run], truncated: false } });
+  await ready;
+  const exportRow = context.document.getElementById("runs").children[0];
+  const checkbox = exportRow.children[4].children[0];
+  checkbox.checked = true;
+  checkbox.listeners.find((listener) => listener.type === "change").fn();
+  const button = context.document.getElementById("export-selected");
+  assert.equal(button.disabled, false);
+  await button.listeners.find((listener) => listener.type === "click").fn();
+  const request = requests.find((entry) => entry.url === "/benchmark/v1/runs/export");
+  assert.ok(request);
+  assert.equal(request.options.method, "POST");
+  assert.equal(request.options.headers["X-Llama-Catalog-CSRF"], "csrf-token");
+  assert.deepEqual(JSON.parse(request.options.body), { run_ids: [run.run_id] });
+  assert.equal(context.document.body.children.at(-1).download, "benchmark-runs-v1.csv");
 });
 
 test("saved canceled run can omit workload evidence", () => {

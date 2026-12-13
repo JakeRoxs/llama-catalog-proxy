@@ -128,6 +128,36 @@ func TestRetrievalRunExecutesBoundedCorrectWorkload(t *testing.T) {
 	assertRetrievalRunRoundTrip(t, record)
 }
 
+func assertNoPrivateTextInReport(t *testing.T, encoded []byte, label string) {
+	t.Helper()
+	for _, privateText := range []string{generationPrompt, "GENERATION_RESPONSE_PRIVATE_SENTINEL"} {
+		if strings.Contains(string(encoded), privateText) {
+			t.Fatalf("%s report persisted private text %q", label, privateText)
+		}
+	}
+}
+
+func assertGenerationSampleEvidence(t *testing.T, sample SampleResult) {
+	t.Helper()
+	observation := sample.Requests[0].ProxyObservation
+	if observation == nil || observation.PredictedN == nil || observation.PredictedMS == nil ||
+		observation.FirstOutputMs == nil {
+		t.Fatalf("generation request lacks available proxy timing evidence: %+v", observation)
+	}
+}
+
+func assertCacheSequenceSampleOrdering(t *testing.T, workload WorkloadResult) {
+	t.Helper()
+	for i, sample := range workload.Samples {
+		if sample.Iteration != i+1 || sample.RequestCount != 1 || len(sample.Requests) != 1 {
+			t.Fatalf("sequence sample %d out of order or invalid: %+v", i, sample)
+		}
+		if got := sample.Requests[0].ProxyObservation.CachedTokens; got == nil || *got != int64(i+1) {
+			t.Fatalf("sample %d cached-token observation = %v, want %d", i+1, got, i+1)
+		}
+	}
+}
+
 func TestGenerationRunUsesBoundedOutputAndComparesObservedMetrics(t *testing.T) {
 	server := newFakeProxy(t, false)
 	defer server.Close()
@@ -168,20 +198,12 @@ func TestGenerationRunUsesBoundedOutputAndComparesObservedMetrics(t *testing.T) 
 		baseline.OutputTokensReserved != MaxOutputTokens {
 		t.Fatalf("generation output bounds were not applied: %+v", sample)
 	}
-	observation := sample.Requests[0].ProxyObservation
-	if observation == nil || observation.PredictedN == nil || observation.PredictedMS == nil ||
-		observation.FirstOutputMs == nil {
-		t.Fatalf("generation request lacks available proxy timing evidence: %+v", observation)
-	}
+	assertGenerationSampleEvidence(t, sample)
 	encoded, err := json.Marshal(baseline)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, privateText := range []string{generationPrompt, "GENERATION_RESPONSE_PRIVATE_SENTINEL"} {
-		if strings.Contains(string(encoded), privateText) {
-			t.Fatalf("generation report persisted private text %q", privateText)
-		}
-	}
+	assertNoPrivateTextInReport(t, encoded, "generation")
 
 	comparison, err := Compare(baseline, candidate)
 	if err != nil {
@@ -257,6 +279,12 @@ func TestStressRunRequiresGateAndKeepsExistingBounds(t *testing.T) {
 	if _, err := Compare(record, compatible); err != nil {
 		t.Fatalf("compatible stress comparison failed: %v", err)
 	}
+	differentStreamMode := compatible
+	differentStreamMode.Requested.Streaming = true
+	if _, err := Compare(record, differentStreamMode); err == nil ||
+		!strings.Contains(err.Error(), "different streaming request modes") {
+		t.Fatalf("streaming mismatch comparison error = %v", err)
+	}
 	incompatibleVersion := compatible
 	incompatibleVersion.Workloads = append([]WorkloadResult(nil), compatible.Workloads...)
 	incompatibleVersion.Workloads[0].Version = "stress-generation-unsupported"
@@ -303,14 +331,7 @@ func TestCacheSequencePreservesOrderedOptionalCacheObservations(t *testing.T) {
 		len(workload.Samples) != CacheSequenceRepetitions {
 		t.Fatalf("cache sequence workload = %+v", workload)
 	}
-	for i, sample := range workload.Samples {
-		if sample.Iteration != i+1 || sample.RequestCount != 1 || len(sample.Requests) != 1 {
-			t.Fatalf("sequence sample %d out of order or invalid: %+v", i, sample)
-		}
-		if got := sample.Requests[0].ProxyObservation.CachedTokens; got == nil || *got != int64(i+1) {
-			t.Fatalf("sample %d cached-token observation = %v, want %d", i+1, got, i+1)
-		}
-	}
+	assertCacheSequenceSampleOrdering(t, workload)
 
 	candidate := record
 	candidate.RunID = "bench-00000000000000000000000000000042"
@@ -329,11 +350,7 @@ func TestCacheSequencePreservesOrderedOptionalCacheObservations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, privateText := range []string{generationPrompt, "GENERATION_RESPONSE_PRIVATE_SENTINEL"} {
-		if strings.Contains(string(encoded), privateText) {
-			t.Fatalf("cache-sequence report persisted private text %q", privateText)
-		}
-	}
+	assertNoPrivateTextInReport(t, encoded, "cache-sequence")
 }
 
 func TestCacheSequenceKeepsMissingCacheEvidenceUnknown(t *testing.T) {

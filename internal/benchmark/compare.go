@@ -56,6 +56,12 @@ type WorkloadCoverage struct {
 	Recorded        bool `json:"recorded"`
 	SamplesRecorded int  `json:"samples_recorded"`
 	SamplesExpected int  `json:"samples_expected"`
+	// Skipped is true when the side carries an explicit skip record. A skipped
+	// workload is not missing coverage: it is a deliberate decision recorded
+	// with a bounded reason.
+	Skipped bool `json:"skipped,omitempty"`
+	// SkipReason carries the closed-set reason for a skipped side, when present.
+	SkipReason string `json:"skip_reason,omitempty"`
 }
 
 type PairedWorkloadCoverage struct {
@@ -127,6 +133,9 @@ func Compare(baseline, candidate RunRecord) (ComparisonReport, error) {
 	if baselineMode != candidateMode {
 		return ComparisonReport{}, errors.New("runs use different workload modes")
 	}
+	if baseline.Requested.Streaming != candidate.Requested.Streaming {
+		return ComparisonReport{}, errors.New("runs use different streaming request modes")
+	}
 	if baselineMode == WorkloadRetrieval &&
 		!retrievalSettingsEqual(baseline.Requested.Retrieval, candidate.Requested.Retrieval) {
 		return ComparisonReport{}, errors.New("runs use different retrieval settings")
@@ -137,12 +146,14 @@ func Compare(baseline, candidate RunRecord) (ComparisonReport, error) {
 		return ComparisonReport{}, errors.New("controlled workload runs use different request settings or cache evidence")
 	}
 	specs := baseline.Requested.workloadSpecs()
+	confounders := compareConfounders(baseline, candidate)
+	confounders = append(confounders, skipCoverageConfounders(specs, baseline, candidate)...)
 	report := ComparisonReport{
 		SchemaVersion:  SchemaVersion,
 		WorkloadMode:   baselineMode,
 		BaselineRunID:  baseline.RunID,
 		CandidateRunID: candidate.RunID,
-		Confounders:    compareConfounders(baseline, candidate),
+		Confounders:    confounders,
 		Workloads:      make([]WorkloadComparison, 0, len(specs)),
 		Context: ContextComparison{
 			BaselineBefore:          contextMetrics(baseline.ModelBefore),
@@ -167,12 +178,28 @@ func Compare(baseline, candidate RunRecord) (ComparisonReport, error) {
 		}
 		comparison := compareWorkload(base, candidateResult)
 		comparison.Coverage = PairedWorkloadCoverage{
-			Baseline:  WorkloadCoverage{Recorded: baseRecorded, SamplesRecorded: len(base.Samples), SamplesExpected: baseline.Requested.Repetitions},
-			Candidate: WorkloadCoverage{Recorded: candidateRecorded, SamplesRecorded: len(candidateResult.Samples), SamplesExpected: candidate.Requested.Repetitions},
+			Baseline:  workloadCoverage(baseRecorded, base, baseline.Requested.Repetitions),
+			Candidate: workloadCoverage(candidateRecorded, candidateResult, candidate.Requested.Repetitions),
 		}
 		report.Workloads = append(report.Workloads, comparison)
 	}
 	return report, nil
+}
+
+// workloadCoverage reports one run's coverage of a positional workload slot.
+// A recorded but explicitly skipped workload is recorded with zero samples on
+// both axes; it is never treated as missing or failed coverage.
+func workloadCoverage(recorded bool, workload WorkloadResult, repetitions int) WorkloadCoverage {
+	coverage := WorkloadCoverage{Recorded: recorded, SamplesExpected: repetitions}
+	if recorded && workload.Skipped != nil {
+		// A skipped workload was deliberately not executed, so zero expected
+		// samples is accurate for both the recorded and the skipped axis.
+		coverage.SamplesExpected = 0
+		coverage.Skipped = true
+		coverage.SkipReason = string(workload.Skipped.Reason)
+	}
+	coverage.SamplesRecorded = len(workload.Samples)
+	return coverage
 }
 
 func compareWorkload(baseline, candidate WorkloadResult) WorkloadComparison {
@@ -437,6 +464,31 @@ func compareConfounders(a, b RunRecord) []string {
 		out = append(out, "cache state is declared, not independently verified")
 	}
 	out = append(out, "ambient backend load and active inference are not detectable through the available API")
+	return out
+}
+
+// skipCoverageConfounders discloses unequal explicit-skip coverage between the
+// two runs: one side skipping a workload the other executed, or both skipping
+// but with different closed-set reasons. It never rejects the comparison and
+// never infers capability from the mismatch; per-side skip state remains
+// visible in the coverage section.
+func skipCoverageConfounders(specs []WorkloadSpec, baseline, candidate RunRecord) []string {
+	var out []string
+	for i, spec := range specs {
+		if i >= len(baseline.Workloads) || i >= len(candidate.Workloads) {
+			continue
+		}
+		base, cand := baseline.Workloads[i], candidate.Workloads[i]
+		switch {
+		case base.Skipped != nil && cand.Skipped == nil:
+			out = append(out, fmt.Sprintf("workload %q is skipped by the baseline but executed by the candidate", spec.Name))
+		case base.Skipped == nil && cand.Skipped != nil:
+			out = append(out, fmt.Sprintf("workload %q is executed by the baseline but skipped by the candidate", spec.Name))
+		case base.Skipped != nil && cand.Skipped != nil && base.Skipped.Reason != cand.Skipped.Reason:
+			out = append(out, fmt.Sprintf("workload %q is skipped by both runs but with different reasons: baseline %q, candidate %q",
+				spec.Name, string(base.Skipped.Reason), string(cand.Skipped.Reason)))
+		}
+	}
 	return out
 }
 

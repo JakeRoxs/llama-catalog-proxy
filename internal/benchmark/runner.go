@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 type RunOptions struct {
@@ -31,11 +32,36 @@ type RunOptions struct {
 	// AllowStressWorkload is an additional acknowledgement required for the
 	// fixed repeated-generation stress profile.
 	AllowStressWorkload bool
+	// Streaming opts into bounded SSE completion parsing and timing. The default
+	// remains the existing non-streaming request path.
+	Streaming bool
+	// WorkloadSkips carries operator-declared explicit skips for standard
+	// mode. Each entry names a workload from the mode's spec set with a
+	// reason from the closed set. The runner records declared skips verbatim
+	// in the report; it never infers a skip from missing capability evidence.
+	WorkloadSkips []WorkloadSkip
+}
+
+// WorkloadSkip is an operator-declared skip instruction for one standard-mode
+// workload. The runner records it verbatim as a WorkloadSkipRecord; the
+// workload keeps its fixed registry identity and version from the expected
+// spec and contributes zero samples, zero attempted requests, and zero
+// reserved output tokens.
+type WorkloadSkip struct {
+	Workload string
+	Reason   SkipReason
+	// Evidence is required positive evidence text supporting the skip, bound
+	// to 256 bytes of valid UTF-8. Validation rejects empty or unbounded
+	// evidence; a reason without evidence is ambiguous and rejected.
+	Evidence string
 }
 
 func Run(ctx context.Context, options RunOptions) (RunRecord, error) {
 	config, err := requestedConfiguration(options)
 	if err != nil {
+		return RunRecord{}, err
+	}
+	if err := validateWorkloadSkips(config, options.WorkloadSkips); err != nil {
 		return RunRecord{}, err
 	}
 	if options.TimeBudget == 0 {
@@ -52,8 +78,9 @@ func Run(ctx context.Context, options RunOptions) (RunRecord, error) {
 		return RunRecord{}, errors.New("could not create benchmark run ID")
 	}
 	record := newRunRecord(runID, config, modelBefore)
-	workloads, partial := runWorkloads(runCtx, options.Client, config, &record)
+	workloads, partial := runWorkloads(runCtx, options.Client, config, &record, indexWorkloadSkips(options.WorkloadSkips))
 	record.Workloads = workloads
+	record.EffectiveWorkloads = effectiveWorkloadSelection(workloads)
 	record.Status = determineRunStatus(runCtx, partial, len(workloads), config)
 	if runCtx.Err() == nil {
 		observePostflightModel(runCtx, options.Client, options.Backend, options.Model, &record)
@@ -66,11 +93,8 @@ func Run(ctx context.Context, options RunOptions) (RunRecord, error) {
 }
 
 func requestedConfiguration(options RunOptions) (RequestedConfiguration, error) {
-	if !options.AllowInterference {
-		return RequestedConfiguration{}, errors.New("live benchmark requires --allow-active-inference-interference")
-	}
-	if options.Client == nil {
-		return RequestedConfiguration{}, errors.New("benchmark diagnostics client is required")
+	if err := validateRunRequest(options); err != nil {
+		return RequestedConfiguration{}, err
 	}
 	if options.TimeBudget == 0 {
 		options.TimeBudget = MaxRunDuration
@@ -78,6 +102,38 @@ func requestedConfiguration(options RunOptions) (RequestedConfiguration, error) 
 	if options.TokenBudget == 0 {
 		options.TokenBudget = MaxTotalTokenBudget
 	}
+	config := defaultRequestedConfiguration(options)
+	mode, err := normalizeWorkloadMode(options.WorkloadMode)
+	if err != nil {
+		return RequestedConfiguration{}, err
+	}
+	config.WorkloadMode = mode
+	config.StressAcknowledged = options.AllowStressWorkload
+	config.Streaming = options.Streaming
+	if err := applyWorkloadModeConstraints(&config, options, mode); err != nil {
+		return RequestedConfiguration{}, err
+	}
+	if err := validateRequestedConfiguration(config); err != nil {
+		return RequestedConfiguration{}, err
+	}
+	return config, nil
+}
+
+// validateRunRequest rejects a run request that lacks the shared preconditions:
+// explicit interference consent and a diagnostics client.
+func validateRunRequest(options RunOptions) error {
+	if !options.AllowInterference {
+		return errors.New("live benchmark requires --allow-active-inference-interference")
+	}
+	if options.Client == nil {
+		return errors.New("benchmark diagnostics client is required")
+	}
+	return nil
+}
+
+// defaultRequestedConfiguration builds the base configuration with fixed
+// fields and budget defaults.
+func defaultRequestedConfiguration(options RunOptions) RequestedConfiguration {
 	config := RequestedConfiguration{
 		Backend:       options.Backend,
 		Model:         options.Model,
@@ -101,50 +157,102 @@ func requestedConfiguration(options RunOptions) (RequestedConfiguration, error) 
 	if config.CacheState == "" {
 		config.CacheState = CacheUnknown
 	}
-	mode, err := normalizeWorkloadMode(options.WorkloadMode)
-	if err != nil {
-		return RequestedConfiguration{}, err
-	}
-	config.WorkloadMode = mode
-	config.StressAcknowledged = options.AllowStressWorkload
+	return config
+}
+
+// applyWorkloadModeConstraints enforces the mode-specific workload settings:
+// retrieval settings are only valid in retrieval mode, stress acknowledgements
+// only in stress mode, and fixed modes pin their repetition counts.
+func applyWorkloadModeConstraints(config *RequestedConfiguration, options RunOptions, mode WorkloadMode) error {
 	if mode == WorkloadRetrieval {
 		if options.Retrieval == nil {
-			return RequestedConfiguration{}, errRetrievalSettingsRequired
+			return errRetrievalSettingsRequired
 		}
 		settings := *options.Retrieval
 		if err := settings.validate(); err != nil {
-			return RequestedConfiguration{}, err
+			return err
 		}
 		config.Retrieval = &settings
 	} else if options.Retrieval != nil {
-		return RequestedConfiguration{}, errors.New("retrieval settings are only valid in retrieval mode")
+		return errors.New("retrieval settings are only valid in retrieval mode")
 	}
-	if mode == WorkloadStress {
-		if !options.AllowStressWorkload {
-			return RequestedConfiguration{}, errors.New("stress workload requires explicit stress-load acknowledgement")
-		}
-		if options.Repetitions != StressRepetitions {
-			return RequestedConfiguration{}, fmt.Errorf("stress workload uses exactly %d repetitions", StressRepetitions)
-		}
-	} else if options.AllowStressWorkload {
-		return RequestedConfiguration{}, errors.New("stress-load acknowledgement is only valid in stress mode")
+	if err := validateStressAcknowledgement(config, options, mode); err != nil {
+		return err
 	}
 	if mode == WorkloadCacheSequence && options.Repetitions != CacheSequenceRepetitions {
-		return RequestedConfiguration{}, fmt.Errorf("cache sequence uses exactly %d repetitions", CacheSequenceRepetitions)
+		return fmt.Errorf("cache sequence uses exactly %d repetitions", CacheSequenceRepetitions)
 	}
-	if err := validateRequestedConfiguration(config); err != nil {
-		return RequestedConfiguration{}, err
+	return nil
+}
+
+// validateStressAcknowledgement enforces the stress workload gate: stress mode
+// requires explicit acknowledgement and exactly StressRepetitions; the
+// acknowledgement is invalid anywhere else.
+func validateStressAcknowledgement(config *RequestedConfiguration, options RunOptions, mode WorkloadMode) error {
+	if mode == WorkloadStress {
+		if !options.AllowStressWorkload {
+			return errors.New("stress workload requires explicit stress-load acknowledgement")
+		}
+		if options.Repetitions != StressRepetitions {
+			return fmt.Errorf("stress workload uses exactly %d repetitions", StressRepetitions)
+		}
+		return nil
 	}
-	return config, nil
+	if options.AllowStressWorkload {
+		return errors.New("stress-load acknowledgement is only valid in stress mode")
+	}
+	return nil
 }
 
 func validateRequestedConfiguration(config RequestedConfiguration) error {
 	return config.Validate()
 }
 
+// validateWorkloadSkips checks operator-declared skips before the run starts,
+// ahead of any preflight or inference request. Each skip must name a workload
+// from the mode's spec set, carry a valid closed-set reason, and carry bounded
+// evidence. Skips are only valid in standard mode; a nonempty declaration in
+// any other mode is rejected rather than silently ignored.
+func validateWorkloadSkips(config RequestedConfiguration, skips []WorkloadSkip) error {
+	if len(skips) == 0 {
+		return nil
+	}
+	if config.workloadMode() != WorkloadStandard {
+		return errors.New("workload skips are only valid in standard mode")
+	}
+	specs := config.workloadSpecs()
+	seen := make(map[string]bool, len(skips))
+	for _, skip := range skips {
+		if err := validateWorkloadSkip(skip, specs, seen); err != nil {
+			return err
+		}
+		seen[skip.Workload] = true
+	}
+	return nil
+}
+
+// validateWorkloadSkip checks one declared skip: its fields, duplicate
+// detection, and membership in the mode's workload set.
+func validateWorkloadSkip(skip WorkloadSkip, specs []WorkloadSpec, seen map[string]bool) error {
+	if skip.Workload == "" || !validSkipReason(skip.Reason) || skip.Evidence == "" ||
+		len(skip.Evidence) > MaxWorkloadSkipEvidenceBytes || !utf8.ValidString(skip.Evidence) {
+		return errors.New("invalid workload skip")
+	}
+	if seen[skip.Workload] {
+		return errors.New("duplicate workload skip")
+	}
+	for _, spec := range specs {
+		if skip.Workload == spec.Name {
+			return nil
+		}
+	}
+	return errors.New("workload skip names an unknown workload")
+}
+
 func runSample(ctx context.Context, client *APIClient, workload syntheticWorkload, config RequestedConfiguration, iteration int, record *RunRecord) (SampleResult, bool) {
 	started := time.Now()
 	sample, messages := newSampleAndMessages(workload, iteration)
+	sample.InputDigest = workloadInputDigest(messages)
 	runner := &sampleRequestRunner{
 		client:   client,
 		workload: workload,
@@ -255,27 +363,55 @@ func newRunRecord(runID string, config RequestedConfiguration, modelBefore *Mode
 		"per-round draft acceptance is unsupported; available activity evidence is aggregate",
 		"GPU samples are shared-device approximations and are not model-owned measurements",
 		"response bodies and reasoning text are never persisted",
+		"per-sample input digests cover the first request message list only; they do not attest server-side request transformations or effective runtime configuration",
 	}
 	if config.workloadMode() == WorkloadRetrieval {
 		limitations = append(limitations,
 			"retrieval prompt token counts are approximate character-derived estimates; no tokenizer route is available")
 	}
 	return RunRecord{
-		SchemaVersion:   SchemaVersion,
-		RunID:           runID,
-		WorkloadVersion: WorkloadVersion,
-		StartedAt:       time.Now().UTC(),
-		Status:          RunCompleted,
-		Requested:       config,
-		ModelBefore:     modelBefore,
-		Workloads:       make([]WorkloadResult, 0, 1),
-		Limitations:     limitations,
+		SchemaVersion:      SchemaVersion,
+		RunID:              runID,
+		WorkloadVersion:    WorkloadVersion,
+		StartedAt:          time.Now().UTC(),
+		Status:             RunCompleted,
+		Requested:          config,
+		RequestedWorkloads: requestedWorkloadSelection(config.workloadSpecs()),
+		EffectiveWorkloads: []WorkloadSelection{},
+		ModelBefore:        modelBefore,
+		Workloads:          make([]WorkloadResult, 0, 1),
+		Limitations:        limitations,
 	}
+}
+
+func requestedWorkloadSelection(specs []WorkloadSpec) []WorkloadSelection {
+	selection := make([]WorkloadSelection, 0, len(specs))
+	for _, spec := range specs {
+		selection = append(selection, WorkloadSelection{
+			Name: spec.Name, Category: spec.Category, Version: spec.Version,
+		})
+	}
+	return selection
+}
+
+func effectiveWorkloadSelection(workloads []WorkloadResult) []WorkloadSelection {
+	selection := make([]WorkloadSelection, 0, len(workloads))
+	for _, workload := range workloads {
+		if workload.Skipped != nil {
+			continue
+		}
+		selection = append(selection, WorkloadSelection{
+			Name: workload.Name, Category: workload.Category, Version: workload.Version,
+		})
+	}
+	return selection
 }
 
 // determineRunStatus maps run context and workload outcomes to the final run
 // status. Cancellation takes precedence; otherwise a partial workload count or
-// budget exhaustion yields a partial run.
+// budget exhaustion yields a partial run. A completed run that recorded
+// operator-declared workload skips stays completed: explicit skips are not
+// evidence of failure or partial coverage.
 func determineRunStatus(runCtx context.Context, partial bool, workloadCount int, config RequestedConfiguration) RunStatus {
 	if runCtx.Err() != nil {
 		return RunCanceled
@@ -284,6 +420,38 @@ func determineRunStatus(runCtx context.Context, partial bool, workloadCount int,
 		return RunPartial
 	}
 	return RunCompleted
+}
+
+// indexWorkloadSkips maps operator-declared skips by workload name. It is only
+// consulted in standard mode; other modes ignore the declarations because their
+// workload sets are fixed and known.
+func indexWorkloadSkips(skips []WorkloadSkip) map[string]WorkloadSkip {
+	if len(skips) == 0 {
+		return nil
+	}
+	index := make(map[string]WorkloadSkip, len(skips))
+	for _, skip := range skips {
+		index[skip.Workload] = skip
+	}
+	return index
+}
+
+// skipWorkloadResult builds the fixed-identity result for a skipped workload.
+// Identity fields stay pinned to the mode's expected spec and the reason is
+// recorded verbatim; the workload contributes zero samples. Zero samples
+// serialize as an empty JSON array so third-party consumers never see null.
+func skipWorkloadResult(workload syntheticWorkload, skip WorkloadSkip) WorkloadResult {
+	return WorkloadResult{
+		Name:            workload.Name,
+		Category:        workload.Category,
+		Version:         workload.Version,
+		ReasoningEffort: workload.ReasoningEffort,
+		Skipped: &WorkloadSkipRecord{
+			Reason:   skip.Reason,
+			Evidence: skip.Evidence,
+		},
+		Samples: []SampleResult{},
+	}
 }
 
 // observePostflightModel observes the model after the run completes. On failure
@@ -301,7 +469,7 @@ func observePostflightModel(runCtx context.Context, client *APIClient, backend, 
 // synthetic suite; retrieval and generation modes each run their respective
 // single workload. It preserves workload/iteration order and stops at the first
 // budget exhaustion or context cancellation.
-func runWorkloads(runCtx context.Context, client *APIClient, config RequestedConfiguration, record *RunRecord) ([]WorkloadResult, bool) {
+func runWorkloads(runCtx context.Context, client *APIClient, config RequestedConfiguration, record *RunRecord, skips map[string]WorkloadSkip) ([]WorkloadResult, bool) {
 	if config.workloadMode() == WorkloadRetrieval {
 		return runRetrievalWorkloads(runCtx, client, config, record)
 	}
@@ -312,6 +480,13 @@ func runWorkloads(runCtx context.Context, client *APIClient, config RequestedCon
 	partial := false
 	workloads := make([]WorkloadResult, 0, len(syntheticWorkloads))
 	for _, workload := range syntheticWorkloads {
+		if skip, declared := skips[workload.Name]; declared {
+			// Record the operator-declared skip verbatim in the spec's fixed
+			// positional slot with zero samples. A skipped workload never
+			// issues a request, so it does not mark the run partial.
+			workloads = append(workloads, skipWorkloadResult(workload, skip))
+			continue
+		}
 		if runCtx.Err() != nil {
 			break
 		}
@@ -379,6 +554,7 @@ func runRetrievalSample(runCtx context.Context, client *APIClient, config Reques
 		sample: &sample,
 	}
 	messages := []chatMessage{{Role: "user", Content: prompt}}
+	sample.InputDigest = workloadInputDigest(messages)
 	result, failed, exhausted := sendRequest(runCtx, runner, messages, false)
 	if failed || exhausted {
 		setSampleFailure(&sample, runCtx)
@@ -442,6 +618,7 @@ func runGenerationSample(runCtx context.Context, client *APIClient, workload syn
 		record: record, sample: &sample,
 	}
 	messages := []chatMessage{{Role: "user", Content: workload.UserPrompt}}
+	sample.InputDigest = workloadInputDigest(messages)
 	_, failed, exhausted := sendRequest(runCtx, runner, messages, false)
 	if failed || exhausted {
 		setSampleFailure(&sample, runCtx)
