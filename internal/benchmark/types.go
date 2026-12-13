@@ -474,29 +474,45 @@ func validationOutcomeCounts(workloads []WorkloadResult) (validationCounts, erro
 	for _, workload := range workloads {
 		expectedPerSample := workloadValidatorCount(workload.Name)
 		for _, sample := range workload.Samples {
-			if sample.ValidationChecksExpected != expectedPerSample ||
-				sample.ValidationChecksAttempted < 0 ||
-				sample.ValidationChecksAttempted > sample.ValidationChecksExpected ||
-				len(sample.ValidationChecks) > sample.ValidationChecksAttempted {
-				return validationCounts{}, errors.New("benchmark run contains invalid sample validation checks")
+			sampleCounts, err := sampleValidationOutcomeCounts(sample, expectedPerSample)
+			if err != nil {
+				return validationCounts{}, err
 			}
-			counts.attempted += sample.ValidationChecksAttempted
-			for _, check := range sample.ValidationChecks {
-				if !validValidatorKind(check.Kind) ||
-					(check.Status != CorrectnessPassed && check.Status != CorrectnessFailed) ||
-					!validValidationErrorClass(check.ErrorClass, check.Status) {
-					return validationCounts{}, errors.New("benchmark run contains invalid validation outcome")
-				}
-				counts.completed++
-				if check.Status == CorrectnessPassed {
-					counts.passed++
-				} else {
-					counts.failed++
-				}
-			}
+			counts.add(sampleCounts)
 		}
 	}
 	return counts, nil
+}
+
+func sampleValidationOutcomeCounts(sample SampleResult, expectedPerSample int) (validationCounts, error) {
+	if sample.ValidationChecksExpected != expectedPerSample ||
+		sample.ValidationChecksAttempted < 0 ||
+		sample.ValidationChecksAttempted > sample.ValidationChecksExpected ||
+		len(sample.ValidationChecks) > sample.ValidationChecksAttempted {
+		return validationCounts{}, errors.New("benchmark run contains invalid sample validation checks")
+	}
+	counts := validationCounts{attempted: sample.ValidationChecksAttempted}
+	for _, check := range sample.ValidationChecks {
+		if !validValidatorKind(check.Kind) ||
+			(check.Status != CorrectnessPassed && check.Status != CorrectnessFailed) ||
+			!validValidationErrorClass(check.ErrorClass, check.Status) {
+			return validationCounts{}, errors.New("benchmark run contains invalid validation outcome")
+		}
+		counts.completed++
+		if check.Status == CorrectnessPassed {
+			counts.passed++
+		} else {
+			counts.failed++
+		}
+	}
+	return counts, nil
+}
+
+func (counts *validationCounts) add(other validationCounts) {
+	counts.attempted += other.attempted
+	counts.completed += other.completed
+	counts.passed += other.passed
+	counts.failed += other.failed
 }
 
 // validateWorkload validates a single workload's metadata and all of its samples.

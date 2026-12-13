@@ -221,24 +221,39 @@ func effectiveRequestBudgetMismatch(a, b RunRecord) (string, int, int, bool) {
 		if !ok {
 			continue
 		}
-		candidateSamples := make(map[int]SampleResult, len(right.Samples))
-		for _, sample := range right.Samples {
-			candidateSamples[sample.Iteration] = sample
-		}
-		for _, leftSample := range left.Samples {
-			rightSample, ok := candidateSamples[leftSample.Iteration]
-			if !ok {
-				continue
-			}
-			limit := min(len(leftSample.Requests), len(rightSample.Requests))
-			for i := 0; i < limit; i++ {
-				if leftSample.Requests[i].MaxTokens != rightSample.Requests[i].MaxTokens {
-					return left.Name, leftSample.Iteration, i + 1, true
-				}
-			}
+		sample, request, differs := workloadRequestBudgetMismatch(left, right)
+		if differs {
+			return left.Name, sample, request, true
 		}
 	}
 	return "", 0, 0, false
+}
+
+func workloadRequestBudgetMismatch(baseline, candidate WorkloadResult) (int, int, bool) {
+	candidateSamples := make(map[int]SampleResult, len(candidate.Samples))
+	for _, sample := range candidate.Samples {
+		candidateSamples[sample.Iteration] = sample
+	}
+	for _, baselineSample := range baseline.Samples {
+		candidateSample, ok := candidateSamples[baselineSample.Iteration]
+		if !ok {
+			continue
+		}
+		if request, differs := sampleRequestBudgetMismatch(baselineSample, candidateSample); differs {
+			return baselineSample.Iteration, request, true
+		}
+	}
+	return 0, 0, false
+}
+
+func sampleRequestBudgetMismatch(baseline, candidate SampleResult) (int, bool) {
+	limit := min(len(baseline.Requests), len(candidate.Requests))
+	for i := 0; i < limit; i++ {
+		if baseline.Requests[i].MaxTokens != candidate.Requests[i].MaxTokens {
+			return i + 1, true
+		}
+	}
+	return 0, false
 }
 
 // workloadCoverage reports one run's coverage of a positional workload slot.
