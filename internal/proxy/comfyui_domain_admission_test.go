@@ -49,7 +49,7 @@ func assertReadOnlyUIRoutesPassThrough(t *testing.T, h *Handler, backendCalls, v
 	// Upstream wildcards /logs/stream/{logMonitorID...} and
 	// /api/models/unload/{model...} accept slash-containing IDs.
 	readOnly := []string{
-		"/", "/ui/", "/ui/assets/app.js", "/api/version", "/api/profiles",
+		"/", "/ui/", "/ui/assets/app.js", "/api/ui/session", "/api/version", "/api/profiles",
 		"/favicon.ico",
 		"/v1/models", "/models", "/running", "/wol-health", "/metrics",
 		"/logs", "/logs/stream", "/logs/stream/model-1",
@@ -139,6 +139,8 @@ func assertDeniedRoutesFailClosed(t *testing.T, h *Handler, backendCalls *atomic
 		{http.MethodPost, "/api/peers/peer-1/refresh/extra"},
 		{http.MethodGet, "/api/models/unload/test-model"},
 		{http.MethodPost, "/api/models/unload/"},
+		{http.MethodPost, "/api/ui/session"},
+		{http.MethodGet, "/api/ui/session/extra"},
 		{http.MethodGet, "/api/unknown"},
 		{http.MethodPost, "/api/unknown"},
 	}

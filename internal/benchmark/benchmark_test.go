@@ -692,14 +692,15 @@ func fakeProxyHandler(t *testing.T, blockChat bool, channels ...chan struct{}) h
 }
 
 type fakeProxyState struct {
-	t            *testing.T
-	blockChat    bool
-	channels     []chan struct{}
-	requestID    atomic.Uint64
-	mu           sync.Mutex
-	observations map[string]*correlation.ProxyObservation
-	active       atomic.Int32
-	maxActive    atomic.Int32
+	t                   *testing.T
+	blockChat           bool
+	channels            []chan struct{}
+	requestID           atomic.Uint64
+	mu                  sync.Mutex
+	observations        map[string]*correlation.ProxyObservation
+	active              atomic.Int32
+	maxActive           atomic.Int32
+	includeCachedTokens bool
 }
 
 func (s *fakeProxyState) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -806,7 +807,7 @@ func (s *fakeProxyState) waitForChatRelease(r *http.Request) {
 func (s *fakeProxyState) storeObservation(id string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.observations[id] = &correlation.ProxyObservation{
+	observation := &correlation.ProxyObservation{
 		UpstreamHeaderMs:  floatPointer(100),
 		FirstByteMs:       floatPointer(120),
 		FirstOutputMs:     floatPointer(130),
@@ -822,6 +823,10 @@ func (s *fakeProxyState) storeObservation(id string) {
 		GenerationOutcome: "completed",
 		InspectionState:   "complete",
 	}
+	if s.includeCachedTokens {
+		observation.CachedTokens = int64Pointer(int64(s.requestID.Load()))
+	}
+	s.observations[id] = observation
 }
 
 func (s *fakeProxyState) writeChatResult(w http.ResponseWriter, body struct {
@@ -853,6 +858,8 @@ func benchmarkFakeReply(last chatMessage) string {
 		return "PRIVATE_RESPONSE_SENTINEL"
 	case strings.Contains(last.Content, "ARCHIVE VERIFICATION ENTRY"):
 		return retrievalNeedlePattern.FindString(last.Content)
+	case strings.Contains(last.Content, generationPrompt):
+		return "GENERATION_RESPONSE_PRIVATE_SENTINEL"
 	default:
 		return "2"
 	}

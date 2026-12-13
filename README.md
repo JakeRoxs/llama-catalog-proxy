@@ -147,6 +147,75 @@ Federated model IDs use `@peer/<node>/<backend>/<model>`; the backend and local 
 encode the exact UTF-8 IDs using unpadded base64url. Copy the public ID from the catalog rather than
 constructing it by hand.
 
+### Benchmark CLI retrieval
+
+Retrieval mode is optional; the standard suite remains the default. Retrieval
+requires a deterministic seed, corpus style (`repetitive`, `technical`, `code`,
+or `mixed`), approximate prompt target, and needle position (`0`–`1`):
+
+Set `LLAMA_CATALOG_DIAGNOSTICS_URL` to the private proxy origin and
+`LLAMA_CATALOG_DIAGNOSTICS_API_KEY` to its diagnostics key.
+
+```sh
+llama-catalog-proxy-benchmark run \
+  --backend local --model qwen4 \
+  --workload-mode retrieval \
+  --seed 20261212 --corpus-style mixed \
+  --prompt-target-tokens 8192 --needle-position 0.5 \
+  --allow-active-inference-interference
+```
+
+Prompt token size is a character-derived estimate, not an exact tokenizer
+count. The benchmark sends live inference and retains the existing request,
+duration, and output-token bounds.
+
+### Benchmark CLI generation
+
+The separate generation workload uses a fixed, versioned technical-writing
+prompt to compare bounded decode behavior. Select it with
+`--workload-mode generation`; it uses the existing maximum output cap of 128
+tokens, run request/token/duration budgets, and serial execution. Generated
+text is not persisted, and correctness is reported as `not_evaluated`.
+Comparison uses decode rate and first-output timing only when the proxy reports
+them; missing evidence remains unknown.
+
+```sh
+llama-catalog-proxy-benchmark run \
+  --backend local --model qwen4 \
+  --workload-mode generation \
+  --allow-active-inference-interference
+```
+
+For a repeated, serial profile, select `--workload-mode stress` and add the
+second explicit acknowledgement `--allow-stress-workload`. It runs exactly 16
+generation requests, each capped by `--max-output-tokens` (maximum 128), under
+the same total-token (maximum 4096), request-count (maximum 21), and duration
+(maximum 5 minutes) ceilings. The fixed repetition count cannot be overridden.
+Stress reports record both the stress mode and acknowledgement and compare only
+with compatible stress runs; they are not equivalent to normal generation
+reports.
+
+```sh
+llama-catalog-proxy-benchmark run \
+  --backend local --model qwen4 \
+  --workload-mode stress \
+  --allow-active-inference-interference \
+  --allow-stress-workload
+```
+
+The `cache-sequence` mode sends the same fixed prompt three times serially and
+retains request-ordered proxy observations, including cached-token counts only
+when the proxy supplies them. It does not clear or prime a cache, verify a cold
+or warm state, or infer cache hits from sequence order. `--cache-state` remains
+an operator declaration; use `unknown` when the state is not known.
+
+```sh
+llama-catalog-proxy-benchmark run \
+  --backend local --model qwen4 \
+  --workload-mode cache-sequence \
+  --allow-active-inference-interference
+```
+
 ## Development
 
 The proxy uses Go's `net/http` and `httputil.ReverseProxy`, YAML v3 for configuration, and Docker

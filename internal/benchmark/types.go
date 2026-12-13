@@ -63,20 +63,21 @@ const (
 )
 
 type RequestedConfiguration struct {
-	Backend       string            `json:"backend"`
-	Model         string            `json:"model"`
-	Temperature   float64           `json:"temperature"`
-	TopP          float64           `json:"top_p"`
-	MaxOutput     int               `json:"max_output_tokens"`
-	Reasoning     string            `json:"reasoning_effort,omitempty"`
-	CacheState    CacheState        `json:"declared_cache_state"`
-	CacheEvidence string            `json:"cache_state_verification"`
-	Repetitions   int               `json:"repetitions"`
-	Concurrency   int               `json:"concurrency"`
-	TimeBudget    string            `json:"time_budget"`
-	TokenBudget   int               `json:"max_output_token_budget"`
-	WorkloadMode  WorkloadMode      `json:"workload_mode"`
-	Retrieval     *RetrievalOptions `json:"retrieval,omitempty"`
+	Backend            string            `json:"backend"`
+	Model              string            `json:"model"`
+	Temperature        float64           `json:"temperature"`
+	TopP               float64           `json:"top_p"`
+	MaxOutput          int               `json:"max_output_tokens"`
+	Reasoning          string            `json:"reasoning_effort,omitempty"`
+	CacheState         CacheState        `json:"declared_cache_state"`
+	CacheEvidence      string            `json:"cache_state_verification"`
+	Repetitions        int               `json:"repetitions"`
+	Concurrency        int               `json:"concurrency"`
+	TimeBudget         string            `json:"time_budget"`
+	TokenBudget        int               `json:"max_output_token_budget"`
+	WorkloadMode       WorkloadMode      `json:"workload_mode"`
+	Retrieval          *RetrievalOptions `json:"retrieval,omitempty"`
+	StressAcknowledged bool              `json:"stress_load_acknowledged,omitempty"`
 }
 
 type ModelObservation struct {
@@ -328,8 +329,14 @@ func (r RunRecord) validateRequests(requests []RequestMeasurement, reservedToken
 func (c RequestedConfiguration) Validate() error {
 	timeBudget, timeErr := time.ParseDuration(c.TimeBudget)
 	mode, modeErr := normalizeWorkloadMode(c.WorkloadMode)
-	if modeErr != nil || !validWorkloadModeSettings(mode, c.Retrieval) {
+	if modeErr != nil || !validWorkloadModeSettings(mode, c.Retrieval, c.StressAcknowledged) {
 		return errors.New("invalid benchmark run configuration")
+	}
+	validRepetitions := c.Repetitions >= 1 && c.Repetitions <= MaxRepetitions
+	if mode == WorkloadStress {
+		validRepetitions = c.Repetitions == StressRepetitions
+	} else if mode == WorkloadCacheSequence {
+		validRepetitions = c.Repetitions == CacheSequenceRepetitions
 	}
 	if !validIdentifier(c.Backend) || !validIdentifier(c.Model) ||
 		math.IsNaN(c.Temperature) || math.IsInf(c.Temperature, 0) ||
@@ -337,7 +344,7 @@ func (c RequestedConfiguration) Validate() error {
 		math.IsNaN(c.TopP) || math.IsInf(c.TopP, 0) ||
 		c.TopP <= 0 || c.TopP > 1 ||
 		c.MaxOutput < 1 || c.MaxOutput > MaxOutputTokens ||
-		c.Repetitions < 1 || c.Repetitions > MaxRepetitions ||
+		!validRepetitions ||
 		c.Concurrency != RequiredConcurrency || c.TokenBudget < 1 ||
 		c.TokenBudget > MaxTotalTokenBudget || timeErr != nil ||
 		timeBudget <= 0 || timeBudget > MaxRunDuration || !validCacheState(c.CacheState) ||
@@ -347,13 +354,20 @@ func (c RequestedConfiguration) Validate() error {
 	return nil
 }
 
-// validWorkloadModeSettings checks the mode-specific settings block: retrieval
-// mode requires validated retrieval options; standard mode requires none.
-func validWorkloadModeSettings(mode WorkloadMode, settings *RetrievalOptions) bool {
-	if mode == WorkloadRetrieval {
-		return settings != nil && settings.validate() == nil
+// validWorkloadModeSettings checks mode-specific settings and stress consent.
+func validWorkloadModeSettings(mode WorkloadMode, settings *RetrievalOptions, stressAcknowledged bool) bool {
+	switch mode {
+	case WorkloadRetrieval:
+		return settings != nil && settings.validate() == nil && !stressAcknowledged
+	case WorkloadStress:
+		return settings == nil && stressAcknowledged
+	case WorkloadCacheSequence:
+		return settings == nil && !stressAcknowledged
+	case WorkloadStandard, WorkloadGeneration:
+		return settings == nil && !stressAcknowledged
+	default:
+		return false
 	}
-	return settings == nil
 }
 
 func validIdentifier(value string) bool {

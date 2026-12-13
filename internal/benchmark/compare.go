@@ -131,8 +131,10 @@ func Compare(baseline, candidate RunRecord) (ComparisonReport, error) {
 		!retrievalSettingsEqual(baseline.Requested.Retrieval, candidate.Requested.Retrieval) {
 		return ComparisonReport{}, errors.New("runs use different retrieval settings")
 	}
-	if baselineMode == WorkloadRetrieval && !retrievalRequestSettingsEqual(baseline.Requested, candidate.Requested) {
-		return ComparisonReport{}, errors.New("retrieval runs use different request settings or cache evidence")
+	if (baselineMode == WorkloadRetrieval || baselineMode == WorkloadGeneration ||
+		baselineMode == WorkloadStress || baselineMode == WorkloadCacheSequence) &&
+		!controlledRequestSettingsEqual(baseline.Requested, candidate.Requested) {
+		return ComparisonReport{}, errors.New("controlled workload runs use different request settings or cache evidence")
 	}
 	specs := baseline.Requested.workloadSpecs()
 	report := ComparisonReport{
@@ -390,7 +392,7 @@ func retrievalSettingsEqual(a, b *RetrievalOptions) bool {
 	return a.equals(*b)
 }
 
-func retrievalRequestSettingsEqual(a, b RequestedConfiguration) bool {
+func controlledRequestSettingsEqual(a, b RequestedConfiguration) bool {
 	return a.Temperature == b.Temperature &&
 		a.TopP == b.TopP &&
 		a.MaxOutput == b.MaxOutput &&

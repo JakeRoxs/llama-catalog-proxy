@@ -28,6 +28,9 @@ type RunOptions struct {
 	// Retrieval carries the bounded retrieval controls. It is required in
 	// retrieval mode and rejected in standard mode.
 	Retrieval *RetrievalOptions
+	// AllowStressWorkload is an additional acknowledgement required for the
+	// fixed repeated-generation stress profile.
+	AllowStressWorkload bool
 }
 
 func Run(ctx context.Context, options RunOptions) (RunRecord, error) {
@@ -103,6 +106,7 @@ func requestedConfiguration(options RunOptions) (RequestedConfiguration, error) 
 		return RequestedConfiguration{}, err
 	}
 	config.WorkloadMode = mode
+	config.StressAcknowledged = options.AllowStressWorkload
 	if mode == WorkloadRetrieval {
 		if options.Retrieval == nil {
 			return RequestedConfiguration{}, errRetrievalSettingsRequired
@@ -114,6 +118,19 @@ func requestedConfiguration(options RunOptions) (RequestedConfiguration, error) 
 		config.Retrieval = &settings
 	} else if options.Retrieval != nil {
 		return RequestedConfiguration{}, errors.New("retrieval settings are only valid in retrieval mode")
+	}
+	if mode == WorkloadStress {
+		if !options.AllowStressWorkload {
+			return RequestedConfiguration{}, errors.New("stress workload requires explicit stress-load acknowledgement")
+		}
+		if options.Repetitions != StressRepetitions {
+			return RequestedConfiguration{}, fmt.Errorf("stress workload uses exactly %d repetitions", StressRepetitions)
+		}
+	} else if options.AllowStressWorkload {
+		return RequestedConfiguration{}, errors.New("stress-load acknowledgement is only valid in stress mode")
+	}
+	if mode == WorkloadCacheSequence && options.Repetitions != CacheSequenceRepetitions {
+		return RequestedConfiguration{}, fmt.Errorf("cache sequence uses exactly %d repetitions", CacheSequenceRepetitions)
 	}
 	if err := validateRequestedConfiguration(config); err != nil {
 		return RequestedConfiguration{}, err
@@ -281,14 +298,16 @@ func observePostflightModel(runCtx context.Context, client *APIClient, backend, 
 }
 
 // runWorkloads executes the mode's workload set. Standard mode runs the
-// synthetic suite; retrieval mode runs the single deterministic long-context
-// retrieval workload. It preserves workload/iteration order and stops at the
-// first budget exhaustion (the current workload is still appended) or on
-// context cancellation. It returns the workload results and whether any sample
-// failed or the budget exhausted.
+// synthetic suite; retrieval and generation modes each run their respective
+// single workload. It preserves workload/iteration order and stops at the first
+// budget exhaustion or context cancellation.
 func runWorkloads(runCtx context.Context, client *APIClient, config RequestedConfiguration, record *RunRecord) ([]WorkloadResult, bool) {
 	if config.workloadMode() == WorkloadRetrieval {
 		return runRetrievalWorkloads(runCtx, client, config, record)
+	}
+	if config.workloadMode() == WorkloadGeneration || config.workloadMode() == WorkloadStress ||
+		config.workloadMode() == WorkloadCacheSequence {
+		return runGenerationWorkloads(runCtx, client, config, record)
 	}
 	partial := false
 	workloads := make([]WorkloadResult, 0, len(syntheticWorkloads))
@@ -369,6 +388,68 @@ func runRetrievalSample(runCtx context.Context, client *APIClient, config Reques
 	recordTextCorrectness(&sample, result.Content, needle, "")
 	finalizeSample(&sample, started, runCtx, client, config)
 	return sample
+}
+
+// runGenerationWorkloads runs the fixed technical generation task serially
+// under the same repetition, output-token, total-token, and time budgets as
+// other modes. Generated text is evaluated as not_evaluated and is not stored.
+func runGenerationWorkloads(runCtx context.Context, client *APIClient, config RequestedConfiguration, record *RunRecord) ([]WorkloadResult, bool) {
+	name, category, version := generationWorkloadName, generationWorkloadCategory, GenerationWorkloadVersion
+	if config.workloadMode() == WorkloadStress {
+		name, category, version = stressWorkloadName, stressWorkloadCategory, StressWorkloadVersion
+	} else if config.workloadMode() == WorkloadCacheSequence {
+		name, category, version = cacheSequenceWorkloadName, cacheSequenceCategory, CacheSequenceWorkloadVersion
+	}
+	workload := syntheticWorkload{
+		Name:       name,
+		Category:   category,
+		Version:    version,
+		UserPrompt: generationPrompt,
+	}
+	workloadResult := WorkloadResult{
+		Name: workload.Name, Category: workload.Category, Version: workload.Version,
+		Samples: make([]SampleResult, 0, config.Repetitions),
+	}
+	partial := false
+	for iteration := 1; iteration <= config.Repetitions; iteration++ {
+		if runCtx.Err() != nil {
+			break
+		}
+		sample, exhausted := runGenerationSample(runCtx, client, workload, config, iteration, record)
+		workloadResult.Samples = append(workloadResult.Samples, sample)
+		if sample.Status != SampleCompleted {
+			partial = true
+		}
+		if exhausted {
+			partial = true
+			break
+		}
+	}
+	return []WorkloadResult{workloadResult}, partial
+}
+
+// runGenerationSample sends one fixed generation prompt. Correctness remains
+// not_evaluated because the generated prose is not compared or persisted.
+func runGenerationSample(runCtx context.Context, client *APIClient, workload syntheticWorkload, config RequestedConfiguration, iteration int, record *RunRecord) (SampleResult, bool) {
+	started := time.Now()
+	sample := SampleResult{
+		Iteration: iteration, Status: SampleCompleted,
+		Correctness: CorrectnessNotEvaluated,
+		Requests:    make([]RequestMeasurement, 0, 1),
+	}
+	runner := &sampleRequestRunner{
+		client: client, workload: workload, config: config,
+		record: record, sample: &sample,
+	}
+	messages := []chatMessage{{Role: "user", Content: workload.UserPrompt}}
+	_, failed, exhausted := sendRequest(runCtx, runner, messages, false)
+	if failed || exhausted {
+		setSampleFailure(&sample, runCtx)
+		finalizeSample(&sample, started, runCtx, client, config)
+		return sample, exhausted
+	}
+	finalizeSample(&sample, started, runCtx, client, config)
+	return sample, false
 }
 
 // runSingleWorkload executes all repetitions for one workload. It stops at the

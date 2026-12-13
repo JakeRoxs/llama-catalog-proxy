@@ -3,9 +3,14 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -115,6 +120,62 @@ func TestRunCommandValidationErrors(t *testing.T) {
 			want: "cache state must be unknown, warm, or cold",
 		},
 		{
+			name: "invalid workload mode",
+			args: []string{"--allow-active-inference-interference", "--endpoint=http://127.0.0.1:1", "--workload-mode=vision"},
+			env:  map[string]string{"LLAMA_CATALOG_DIAGNOSTICS_API_KEY": "test-key"},
+			want: "workload mode must be standard, retrieval, generation, stress, or cache-sequence",
+		},
+		{
+			name: "stress mode requires additional acknowledgement",
+			args: []string{"--allow-active-inference-interference", "--endpoint=http://127.0.0.1:1", "--workload-mode=stress"},
+			want: "stress workload requires --allow-stress-workload",
+		},
+		{
+			name: "stress acknowledgement only applies to stress mode",
+			args: []string{"--allow-active-inference-interference", "--allow-stress-workload", "--endpoint=http://127.0.0.1:1"},
+			want: "--allow-stress-workload requires --workload-mode=stress",
+		},
+		{
+			name: "stress repetitions cannot be overridden",
+			args: []string{"--allow-active-inference-interference", "--allow-stress-workload", "--endpoint=http://127.0.0.1:1", "--workload-mode=stress", "--repetitions=2"},
+			want: "stress workload uses a fixed repetition count",
+		},
+		{
+			name: "cache sequence repetitions cannot be overridden",
+			args: []string{"--allow-active-inference-interference", "--endpoint=http://127.0.0.1:1", "--workload-mode=cache-sequence", "--repetitions=2"},
+			want: "cache sequence uses a fixed repetition count",
+		},
+		{
+			name: "retrieval option in standard mode",
+			args: []string{"--allow-active-inference-interference", "--endpoint=http://127.0.0.1:1", "--seed=12"},
+			env:  map[string]string{"LLAMA_CATALOG_DIAGNOSTICS_API_KEY": "test-key"},
+			want: "retrieval settings require --workload-mode=retrieval",
+		},
+		{
+			name: "retrieval mode requires all settings",
+			args: []string{"--allow-active-inference-interference", "--endpoint=http://127.0.0.1:1", "--workload-mode=retrieval"},
+			env:  map[string]string{"LLAMA_CATALOG_DIAGNOSTICS_API_KEY": "test-key"},
+			want: "--seed is required in retrieval mode",
+		},
+		{
+			name: "retrieval mode requires corpus",
+			args: []string{"--allow-active-inference-interference", "--endpoint=http://127.0.0.1:1", "--workload-mode=retrieval", "--seed=1", "--prompt-target-tokens=256", "--needle-position=0.5"},
+			env:  map[string]string{"LLAMA_CATALOG_DIAGNOSTICS_API_KEY": "test-key"},
+			want: "--corpus-style is required in retrieval mode",
+		},
+		{
+			name: "retrieval mode requires target",
+			args: []string{"--allow-active-inference-interference", "--endpoint=http://127.0.0.1:1", "--workload-mode=retrieval", "--seed=1", "--corpus-style=mixed", "--needle-position=0.5"},
+			env:  map[string]string{"LLAMA_CATALOG_DIAGNOSTICS_API_KEY": "test-key"},
+			want: "--prompt-target-tokens is required in retrieval mode",
+		},
+		{
+			name: "retrieval mode requires position",
+			args: []string{"--allow-active-inference-interference", "--endpoint=http://127.0.0.1:1", "--workload-mode=retrieval", "--seed=1", "--corpus-style=mixed", "--prompt-target-tokens=256"},
+			env:  map[string]string{"LLAMA_CATALOG_DIAGNOSTICS_API_KEY": "test-key"},
+			want: "--needle-position is required in retrieval mode",
+		},
+		{
 			name: "positional arguments",
 			args: []string{"--allow-active-inference-interference", "--endpoint=http://127.0.0.1:1", "extra"},
 			want: "unexpected positional arguments",
@@ -127,6 +188,270 @@ func TestRunCommandValidationErrors(t *testing.T) {
 		},
 	}
 	assertCommandValidationErrors(t, "runCommand", runCommand, tests)
+}
+
+func TestRunCommandStandardModeRemainsDefault(t *testing.T) {
+	options, err := parseRunCommandOptions([]string{
+		"--endpoint=http://127.0.0.1:1",
+		"--allow-active-inference-interference",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if options.workloadMode != benchmark.WorkloadStandard || options.retrieval != nil {
+		t.Fatalf("default mode/options = %q/%+v, want standard without retrieval settings", options.workloadMode, options.retrieval)
+	}
+}
+
+func TestRunCommandStressProfileIsExplicitAndFixed(t *testing.T) {
+	options, err := parseRunCommandOptions([]string{
+		"--endpoint=http://127.0.0.1:1",
+		"--workload-mode=stress",
+		"--allow-active-inference-interference",
+		"--allow-stress-workload",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if options.workloadMode != benchmark.WorkloadStress || !options.allowStress ||
+		options.repetitions != benchmark.StressRepetitions {
+		t.Fatalf("stress profile options = %+v", options)
+	}
+}
+
+func TestRunCommandCacheSequenceHasFixedRepetitionCount(t *testing.T) {
+	options, err := parseRunCommandOptions([]string{
+		"--endpoint=http://127.0.0.1:1",
+		"--workload-mode=cache-sequence",
+		"--allow-active-inference-interference",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if options.workloadMode != benchmark.WorkloadCacheSequence ||
+		options.repetitions != benchmark.CacheSequenceRepetitions {
+		t.Fatalf("cache sequence options = %+v", options)
+	}
+}
+
+func TestRunCommandGenerationWritesPrivateReport(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/diagnostics/v1/models":
+			now := time.Now().UTC()
+			snapshot := modeldiagnostics.ModelSnapshot{
+				Identity:  modeldiagnostics.ModelIdentity{PublicID: "test-model", BackendID: "default", LocalID: "test-model"},
+				Lifecycle: &modeldiagnostics.ModelLifecycleSnapshot{CurrentState: "ready", Observed: true, ObservedAt: &now},
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"models": []*modeldiagnostics.ModelSnapshot{&snapshot}, "coverage": "complete"})
+		case r.URL.Path == "/v1/chat/completions":
+			var body struct {
+				Messages []struct {
+					Role    string `json:"role"`
+					Content string `json:"content"`
+				} `json:"messages"`
+				MaxTokens int `json:"max_tokens"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || len(body.Messages) != 1 ||
+				body.Messages[0].Role != "user" || body.MaxTokens > benchmark.MaxOutputTokens {
+				http.Error(w, "invalid generation request", http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("X-Request-ID", fmt.Sprintf("%032x", requests.Add(1)))
+			_ = json.NewEncoder(w).Encode(map[string]any{"choices": []any{
+				map[string]any{"message": map[string]string{"content": "GENERATION_PRIVATE_RESPONSE"}},
+			}})
+		case strings.HasPrefix(r.URL.Path, "/diagnostics/v1/requests/"):
+			id := strings.TrimPrefix(r.URL.Path, "/diagnostics/v1/requests/")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"request_id": id, "backend_id": "default",
+				"proxy_observation": map[string]any{
+					"transport_outcome": "returned", "generation_outcome": "completed",
+					"inspection_state": "full", "predicted_n": 128,
+					"predicted_ms": 1000, "first_output_ms": 100,
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	t.Setenv("LLAMA_CATALOG_DIAGNOSTICS_API_KEY", "test-key")
+
+	reportDir := t.TempDir()
+	err := runCommandWithDir([]string{
+		"--endpoint=" + server.URL, "--backend=default", "--model=test-model",
+		"--workload-mode=generation", "--allow-active-inference-interference",
+	}, reportDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if requests.Load() != 1 {
+		t.Fatalf("generation requests = %d, want 1", requests.Load())
+	}
+	entries, err := os.ReadDir(reportDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reportPath string
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), "bench-") && strings.HasSuffix(entry.Name(), ".json") {
+			reportPath = filepath.Join(reportDir, entry.Name())
+		}
+	}
+	if reportPath == "" {
+		t.Fatal("generation report was not written")
+	}
+	data, err := os.ReadFile(reportPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var report benchmark.RunRecord
+	if err := json.Unmarshal(data, &report); err != nil {
+		t.Fatal(err)
+	}
+	if report.Requested.WorkloadMode != benchmark.WorkloadGeneration ||
+		len(report.Workloads) != 1 || report.Workloads[0].Name != "technical_generation" ||
+		report.Workloads[0].Samples[0].Correctness != benchmark.CorrectnessNotEvaluated {
+		t.Fatalf("generation report = %+v", report)
+	}
+	if strings.Contains(string(data), "GENERATION_PRIVATE_RESPONSE") {
+		t.Fatal("generation response leaked into persisted report")
+	}
+}
+
+func TestRunCommandRetrievalWritesReport(t *testing.T) {
+	var requests atomic.Int32
+	needlePattern := regexp.MustCompile(`SYNTH-\d{10}-ZXQ`)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/diagnostics/v1/models":
+			if r.Header.Get("Authorization") != "Bearer test-key" {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			now := time.Now().UTC()
+			snapshot := modeldiagnostics.ModelSnapshot{
+				Identity: modeldiagnostics.ModelIdentity{
+					PublicID: "test-model", BackendID: "default", LocalID: "test-model",
+				},
+				Lifecycle: &modeldiagnostics.ModelLifecycleSnapshot{
+					CurrentState: "ready", Observed: true, ObservedAt: &now,
+				},
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"models": []*modeldiagnostics.ModelSnapshot{&snapshot}, "coverage": "complete"})
+		case r.URL.Path == "/v1/chat/completions":
+			var body struct {
+				Messages []struct {
+					Role    string `json:"role"`
+					Content string `json:"content"`
+				} `json:"messages"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || len(body.Messages) != 1 {
+				http.Error(w, "invalid request", http.StatusBadRequest)
+				return
+			}
+			match := needlePattern.FindString(body.Messages[0].Content)
+			if match == "" {
+				http.Error(w, "retrieval needle not found", http.StatusBadRequest)
+				return
+			}
+			id := fmt.Sprintf("%032x", requests.Add(1))
+			w.Header().Set("X-Request-ID", id)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{map[string]any{"message": map[string]string{"content": match}}},
+			})
+		case strings.HasPrefix(r.URL.Path, "/diagnostics/v1/requests/"):
+			if r.Header.Get("Authorization") != "Bearer test-key" {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			id := strings.TrimPrefix(r.URL.Path, "/diagnostics/v1/requests/")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"request_id": id, "backend_id": "default",
+				"proxy_observation": map[string]any{
+					"transport_outcome": "returned", "generation_outcome": "completed",
+					"inspection_state": "full",
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	t.Setenv("LLAMA_CATALOG_DIAGNOSTICS_API_KEY", "test-key")
+
+	reportDir := t.TempDir()
+	err := runCommandWithDir([]string{
+		"--endpoint=" + server.URL,
+		"--backend=default",
+		"--model=test-model",
+		"--workload-mode=retrieval",
+		"--seed=12345",
+		"--corpus-style=mixed",
+		"--prompt-target-tokens=256",
+		"--needle-position=0.5",
+		"--allow-active-inference-interference",
+	}, reportDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if requests.Load() != 1 {
+		t.Fatalf("chat requests = %d, want 1", requests.Load())
+	}
+
+	entries, err := os.ReadDir(reportDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reportPath string
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".json") && strings.HasPrefix(entry.Name(), "bench-") {
+			reportPath = filepath.Join(reportDir, entry.Name())
+		}
+	}
+	if reportPath == "" {
+		t.Fatal("retrieval run report was not written")
+	}
+	data, err := os.ReadFile(reportPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var report benchmark.RunRecord
+	if err := json.Unmarshal(data, &report); err != nil {
+		t.Fatal(err)
+	}
+	if report.Requested.WorkloadMode != benchmark.WorkloadRetrieval ||
+		report.Requested.Retrieval == nil ||
+		report.Requested.Retrieval.Seed != 12345 ||
+		report.Requested.Retrieval.Corpus != "mixed" ||
+		report.Requested.Retrieval.TargetTokens != 256 ||
+		report.Requested.Retrieval.Position != 0.5 {
+		t.Fatalf("retrieval configuration was not recorded: %+v", report.Requested)
+	}
+	if len(report.Workloads) != 1 || report.Workloads[0].Name != "retrieval" ||
+		report.Workloads[0].Samples[0].Correctness != benchmark.CorrectnessPassed {
+		t.Fatalf("retrieval result = %+v", report.Workloads)
+	}
+}
+
+func TestRunCommandRetrievalUsesEngineValidationBeforeNetwork(t *testing.T) {
+	t.Setenv("LLAMA_CATALOG_DIAGNOSTICS_API_KEY", "test-key")
+	err := runCommandWithDir([]string{
+		"--endpoint=http://127.0.0.1:1",
+		"--backend=default",
+		"--model=test-model",
+		"--workload-mode=retrieval",
+		"--seed=12345",
+		"--corpus-style=unknown",
+		"--prompt-target-tokens=256",
+		"--needle-position=0.5",
+		"--allow-active-inference-interference",
+	}, t.TempDir())
+	if err == nil || !strings.Contains(err.Error(), "invalid retrieval corpus") {
+		t.Fatalf("runCommandWithDir error = %v, want engine retrieval validation error", err)
+	}
 }
 
 func TestCompareCommandValidationErrors(t *testing.T) {
