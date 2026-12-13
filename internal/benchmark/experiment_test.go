@@ -2,11 +2,36 @@ package benchmark
 
 import (
 	"reflect"
+	"strconv"
 	"testing"
 	"time"
 
 	"github.com/JakeRoxs/llama-catalog-proxy/internal/modelconfig"
 )
+
+func TestApplyExperimentTimeBudget(t *testing.T) {
+	maxSeconds := int(MaxRunDuration / time.Second)
+	base := ExperimentSettings{TimeBudgetSeconds: 2}
+	for _, tc := range []struct {
+		value   string
+		want    int
+		wantErr bool
+	}{
+		{"1", 1, false},
+		{strconv.Itoa(maxSeconds), maxSeconds, false},
+		{"0", base.TimeBudgetSeconds, true},
+		{strconv.Itoa(maxSeconds + 1), base.TimeBudgetSeconds, true},
+		{strconv.Itoa(int(^uint(0)>>1)) + "0", base.TimeBudgetSeconds, true},
+		{"invalid", base.TimeBudgetSeconds, true},
+	} {
+		t.Run(tc.value, func(t *testing.T) {
+			got, err := applyExperimentValue(base, "time_budget_seconds", tc.value)
+			if (err != nil) != tc.wantErr || got.TimeBudgetSeconds != tc.want {
+				t.Fatalf("got budget %d, err %v; want budget %d, error=%t", got.TimeBudgetSeconds, err, tc.want, tc.wantErr)
+			}
+		})
+	}
+}
 
 func TestExperimentProfilesAreVersionedAndDefensiveCopies(t *testing.T) {
 	profiles := ExperimentProfiles()

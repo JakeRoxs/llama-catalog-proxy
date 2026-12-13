@@ -346,13 +346,15 @@ func applyExperimentValue(base ExperimentSettings, field, value string) (Experim
 		base.Repetitions = parsed
 		return base, err
 	case "time_budget_seconds":
-		parsed, err := strconv.ParseInt(value, 10, 64)
-		maxInt := int64(^uint(0) >> 1)
-		if err == nil && (parsed < 1 || parsed > int64(MaxRunDuration/time.Second) || parsed > maxInt) {
+		parsed, err := strconv.Atoi(value)
+		if err != nil {
+			return base, err
+		}
+		if parsed < 1 || parsed > int(MaxRunDuration/time.Second) {
 			return base, errors.New("time budget outside supported range")
 		}
-		base.TimeBudgetSeconds = int(parsed)
-		return base, err
+		base.TimeBudgetSeconds = parsed
+		return base, nil
 	case "token_budget":
 		parsed, err := strconv.Atoi(value)
 		base.TokenBudget = parsed
