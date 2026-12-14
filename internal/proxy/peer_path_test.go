@@ -112,8 +112,8 @@ func newFederationFixture(t *testing.T, ctx context.Context) *federationFixture 
 	}
 	requesterToken := strings.Repeat("r", 32)
 	ownerPeer := &config.PeerConfig{
-		NodeID: "bigboi", ExposedPathRoutes: map[string]string{"comfyui": "/comfyui"},
-		Peers: map[string]config.PeerGrant{"udms": {
+		NodeID: "site-b", ExposedPathRoutes: map[string]string{"comfyui": "/comfyui"},
+		Peers: map[string]config.PeerGrant{"site-a": {
 			Token: requesterToken, CatalogRead: true, PathAccess: []string{"comfyui"},
 		}},
 	}
@@ -128,7 +128,7 @@ func newFederationFixture(t *testing.T, ctx context.Context) *federationFixture 
 	ownerClient := ownerServer.Client()
 	ownerTransport := ownerClient.Transport.(*http.Transport).Clone()
 	outbound := &peerClient{
-		id: "bigboi", endpoint: ownerServer.URL + "/peer/v1/report", origin: ownerServer.URL,
+		id: "site-b", endpoint: ownerServer.URL + "/peer/v1/report", origin: ownerServer.URL,
 		token: requesterToken, client: ownerClient, inferenceTransport: ownerTransport,
 		routePaths: map[string]string{"/comfyui": "comfyui"},
 	}
@@ -139,16 +139,16 @@ func newFederationFixture(t *testing.T, ctx context.Context) *federationFixture 
 	if !slices.Contains(receipt.Report.PathServices, "comfyui") {
 		t.Fatalf("owner report omitted the exposed path service: %v", receipt.Report.PathServices)
 	}
-	cache := &peerCache{entries: map[string]peerCacheEntry{"bigboi": {}}}
-	cache.update("bigboi", receipt, "", time.Now())
+	cache := &peerCache{entries: map[string]peerCacheEntry{"site-b": {}}}
+	cache.update("site-b", receipt, "", time.Now())
 
 	var directFallback atomic.Int32
 	fallbackProxy := httputil.NewSingleHostReverseProxy(comfyURL)
 	requester := &Handler{
 		logger: logger, defaultBackend: "fallback", maxJSONBody: 1 << 20,
 		peerCache: cache, peerPathSlots: make(chan struct{}, 2),
-		peerClients:    map[string]*peerClient{"bigboi": outbound},
-		peerPathRoutes: []peerPathRoute{{prefix: "/comfyui", peerID: "bigboi", service: "comfyui"}},
+		peerClients:    map[string]*peerClient{"site-b": outbound},
+		peerPathRoutes: []peerPathRoute{{prefix: "/comfyui", peerID: "site-b", service: "comfyui"}},
 		pathRoutes:     []route{{prefix: "/comfyui", backendID: "fallback"}},
 		proxies: map[string]*httputil.ReverseProxy{"fallback": {
 			Director:  func(req *http.Request) { directFallback.Add(1); fallbackProxy.Director(req) },
@@ -340,14 +340,14 @@ func assertNestedOwnerRejected(t *testing.T, f *federationFixture) {
 // assertGrantRevocation verifies revoking PathAccess rejects the path with 401
 // and does not fall back.
 func assertGrantRevocation(t *testing.T, f *federationFixture) {
-	f.ownerPeer.Peers["udms"] = config.PeerGrant{Token: f.ownerPeer.Peers["udms"].Token, CatalogRead: true}
+	f.ownerPeer.Peers["site-a"] = config.PeerGrant{Token: f.ownerPeer.Peers["site-a"].Token, CatalogRead: true}
 	assertPeerPathResponse(t, f, peerPathRequestSpec{Method: http.MethodPost, URL: f.requesterServer.URL + "/comfyui/prompt", Body: "{}", Header: http.Header{"Content-Type": []string{"application/json"}}}, http.StatusUnauthorized, "ungranted path access was accepted or fell back")
 }
 
 // assertPathOnlyAccess verifies restoring PathAccess (without CatalogRead) and
 // clearing the peer cache still allows path access, preserving the body.
 func assertPathOnlyAccess(t *testing.T, f *federationFixture) {
-	f.ownerPeer.Peers["udms"] = config.PeerGrant{Token: f.ownerPeer.Peers["udms"].Token, PathAccess: []string{"comfyui"}}
+	f.ownerPeer.Peers["site-a"] = config.PeerGrant{Token: f.ownerPeer.Peers["site-a"].Token, PathAccess: []string{"comfyui"}}
 	f.requester.peerCache = nil
 	response, body := peerPathResponse(t, f, peerPathRequestSpec{
 		Method: http.MethodPost,
@@ -559,7 +559,7 @@ func TestPathPrefixMatchesBoundaries(t *testing.T) {
 
 func TestBuildPeerPathRoutesSortsMostSpecificPrefixFirst(t *testing.T) {
 	peer := &config.PeerConfig{Peers: map[string]config.PeerGrant{
-		"bigboi": {RoutePaths: map[string]string{"/comfyui": "comfyui", "/comfyui/admin": "admin"}},
+		"site-b": {RoutePaths: map[string]string{"/comfyui": "comfyui", "/comfyui/admin": "admin"}},
 	}}
 	routes := buildPeerPathRoutes(peer)
 	if len(routes) != 2 || routes[0].prefix != "/comfyui/admin" || routes[1].prefix != "/comfyui" {

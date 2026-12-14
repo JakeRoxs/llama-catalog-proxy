@@ -294,11 +294,12 @@ func buildBackendAdmission(cfg config.Config, reloaded bool) (func(*http.Request
 	})
 	if len(cfg.Peer.ComfyUILease.AdmissionBackends) == 1 {
 		backend := cfg.Backends[cfg.PathRoutes[comfyUIPathPrefix]]
-		startupReady, err := newComfyUISchedulerStartupProbe(backend, target.URL, headers, cfg.Peer.ComfyUILease, releaseClient)
+		probe, err := newComfyUISchedulerProbe(backend, target.URL, headers, cfg.Peer.ComfyUILease, releaseClient)
 		if err != nil {
 			return nil, nil, err
 		}
-		coordinator.startupReady = startupReady
+		coordinator.startupReady = func(ctx context.Context) bool { return probe(ctx, "") }
+		coordinator.residentReady = probe
 	}
 	admission, err := newComfyUIDomainAdmission(coordinator,
 		cfg.Peer.ComfyUILease.AdmissionBackends, cfg.PathRoutes[comfyUIPathPrefix],

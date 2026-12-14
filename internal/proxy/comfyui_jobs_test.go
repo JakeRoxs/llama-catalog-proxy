@@ -168,28 +168,28 @@ func TestComfyUIBarrierDoesNotBlockDifferentBackend(t *testing.T) {
 	}))
 	defer comfy.Close()
 
-	var udmsCalled atomic.Bool
-	udms := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
-		udmsCalled.Store(true)
+	var defaultCalled atomic.Bool
+	defaultServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		defaultCalled.Store(true)
 		writer.WriteHeader(http.StatusNoContent)
 	}))
-	defer udms.Close()
+	defer defaultServer.Close()
 
-	cfg := baseConfig(udms.URL)
-	cfg.Backends["default"] = config.Backend{URL: udms.URL}
-	cfg.Backends["bigboi"] = config.Backend{URL: comfy.URL, Prefix: "bigboi/"}
-	cfg.PathRoutes = map[string]string{"/comfyui": "bigboi"}
+	cfg := baseConfig(defaultServer.URL)
+	cfg.Backends["default"] = config.Backend{URL: defaultServer.URL}
+	cfg.Backends["site-b"] = config.Backend{URL: comfy.URL, Prefix: "site-b/"}
+	cfg.PathRoutes = map[string]string{"/comfyui": "site-b"}
 	cfg.ComfyUIWaitTimeout = time.Second
 	handler := newHandler(t, cfg)
 	handler.(*Handler).comfyUIJobs.promptResponse(http.StatusOK)
 
 	recorder := httptest.NewRecorder()
-	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"udms/model"}`)))
+	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"site-a/model"}`)))
 	if recorder.Code != http.StatusNoContent {
-		t.Fatalf("UDMS request status = %d, want 204", recorder.Code)
+		t.Fatalf("default backend request status = %d, want 204", recorder.Code)
 	}
-	if !udmsCalled.Load() {
-		t.Fatal("UDMS request was not forwarded while Bigboi ComfyUI was active")
+	if !defaultCalled.Load() {
+		t.Fatal("default backend request was not forwarded while remote ComfyUI was active")
 	}
 }
 

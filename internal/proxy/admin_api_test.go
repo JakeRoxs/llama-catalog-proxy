@@ -19,7 +19,7 @@ func TestAdminOverviewRequiresLocalViewRoleAndRedactsBackendFields(t *testing.T)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"data":[{"id":"udms/model-a","object":"model","owned_by":"udms","api_key":"never-return"}]}`))
+		_, _ = w.Write([]byte(`{"data":[{"id":"site-a/model-a","object":"model","owned_by":"site-a","api_key":"never-return"}]}`))
 	}))
 	defer backend.Close()
 	logger := discardLogger()
@@ -35,7 +35,7 @@ func TestAdminOverviewRequiresLocalViewRoleAndRedactsBackendFields(t *testing.T)
 	handler := proxy.(*Handler)
 	now := time.Now()
 	handler.peerCache = &peerCache{entries: make(map[string]peerCacheEntry)}
-	handler.peerCache.update("bigboi", nil, "private-upstream-detail", now)
+	handler.peerCache.update("site-b", nil, "private-upstream-detail", now)
 	auth, err := newAdminAuth(&config.ManagementUIConfig{
 		IssuerURL: "https://identity.example", ClientID: "catalog", ClientSecret: strings.Repeat("c", 32),
 		RedirectURL: "https://catalog.example/admin/auth/callback", RoleGroups: map[string][]string{"view": {"viewers"}},
@@ -48,7 +48,7 @@ func TestAdminOverviewRequiresLocalViewRoleAndRedactsBackendFields(t *testing.T)
 	auth.sessions["other-session"] = adminSession{subject: "other-user", roles: []string{"operate"}, csrf: "csrf",
 		lastSeen: now, expiresAt: now.Add(time.Hour)}
 	reloader := &Reloader{logger: logger, adminAuth: auth}
-	reloader.state.Store(&reloaderState{handler: handler, peer: &config.PeerConfig{NodeID: "udms"}, peerCache: handler.peerCache})
+	reloader.state.Store(&reloaderState{handler: handler, peer: &config.PeerConfig{NodeID: "site-a"}, peerCache: handler.peerCache})
 
 	unauthenticated := httptest.NewRequest(http.MethodGet, "https://catalog.example/admin/api/v1/overview", nil)
 	unauthenticated.Header.Set("X-Forwarded-User", "forged-admin")
@@ -84,8 +84,8 @@ func TestAdminOverviewRequiresLocalViewRoleAndRedactsBackendFields(t *testing.T)
 	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &result) != nil {
 		t.Fatalf("dashboard response = %d %s", response.Code, response.Body.String())
 	}
-	if result.NodeID != "udms" || result.RequestSummaryState != "not_configured" || len(result.Models) != 1 || result.Models[0].ID != "udms/model-a" ||
-		len(result.Peers) != 1 || result.Peers[0].NodeID != "bigboi" || result.Peers[0].Status != "unavailable" {
+	if result.NodeID != "site-a" || result.RequestSummaryState != "not_configured" || len(result.Models) != 1 || result.Models[0].ID != "site-a/model-a" ||
+		len(result.Peers) != 1 || result.Peers[0].NodeID != "site-b" || result.Peers[0].Status != "unavailable" {
 		t.Fatalf("unexpected safe dashboard summary: %s", response.Body.String())
 	}
 	if strings.Contains(response.Body.String(), "never-return") || strings.Contains(response.Body.String(), "private-upstream-detail") {

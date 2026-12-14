@@ -396,23 +396,23 @@ func TestDiagnosticsModelsResolvesBackendAliasWithoutExposingAlias(t *testing.T)
 
 func TestCatalogModelFilterIDsResolvesPrefixQualifiedAlias(t *testing.T) {
 	models := []catalog.BackendModel{{
-		BackendID: "bigboi",
-		Prefix:    "bigboi/",
+		BackendID: "site-b",
+		Prefix:    "site-b/",
 		Models: []map[string]any{{
-			"id": "Nemotron-3.5-Bolt-Turbo-Brilliance",
+			"id": "chat-model",
 			"meta": map[string]any{
-				"llamaswap": map[string]any{"aliases": []any{"nemotron-bolt"}},
+				"llamaswap": map[string]any{"aliases": []any{"chat-alias"}},
 			},
 		}},
 	}}
-	ids := catalogModelFilterIDs(models, "bigboi", "bigboi/nemotron-bolt")
+	ids := catalogModelFilterIDs(models, "site-b", "site-b/chat-alias")
 	if len(ids) != 1 {
 		t.Fatalf("alias resolutions = %#v", ids)
 	}
-	if _, ok := ids["bigboi/Nemotron-3.5-Bolt-Turbo-Brilliance"]; !ok {
+	if _, ok := ids["site-b/chat-model"]; !ok {
 		t.Fatalf("alias resolved to wrong canonical identity: %#v", ids)
 	}
-	if got := catalogModelFilterIDs(models, "udms", "bigboi/nemotron-bolt"); len(got) != 0 {
+	if got := catalogModelFilterIDs(models, "site-a", "site-b/chat-alias"); len(got) != 0 {
 		t.Fatalf("alias matched outside selected backend: %#v", got)
 	}
 }

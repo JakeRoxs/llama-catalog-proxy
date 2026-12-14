@@ -447,7 +447,7 @@ func TestPeerComfyUIResultReadsHonorPathGrantAndKeepPromptRouteOnLlamaSwap(t *te
 
 	assertPeerResultReadRevoked(t, harness.ownerPeer, harness.requesterToken, harness.requester, counters)
 
-	closePeerClients(map[string]*peerClient{"bigboi": harness.peer})
+	closePeerClients(map[string]*peerClient{"site-b": harness.peer})
 }
 
 func TestPeerComfyUIResultReadsUseOwnerTargetAndKeepPromptOnLlamaSwap(t *testing.T) {
@@ -497,7 +497,7 @@ func TestPeerComfyUIResultReadsUseOwnerTargetAndKeepPromptOnLlamaSwap(t *testing
 	})
 
 	assertPeerResultReadRevoked(t, harness.ownerPeer, harness.requesterToken, harness.requester, counters)
-	closePeerClients(map[string]*peerClient{"bigboi": harness.peer})
+	closePeerClients(map[string]*peerClient{"site-b": harness.peer})
 }
 
 type peerReadCounters struct {
@@ -563,7 +563,7 @@ func assertPeerPromptFallback(t *testing.T, response *httptest.ResponseRecorder,
 // same revoke-then-assert sequence is used in both peer result-read tests.
 func assertPeerResultReadRevoked(t *testing.T, ownerPeer *config.PeerConfig, requesterToken string,
 	requester *Handler, counters peerReadCounters) {
-	ownerPeer.Peers["udms"] = config.PeerGrant{Token: requesterToken, PathAccess: []string{"unrelated-service"}}
+	ownerPeer.Peers["site-a"] = config.PeerGrant{Token: requesterToken, PathAccess: []string{"unrelated-service"}}
 	unauthorized := httptest.NewRecorder()
 	requester.ServeHTTP(unauthorized, httptest.NewRequest(http.MethodGet, "/comfyui/view?filename=output.png&type=output", nil))
 	assertPeerResultRead(t, peerReadObservation{
@@ -651,8 +651,8 @@ func newPeerResultReadHarness(t *testing.T, resultReads, promptRequests *atomic.
 	}
 	_, ownerHandler, requesterToken := newPeerOwnerProxyAndHandler(t, resultBackend, llamaURL)
 	ownerPeer := &config.PeerConfig{
-		NodeID: "bigboi", ExposedPathRoutes: map[string]string{"comfyui": "/comfyui"},
-		Peers: map[string]config.PeerGrant{"udms": {Token: requesterToken, PathAccess: []string{"comfyui"}}},
+		NodeID: "site-b", ExposedPathRoutes: map[string]string{"comfyui": "/comfyui"},
+		Peers: map[string]config.PeerGrant{"site-a": {Token: requesterToken, PathAccess: []string{"comfyui"}}},
 	}
 	owner := &Reloader{logger: discardLogger(), peerSlots: make(chan struct{}, 2), peerPathSlots: make(chan struct{}, 2)}
 	owner.state.Store(&reloaderState{peer: ownerPeer, handler: ownerHandler, cacheTTL: time.Minute})
@@ -660,15 +660,15 @@ func newPeerResultReadHarness(t *testing.T, resultReads, promptRequests *atomic.
 	t.Cleanup(ownerServer.Close)
 	peerHTTPClient := ownerServer.Client()
 	peer := &peerClient{
-		id: "bigboi", origin: ownerServer.URL, token: requesterToken, client: peerHTTPClient,
+		id: "site-b", origin: ownerServer.URL, token: requesterToken, client: peerHTTPClient,
 		inferenceTransport: peerHTTPClient.Transport.(*http.Transport).Clone(),
 		routePaths:         map[string]string{"/comfyui": "comfyui"},
 	}
 	requester := &Handler{
 		logger: discardLogger(), defaultBackend: "llama", pathRoutes: []route{{prefix: "/comfyui", backendID: "llama"}},
 		proxies:        map[string]*httputil.ReverseProxy{"llama": httputil.NewSingleHostReverseProxy(llamaURL)},
-		peerPathRoutes: []peerPathRoute{{prefix: "/comfyui", peerID: "bigboi", service: "comfyui"}},
-		peerPathSlots:  make(chan struct{}, 2), peerClients: map[string]*peerClient{"bigboi": peer},
+		peerPathRoutes: []peerPathRoute{{prefix: "/comfyui", peerID: "site-b", service: "comfyui"}},
+		peerPathSlots:  make(chan struct{}, 2), peerClients: map[string]*peerClient{"site-b": peer},
 	}
 	return &peerResultReadHarness{
 		ownerPeer:      ownerPeer,

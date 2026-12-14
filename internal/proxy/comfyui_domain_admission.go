@@ -3,6 +3,8 @@ package proxy
 import (
 	"context"
 	"errors"
+	"io"
+	"mime"
 	"net/http"
 	"strings"
 	"time"
@@ -80,6 +82,16 @@ func admitComfyUIDomainRequest(
 	if prompt || isComfyUISchedulerStart(req) {
 		return admitComfyUISchedulerPrompt(coordinator, req, true)
 	}
+	if !comfyUIRequest && backendID == promptBackend && coordinator.snapshot().State == "unknown" {
+		if model := residentCompletionSelector(req); model != "" {
+			ctx, cancel := context.WithTimeout(req.Context(), releaseTimeout)
+			release, allowed := coordinator.reserveResidentCompletion(ctx, model)
+			cancel()
+			if allowed {
+				return release, true
+			}
+		}
+	}
 	if !ensureComfyUIAdmissionState(coordinator, req, releaseTimeout, !comfyUIRequest) {
 		return nil, false
 	}
@@ -87,6 +99,34 @@ func admitComfyUIDomainRequest(
 		return admitComfyUISchedulerPrompt(coordinator, req, false)
 	}
 	return admitCompetingModelRequest(coordinator, req, releaseTimeout)
+}
+
+// Only a normal chat completion with an unambiguous model selector qualifies.
+// Use the buffered request copy so the upstream payload is never consumed.
+func residentCompletionSelector(req *http.Request) string {
+	const maxResidentCompletionBody = 64 << 20
+	if req.Method != http.MethodPost || req.URL.Path != "/v1/chat/completions" ||
+		req.URL.RawQuery != "" || req.URL.ForceQuery || req.GetBody == nil ||
+		req.Header.Get("Content-Encoding") != "" || req.ContentLength > maxResidentCompletionBody {
+		return ""
+	}
+	if mediaType, _, err := mime.ParseMediaType(req.Header.Get("Content-Type")); err != nil || mediaType != "application/json" {
+		return ""
+	}
+	reader, err := req.GetBody()
+	if err != nil || reader == nil {
+		return ""
+	}
+	defer reader.Close()
+	body, err := io.ReadAll(io.LimitReader(reader, maxResidentCompletionBody+1))
+	if err != nil || len(body) > maxResidentCompletionBody {
+		return ""
+	}
+	model, object, ambiguous, err := jsonPeerModel(body, func(string) bool { return true })
+	if err != nil || ambiguous || object["model"] != model || strings.TrimSpace(model) != model {
+		return ""
+	}
+	return model
 }
 
 func isComfyUIDomainRoute(req *http.Request) (bool, bool) {

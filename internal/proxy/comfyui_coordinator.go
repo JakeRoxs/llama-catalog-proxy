@@ -30,6 +30,11 @@ type comfyUICoordinator struct {
 	// startupReady is an optional read-only scheduler check, never used for
 	// a handoff or after an ambiguous operation.
 	startupReady func(context.Context) bool
+	// residentReady may permit a resident completion without establishing a
+	// release receipt or reopening general GPU admission.
+	residentReady           func(context.Context, string) bool
+	residentRecoveryBlocked bool
+	residentProbing         bool
 
 	verifying        bool
 	cancel           context.CancelFunc
@@ -56,7 +61,7 @@ func newComfyUICoordinator(verify func(context.Context) (ComfyUIReleaseResult, e
 func newReloadedComfyUICoordinator(verify func(context.Context) (ComfyUIReleaseResult, error)) *comfyUICoordinator {
 	return &comfyUICoordinator{
 		status: comfyUICoordinatorStatus{State: "unknown"}, changed: make(chan struct{}),
-		verify: verify, initialReconcile: true,
+		verify: verify, initialReconcile: true, residentRecoveryBlocked: true,
 	}
 }
 
@@ -74,6 +79,7 @@ func (c *comfyUICoordinator) blockAdmission() {
 	c.status.State, c.status.LeaseID = "unknown", ""
 	c.initialReconcile = false
 	c.initialPrompt = false
+	c.residentRecoveryBlocked = true
 	c.receipt = ComfyUIReleaseResult{}
 	if c.cancel != nil {
 		c.cancel()
@@ -277,6 +283,49 @@ func (c *comfyUICoordinator) reserveCompeting() (func(), error) {
 	if c.status.State != "released" || c.verifying || c.status.Competing >= 128 {
 		return nil, errComfyUIAdmissionBlocked
 	}
+	return c.reserveCompetingLocked(), nil
+}
+
+// reserveResidentCompletion serializes the probe against release and prompt
+// acquisition. Only the resulting reservation is granted; admission remains
+// unknown for every operation that could hand off the GPU or change models.
+func (c *comfyUICoordinator) reserveResidentCompletion(ctx context.Context, model string) (func(), bool) {
+	c.mu.Lock()
+	for c.residentProbing && !c.residentRecoveryBlocked {
+		changed := c.changed
+		c.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return nil, false
+		case <-changed:
+		}
+		c.mu.Lock()
+	}
+	if ctx.Err() != nil || c.residentReady == nil || c.residentRecoveryBlocked ||
+		c.initialPrompt || c.status.State != "unknown" || c.status.LeaseID != "" ||
+		c.verifying || c.status.Submissions != 0 || c.status.Competing >= 128 {
+		c.mu.Unlock()
+		return nil, false
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	c.verifying, c.residentProbing, c.cancel = true, true, cancel
+	c.mu.Unlock()
+
+	ready := c.residentReady(ctx, model)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.verifying, c.residentProbing, c.cancel = false, false, nil
+	c.signalLocked()
+	if !ready || ctx.Err() != nil || c.residentRecoveryBlocked ||
+		c.status.State != "unknown" || c.status.LeaseID != "" {
+		return nil, false
+	}
+	return c.reserveCompetingLocked(), true
+}
+
+func (c *comfyUICoordinator) reserveCompetingLocked() func() {
 	c.status.Competing++
 	c.signalLocked()
 	var once sync.Once
@@ -287,7 +336,7 @@ func (c *comfyUICoordinator) reserveCompeting() (func(), error) {
 			c.status.Competing--
 			c.signalLocked()
 		})
-	}, nil
+	}
 }
 
 // waitForDrainLocked waits for all outstanding submissions to drain while the

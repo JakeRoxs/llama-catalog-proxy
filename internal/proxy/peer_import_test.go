@@ -418,7 +418,7 @@ func assertPeerExchangeReports(t *testing.T, viewA, viewB peerView) {
 	t.Helper()
 	if viewA.Report == nil || len(viewA.Report.Observations) != 1 ||
 		viewA.Report.Observations[0].Identity.LocalID != "model-b" ||
-		!slices.Contains(viewA.Report.Observations[0].Aliases, "model-b-alias") ||
+		!slices.Contains(viewA.Report.Observations[0].Aliases, "model-b:preset-json") ||
 		viewA.Report.Capabilities["federation_exchange"] != "enabled" ||
 		viewB.Report == nil || len(viewB.Report.Observations) != 1 ||
 		viewB.Report.Observations[0].Identity.LocalID != "model-a" {
@@ -439,7 +439,7 @@ func newTwoPeerExchangeHarness(t *testing.T) *twoPeerExchangeHarness {
 		localInference: &atomic.Int32{}, tokenA: strings.Repeat("a", 32),
 		tokenB: strings.Repeat("b", 32), diag: strings.Repeat("d", 32),
 		pathA: configPath(t), pathB: configPath(t),
-		modelID: "udms/model-a", reverseModelID: "bigboi/model-b-alias",
+		modelID: "site-a/model-a", reverseModelID: "site-b/model-b:preset-json",
 	}
 	h.backendA = newTwoPeerBackend(t, "model-a", h.events, h.canceled, h.localInference)
 	h.backendB = newTwoPeerBackend(t, "model-b", h.events, h.canceled, h.localInference)
@@ -460,12 +460,12 @@ func newTwoPeerExchangeHarness(t *testing.T) *twoPeerExchangeHarness {
 	h.addrB = listenerB.Addr().String()
 	h.listenerA, h.listenerB = listenerA, listenerB
 	writePeerExchangeConfig(t, h.diag, peerExchangeConfig{
-		path: h.pathA, local: peerExchangeLocalConfig{id: "udms", addr: h.addrA, cert: h.certA, key: h.keyA, backend: h.backendA.URL},
-		peerID: "bigboi", peer: &peerExchangePeerConfig{addr: h.addrB, ca: h.certB, inToken: h.tokenA, outToken: h.tokenB},
+		path: h.pathA, local: peerExchangeLocalConfig{id: "site-a", addr: h.addrA, cert: h.certA, key: h.keyA, backend: h.backendA.URL},
+		peerID: "site-b", peer: &peerExchangePeerConfig{addr: h.addrB, ca: h.certB, inToken: h.tokenA, outToken: h.tokenB},
 	})
 	writePeerExchangeConfig(t, h.diag, peerExchangeConfig{
-		path: h.pathB, local: peerExchangeLocalConfig{id: "bigboi", addr: h.addrB, cert: h.certB, key: h.keyB, backend: h.backendB.URL},
-		peerID: "udms", peer: &peerExchangePeerConfig{addr: h.addrA, ca: h.certA, inToken: h.tokenB, outToken: h.tokenA},
+		path: h.pathB, local: peerExchangeLocalConfig{id: "site-b", addr: h.addrB, cert: h.certB, key: h.keyB, backend: h.backendB.URL},
+		peerID: "site-a", peer: &peerExchangePeerConfig{addr: h.addrA, ca: h.certA, inToken: h.tokenB, outToken: h.tokenA},
 	})
 	var errA, errB error
 	h.a, _, errA = NewReloader(h.pathA, discardLogger(), nil, nil, nil, nil, nil)
@@ -485,13 +485,13 @@ func newTwoPeerExchangeHarness(t *testing.T) *twoPeerExchangeHarness {
 	h.b.Start()
 	t.Cleanup(h.a.Stop)
 	t.Cleanup(h.b.Stop)
-	viewA := waitPeerExchangeView(t, h.a, "bigboi", "fresh")
-	viewB := waitPeerExchangeView(t, h.b, "udms", "fresh")
+	viewA := waitPeerExchangeView(t, h.a, "site-b", "fresh")
+	viewB := waitPeerExchangeView(t, h.b, "site-a", "fresh")
 	assertPeerExchangeReports(t, viewA, viewB)
 	h.b.refreshPeers(h.b.state.Load())
-	viewB = waitPeerExchangeView(t, h.b, "udms", "fresh")
+	viewB = waitPeerExchangeView(t, h.b, "site-a", "fresh")
 	if viewB.Report == nil || len(viewB.Report.Observations) != 1 ||
-		viewB.Report.Observations[0].Identity.OwnerNodeID != "udms" {
+		viewB.Report.Observations[0].Identity.OwnerNodeID != "site-a" {
 		t.Fatal("imported models were re-exported")
 	}
 	h.clientServer = httptest.NewServer(h.b)
@@ -537,7 +537,7 @@ func servePeerExchangeCatalog(w http.ResponseWriter, id string) {
 		_, _ = io.WriteString(w, `{"data":[{
 			"id":"model-b","context_length":393216,"context_window":262144,"private":"not exported",
 			"meta":{"n_ctx":245760,"private":"not exported","llamaswap":{
-				"aliases":["model-b-alias"],"type":"model","role":"chat","reasoning":true,
+				"aliases":["model-b:preset-json"],"type":"model","role":"chat","reasoning":true,
 				"vision":false,"context_length":131072,"private":"not exported"
 			}}
 		}]}`)
@@ -573,11 +573,11 @@ func TestTwoPeerModelListPreservesAdvertisedMetadata(t *testing.T) {
 		return nil
 	}
 
-	row := list(h.clientServerA, "bigboi/model-b")
+	row := list(h.clientServerA, "site-b/model-b")
 	got, err := json.Marshal(map[string]any{
 		"context_length": row["context_length"], "context_window": row["context_window"], "meta": row["meta"],
 	})
-	const want = `{"context_length":393216,"context_window":262144,"meta":{"llamaswap":{"aliases":["model-b-alias"],"context_length":131072,"reasoning":true,"role":"chat","type":"model","vision":false},"n_ctx":245760}}`
+	const want = `{"context_length":393216,"context_window":262144,"meta":{"llamaswap":{"aliases":["model-b:preset-json"],"context_length":131072,"reasoning":true,"role":"chat","type":"model","vision":false},"n_ctx":245760}}`
 	if err != nil || string(got) != want {
 		t.Fatalf("remote metadata = %s, err = %v; want %s", got, err, want)
 	}
@@ -585,7 +585,7 @@ func TestTwoPeerModelListPreservesAdvertisedMetadata(t *testing.T) {
 		t.Fatal("remote row carried private upstream fields")
 	}
 
-	unknown := list(h.clientServer, "udms/model-a")
+	unknown := list(h.clientServer, "site-a/model-a")
 	for _, key := range []string{"context_length", "context_window", "meta"} {
 		if _, ok := unknown[key]; ok {
 			t.Errorf("remote model without metadata gained %q", key)
@@ -598,7 +598,7 @@ func servePeerExchangeLocalInference(t *testing.T, w http.ResponseWriter, reques
 	model := ""
 	if strings.HasPrefix(request.Header.Get("Content-Type"), "multipart/form-data") {
 		model = readPeerExchangeMultipartModel(t, request)
-		if model != "bigboi/model-b" {
+		if model != "site-b/model-b" {
 			t.Errorf("local multipart model = %q", model)
 		}
 	} else {
@@ -610,8 +610,8 @@ func servePeerExchangeLocalInference(t *testing.T, w http.ResponseWriter, reques
 			return
 		}
 		model = body.Model
-		if model != "model-b-alias" {
-			t.Errorf("peer alias was not preserved to the backend: %q", model)
+		if model != "model-b:preset-json" {
+			t.Errorf("peer filter alias was not preserved to the backend: %q", model)
 		}
 	}
 	localInference.Add(1)
@@ -732,7 +732,7 @@ func (h *twoPeerExchangeHarness) verifyPeerCatalogs() {
 	}
 	reverseCatalogBody, err := io.ReadAll(reverseCatalog.Body)
 	_ = reverseCatalog.Body.Close()
-	if err != nil || !strings.Contains(string(reverseCatalogBody), `"id":"bigboi/model-b"`) || !strings.Contains(string(reverseCatalogBody), `"model-b-alias"`) {
+	if err != nil || !strings.Contains(string(reverseCatalogBody), `"id":"site-b/model-b"`) || !strings.Contains(string(reverseCatalogBody), `"model-b:preset-json"`) {
 		h.t.Fatalf("reverse combined catalog missing peer: %s (%v)", reverseCatalogBody, err)
 	}
 }
@@ -791,7 +791,7 @@ func (h *twoPeerExchangeHarness) verifyPeerStreamingInference() {
 func (h *twoPeerExchangeHarness) verifyPeerMultipartInference() {
 	localBody := &bytes.Buffer{}
 	localForm := multipart.NewWriter(localBody)
-	if err := localForm.WriteField("model", "bigboi/model-b"); err != nil {
+	if err := localForm.WriteField("model", "site-b/model-b"); err != nil {
 		h.t.Fatal(err)
 	}
 	localContentType := localForm.FormDataContentType()
@@ -849,11 +849,11 @@ func (h *twoPeerExchangeHarness) verifyPeerMultipartInference() {
 
 func (h *twoPeerExchangeHarness) verifyPeerDiagnostics() {
 	unauthorized := httptest.NewRecorder()
-	h.b.ServeHTTP(unauthorized, httptest.NewRequest(http.MethodGet, "/diagnostics/v1/peers?node_id=udms", nil))
+	h.b.ServeHTTP(unauthorized, httptest.NewRequest(http.MethodGet, "/diagnostics/v1/peers?node_id=site-a", nil))
 	if unauthorized.Code != http.StatusUnauthorized {
 		h.t.Fatalf("diagnostics without authorization: %d", unauthorized.Code)
 	}
-	request := httptest.NewRequest(http.MethodGet, "/diagnostics/v1/peers?node_id=udms", nil)
+	request := httptest.NewRequest(http.MethodGet, "/diagnostics/v1/peers?node_id=site-a", nil)
 	request.Header.Set("Authorization", "Bearer "+h.diag)
 	diagnostics := httptest.NewRecorder()
 	h.b.ServeHTTP(diagnostics, request)
@@ -872,7 +872,7 @@ func (h *twoPeerExchangeHarness) simulatePeerOutage() {
 	case h.b.peerWake <- struct{}{}:
 	default:
 	}
-	stale := waitPeerExchangeView(h.t, h.b, "udms", "stale")
+	stale := waitPeerExchangeView(h.t, h.b, "site-a", "stale")
 	if stale.Report == nil || stale.LastError != "unavailable" {
 		h.t.Fatalf("outage did not preserve stale report: %#v", stale)
 	}
@@ -905,7 +905,7 @@ func (h *twoPeerExchangeHarness) recoverPeer() {
 	case h.b.peerWake <- struct{}{}:
 	default:
 	}
-	waitPeerExchangeView(h.t, h.b, "udms", "fresh")
+	waitPeerExchangeView(h.t, h.b, "site-a", "fresh")
 	body := &bytes.Buffer{}
 	form := multipart.NewWriter(body)
 	if err := form.WriteField("model", h.modelID); err != nil {
@@ -935,21 +935,21 @@ func (h *twoPeerExchangeHarness) recoverPeer() {
 
 func (h *twoPeerExchangeHarness) removePeer() {
 	writePeerExchangeConfig(h.t, h.diag, peerExchangeConfig{
-		path: h.pathB, local: peerExchangeLocalConfig{id: "bigboi", addr: h.addrB, cert: h.certB, key: h.keyB, backend: h.backendB.URL},
-		peerID: "udms",
+		path: h.pathB, local: peerExchangeLocalConfig{id: "site-b", addr: h.addrB, cert: h.certB, key: h.keyB, backend: h.backendB.URL},
+		peerID: "site-a",
 	})
 	if err := h.b.reload(); err != nil {
 		h.t.Fatal(err)
 	}
-	if views, ok := h.b.state.Load().peerCache.views(time.Now(), "udms"); ok || len(views) != 0 {
+	if views, ok := h.b.state.Load().peerCache.views(time.Now(), "site-a"); ok || len(views) != 0 {
 		h.t.Fatal("removed peer retained in active cache")
 	}
 	h.assertPeerInferenceUnavailable("removed")
 	disabledPeerConfig := fmt.Sprintf(`default_backend: local
 backends: {local: {url: %q}}
 peer:
-  node_id: bigboi
-  route_aliases: [udms]
+  node_id: site-b
+  route_aliases: [site-a]
   listen: %q
   tls_cert_file: %q
   tls_key_file: %q

@@ -63,18 +63,18 @@ func TestPeerModelIDsAndCatalogCollisions(t *testing.T) {
 
 func TestPeerRouteAliasDeduplicatesLegacyBackendPrefix(t *testing.T) {
 	now := time.Now()
-	identity := nodecontract.ModelIdentity{OwnerNodeID: "bigboi", BackendID: "local", LocalID: "comfyui_auto"}
+	identity := nodecontract.ModelIdentity{OwnerNodeID: "site-b", BackendID: "local", LocalID: "comfyui_auto"}
 	expiresAt := now.Add(time.Minute)
-	cache := &peerCache{entries: map[string]peerCacheEntry{"bigboi": {routeInference: true}}}
-	cache.update("bigboi", &nodecontract.Receipt{
-		AuthenticatedNodeID: "bigboi", ReceivedAt: now,
+	cache := &peerCache{entries: map[string]peerCacheEntry{"site-b": {routeInference: true}}}
+	cache.update("site-b", &nodecontract.Receipt{
+		AuthenticatedNodeID: "site-b", ReceivedAt: now,
 		Report: nodecontract.Report{Observations: []nodecontract.Observation{{
 			Identity: identity, Aliases: []string{"comfyui-alias"}, State: "supported", ObservedAt: &now, ExpiresAt: &expiresAt, Freshness: "fresh", Coverage: "complete",
 		}}},
 	}, "", now)
 	h := &Handler{logger: discardLogger(), peerCache: cache,
-		peerClients: map[string]*peerClient{"bigboi": {routeInference: true}}}
-	response, err := h.mergePeerCatalog(catalog.Response{Body: []byte(`{"data":[{"id":"udms/local"},{"id":"bigboi/comfyui_auto"}]}`)})
+		peerClients: map[string]*peerClient{"site-b": {routeInference: true}}}
+	response, err := h.mergePeerCatalog(catalog.Response{Body: []byte(`{"data":[{"id":"site-a/local"},{"id":"site-b/comfyui_auto"}]}`)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,7 +88,7 @@ func TestPeerRouteAliasDeduplicatesLegacyBackendPrefix(t *testing.T) {
 	if err := json.Unmarshal(response.Body, &result); err != nil {
 		t.Fatal(err)
 	}
-	if len(result.Data) != 2 || result.Data[0].ID != "udms/local" || result.Data[1].ID != "bigboi/comfyui_auto" || result.Data[1].OwnedBy != "bigboi" {
+	if len(result.Data) != 2 || result.Data[0].ID != "site-a/local" || result.Data[1].ID != "site-b/comfyui_auto" || result.Data[1].OwnedBy != "site-b" {
 		t.Fatalf("combined catalog did not preserve aliases/provenance: %s", response.Body)
 	}
 	if got := result.Data[1].Meta["llamaswap"].(map[string]any)["aliases"].([]any); len(got) != 1 || got[0] != "comfyui-alias" {
@@ -99,7 +99,7 @@ func TestPeerRouteAliasDeduplicatesLegacyBackendPrefix(t *testing.T) {
 		model   string
 		found   bool
 	}{{"", "comfyui-alias", true}, {"local", "comfyui-alias", true}, {"other", "comfyui-alias", false}} {
-		resolved, found := cache.modelForRoute("bigboi", tc.backend, tc.model)
+		resolved, found := cache.modelForRoute("site-b", tc.backend, tc.model)
 		if found != tc.found || (found && resolved != identity) {
 			t.Fatalf("route backend=%q model=%q resolved=%#v found=%v", tc.backend, tc.model, resolved, found)
 		}
@@ -107,21 +107,21 @@ func TestPeerRouteAliasDeduplicatesLegacyBackendPrefix(t *testing.T) {
 }
 
 // newPeerModelRouteTestHandler builds a Handler and peer identity for the peer
-// model alias routing tests. It constructs a fresh receipt for owner "bigboi"
+// model alias routing tests. It constructs a fresh receipt for owner "site-b"
 // with the given local model ID and a cache entry whose routeInference flag is
 // true; cacheStatus is passed through to cache.update (e.g. "" or "unavailable").
 func newPeerModelRouteTestHandler(t *testing.T, localID, cacheStatus string) (*Handler, nodecontract.ModelIdentity) {
 	t.Helper()
 	now := time.Now()
-	identity := nodecontract.ModelIdentity{OwnerNodeID: "bigboi", BackendID: "local", LocalID: localID}
+	identity := nodecontract.ModelIdentity{OwnerNodeID: "site-b", BackendID: "local", LocalID: localID}
 	expiresAt := now.Add(time.Minute)
-	receipt := &nodecontract.Receipt{AuthenticatedNodeID: "bigboi", ReceivedAt: now,
-		Report: nodecontract.Report{Source: nodecontract.Source{NodeID: "bigboi"}, GeneratedAt: now,
+	receipt := &nodecontract.Receipt{AuthenticatedNodeID: "site-b", ReceivedAt: now,
+		Report: nodecontract.Report{Source: nodecontract.Source{NodeID: "site-b"}, GeneratedAt: now,
 			Observations: []nodecontract.Observation{{Identity: identity, State: "supported", ObservedAt: &now, ExpiresAt: &expiresAt, Freshness: "fresh"}}}}
-	cache := &peerCache{entries: map[string]peerCacheEntry{"bigboi": {routeInference: true}}}
-	cache.update("bigboi", receipt, cacheStatus, now)
+	cache := &peerCache{entries: map[string]peerCacheEntry{"site-b": {routeInference: true}}}
+	cache.update("site-b", receipt, cacheStatus, now)
 	h := &Handler{logger: discardLogger(), maxJSONBody: 4096, peerCache: cache,
-		peerClients: map[string]*peerClient{"bigboi": {routeInference: true}}}
+		peerClients: map[string]*peerClient{"site-b": {routeInference: true}}}
 	return h, identity
 }
 
@@ -153,12 +153,12 @@ func TestPeerModelAliasDoesNotInterceptComfyUIPathAPI(t *testing.T) {
 
 func TestPeerRouteAliasIsReservedWhilePeerInferenceIsConfigured(t *testing.T) {
 	h, _ := newPeerModelRouteTestHandler(t, "model", "unavailable")
-	body := `{"model":"bigboi/model"}`
+	body := `{"model":"site-b/model"}`
 	_, response, handled := servePeerModelTestRequest(t, h, "/v1/chat/completions", body)
 	if !handled || response.Code != http.StatusServiceUnavailable {
 		t.Fatalf("stale alias fell back: handled=%v status=%d", handled, response.Code)
 	}
-	h.peerClients["bigboi"].routeInference = false
+	h.peerClients["site-b"].routeInference = false
 	_, response, handled = servePeerModelTestRequest(t, h, "/v1/chat/completions", body)
 	if handled {
 		t.Fatalf("disabled peer alias intercepted the legacy static route: status=%d", response.Code)

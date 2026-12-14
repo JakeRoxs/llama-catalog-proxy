@@ -76,7 +76,7 @@ func TestModelsPreservesLlamaSwapAliasMetadataAndAliasRows(t *testing.T) {
 		_, _ = io.WriteString(w, `{"data":[{"id":"canonical","meta":{"llamaswap":{"aliases":["short"]}}},{"id":"short","meta":{"llamaswap":{"type":"alias","modelID":"canonical"}}}]}`)
 	}))
 	defer server.Close()
-	service := New([]Backend{{ID: "local", URL: mustParseURL(t, server.URL), Prefix: "bigboi/", Default: true}}, server.Client(), time.Minute, time.Second, time.Second, testLogger())
+	service := New([]Backend{{ID: "local", URL: mustParseURL(t, server.URL), Prefix: "site-b/", Default: true}}, server.Client(), time.Minute, time.Second, time.Second, testLogger())
 	response, err := service.Models(context.Background(), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -87,7 +87,7 @@ func TestModelsPreservesLlamaSwapAliasMetadataAndAliasRows(t *testing.T) {
 	if err := json.Unmarshal(response.Body, &body); err != nil {
 		t.Fatal(err)
 	}
-	if len(body.Data) != 2 || body.Data[0]["id"] != "bigboi/canonical" || body.Data[1]["id"] != "bigboi/short" {
+	if len(body.Data) != 2 || body.Data[0]["id"] != "site-b/canonical" || body.Data[1]["id"] != "site-b/short" {
 		t.Fatalf("prefixed alias catalog entries = %#v", body.Data)
 	}
 	meta := body.Data[0]["meta"].(map[string]any)["llamaswap"].(map[string]any)

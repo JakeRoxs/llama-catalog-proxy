@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/JakeRoxs/llama-catalog-proxy/internal/catalog"
 	"github.com/JakeRoxs/llama-catalog-proxy/internal/config"
 )
 
@@ -19,8 +20,8 @@ const (
 
 // The operator must ensure the one scheduler exclusively manages GPU workloads.
 // Its /running response is a process snapshot, not a report of VRAM ownership.
-func newComfyUISchedulerStartupProbe(backend config.Backend, comfyURL string, comfyHeaders http.Header,
-	lease *config.ComfyUILeaseConfig, client *http.Client) (func(context.Context) bool, error) {
+func newComfyUISchedulerProbe(backend config.Backend, comfyURL string, comfyHeaders http.Header,
+	lease *config.ComfyUILeaseConfig, client *http.Client) (func(context.Context, string) bool, error) {
 	scheduler, err := url.Parse(backend.URL)
 	if err != nil {
 		return nil, fmt.Errorf("parse ComfyUI scheduler URL: %w", err)
@@ -30,10 +31,11 @@ func newComfyUISchedulerStartupProbe(backend config.Backend, comfyURL string, co
 		return nil, fmt.Errorf("parse ComfyUI origin URL: %w", err)
 	}
 	runningURL := scheduler.JoinPath("running").String()
+	modelsURL := scheduler.JoinPath("v1/models").String()
 	queue := &comfyUIJobTracker{url: endpointURL(origin, "/queue").String(), headers: comfyHeaders, client: client}
-	return func(ctx context.Context) bool {
+	return func(ctx context.Context, requested string) bool {
 		before := readySchedulerModel(ctx, client, runningURL, backend)
-		if before == "" {
+		if before == "" || (requested != "" && !schedulerModelMatches(ctx, client, modelsURL, backend, before, requested)) {
 			return false
 		}
 		// Do not wait out a busy queue in this shortcut; the full verifier
@@ -51,24 +53,69 @@ func newComfyUISchedulerStartupProbe(backend config.Backend, comfyURL string, co
 	}, nil
 }
 
-func readySchedulerModel(ctx context.Context, client *http.Client, endpoint string, backend config.Backend) string {
+// Only current scheduler catalog evidence can map a requested filter alias to
+// the resident model. A competing canonical ID or alias makes the match unsafe.
+func schedulerModelMatches(ctx context.Context, client *http.Client, endpoint string, backend config.Backend, resident, requested string) bool {
+	body := readSchedulerSnapshot(ctx, client, endpoint, backend)
+	var snapshot struct {
+		Data []map[string]any `json:"data"`
+	}
+	if json.Unmarshal(body, &snapshot) != nil {
+		return false
+	}
+	matches := 0
+	for _, row := range snapshot.Data {
+		id, _ := row["id"].(string)
+		meta, _ := row["meta"].(map[string]any)
+		llamaSwap, _ := meta["llamaswap"].(map[string]any)
+		if id == requested {
+			switch {
+			case id == resident && llamaSwap["type"] == "model":
+				matches++
+			case llamaSwap["type"] == "alias" && llamaSwap["modelID"] == resident:
+				// Alias-list rows are optional; require corroboration from the canonical row.
+			default:
+				return false
+			}
+		}
+		if id == requested || llamaSwap["type"] != "model" {
+			continue
+		}
+		for _, alias := range catalog.ModelAliases(map[string]any{"meta": meta}) {
+			if alias == requested {
+				if id != resident {
+					return false
+				}
+				matches++
+			}
+		}
+	}
+	return matches == 1
+}
+
+func readSchedulerSnapshot(ctx context.Context, client *http.Client, endpoint string, backend config.Backend) []byte {
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return ""
+		return nil
 	}
 	applyBackendHeaders(request.Header, backend)
 	response, err := client.Do(request)
 	if err != nil {
-		return ""
+		return nil
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		return ""
+		return nil
 	}
 	body, err := io.ReadAll(io.LimitReader(response.Body, maxSchedulerRunningBytes+1))
 	if err != nil || len(body) > maxSchedulerRunningBytes {
-		return ""
+		return nil
 	}
+	return body
+}
+
+func readySchedulerModel(ctx context.Context, client *http.Client, endpoint string, backend config.Backend) string {
+	body := readSchedulerSnapshot(ctx, client, endpoint, backend)
 	var snapshot struct {
 		Running []struct {
 			Model string `json:"model"`
