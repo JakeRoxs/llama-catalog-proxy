@@ -500,7 +500,7 @@ func TestIsReservedOrDocumentationRange(t *testing.T) {
 // TestValidEndpointLiteralIPs verifies validEndpoint rejects literal private/reserved
 // IP addresses in the endpoint URL while allowing public IPs and loopback.
 func TestValidEndpointLiteralIPs(t *testing.T) {
-	for _, ep := range []string{"https://1.2.3.4", "https://1.2.3.4:443", "https://2001:4864:4864:8888:8888:8888:8888:8888:8888"} {
+	for _, ep := range []string{"https://1.2.3.4", "https://1.2.3.4:443", "https://[2001:4860:4860::8888]"} {
 		_, err := validEndpoint(ep)
 		if err != nil {
 			t.Fatalf("validEndpoint(%q) should allow public IP, got: %v", ep, err)
