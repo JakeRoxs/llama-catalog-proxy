@@ -82,15 +82,8 @@ func admitComfyUIDomainRequest(
 	if prompt || isComfyUISchedulerStart(req) {
 		return admitComfyUISchedulerPrompt(coordinator, req, true)
 	}
-	if !comfyUIRequest && backendID == promptBackend && coordinator.snapshot().State == "unknown" {
-		if model := residentCompletionSelector(req); model != "" {
-			ctx, cancel := context.WithTimeout(req.Context(), releaseTimeout)
-			release, allowed := coordinator.reserveResidentCompletion(ctx, model)
-			cancel()
-			if allowed {
-				return release, true
-			}
-		}
+	if release, allowed := tryResidentCompletion(coordinator, req, releaseTimeout, !comfyUIRequest && backendID == promptBackend); allowed {
+		return release, true
 	}
 	if !ensureComfyUIAdmissionState(coordinator, req, releaseTimeout, !comfyUIRequest) {
 		return nil, false
@@ -99,6 +92,19 @@ func admitComfyUIDomainRequest(
 		return admitComfyUISchedulerPrompt(coordinator, req, false)
 	}
 	return admitCompetingModelRequest(coordinator, req, releaseTimeout)
+}
+
+func tryResidentCompletion(coordinator *comfyUICoordinator, req *http.Request, timeout time.Duration, eligibleBackend bool) (func(), bool) {
+	if !eligibleBackend || coordinator.snapshot().State != "unknown" {
+		return nil, false
+	}
+	model := residentCompletionSelector(req)
+	if model == "" {
+		return nil, false
+	}
+	ctx, cancel := context.WithTimeout(req.Context(), timeout)
+	defer cancel()
+	return coordinator.reserveResidentCompletion(ctx, model)
 }
 
 // Only a normal chat completion with an unambiguous model selector qualifies.

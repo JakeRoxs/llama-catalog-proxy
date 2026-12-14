@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/JakeRoxs/llama-catalog-proxy/internal/catalog"
@@ -65,32 +66,36 @@ func schedulerModelMatches(ctx context.Context, client *http.Client, endpoint st
 	}
 	matches := 0
 	for _, row := range snapshot.Data {
-		id, _ := row["id"].(string)
-		meta, _ := row["meta"].(map[string]any)
-		llamaSwap, _ := meta["llamaswap"].(map[string]any)
-		if id == requested {
-			switch {
-			case id == resident && llamaSwap["type"] == "model":
-				matches++
-			case llamaSwap["type"] == "alias" && llamaSwap["modelID"] == resident:
-				// Alias-list rows are optional; require corroboration from the canonical row.
-			default:
-				return false
-			}
+		matched, conflict := schedulerCatalogRowMatch(row, resident, requested)
+		if conflict {
+			return false
 		}
-		if id == requested || llamaSwap["type"] != "model" {
-			continue
-		}
-		for _, alias := range catalog.ModelAliases(map[string]any{"meta": meta}) {
-			if alias == requested {
-				if id != resident {
-					return false
-				}
-				matches++
-			}
+		if matched {
+			matches++
 		}
 	}
 	return matches == 1
+}
+
+func schedulerCatalogRowMatch(row map[string]any, resident, requested string) (matched, conflict bool) {
+	id, _ := row["id"].(string)
+	meta, _ := row["meta"].(map[string]any)
+	llamaSwap, _ := meta["llamaswap"].(map[string]any)
+	if id == requested {
+		switch {
+		case id == resident && llamaSwap["type"] == "model":
+			return true, false
+		case llamaSwap["type"] == "alias" && llamaSwap["modelID"] == resident:
+			// Alias-list rows are optional; require corroboration from the canonical row.
+			return false, false
+		default:
+			return false, true
+		}
+	}
+	if llamaSwap["type"] != "model" || !slices.Contains(catalog.ModelAliases(map[string]any{"meta": meta}), requested) {
+		return false, false
+	}
+	return id == resident, id != resident
 }
 
 func readSchedulerSnapshot(ctx context.Context, client *http.Client, endpoint string, backend config.Backend) []byte {

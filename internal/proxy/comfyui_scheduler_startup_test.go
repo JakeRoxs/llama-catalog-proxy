@@ -167,33 +167,7 @@ func TestSchedulerStartupRecoveryCannotBypassAmbiguousRelease(t *testing.T) {
 func TestUnknownAdmissionRecoversOnlyResidentCompletion(t *testing.T) {
 	const alias = "chat-model:preset"
 	var ready, busy atomic.Bool
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/running":
-			body := `{"running":[]}`
-			if ready.Load() {
-				body = `{"running":[{"model":"chat-model","state":"ready"}]}`
-			}
-			_, _ = io.WriteString(w, body)
-		case "/queue":
-			running := "[]"
-			if busy.Load() {
-				running = "[[]]"
-			}
-			_, _ = fmt.Fprintf(w, `{"queue_running":%s,"queue_pending":[]}`, running)
-		case "/v1/models":
-			_, _ = io.WriteString(w, `{"data":[{"id":"chat-model","meta":{"llamaswap":{"type":"model","aliases":["`+alias+`"]}}},{"id":"other","meta":{"llamaswap":{"type":"model"}}}]}`)
-		default:
-			t.Errorf("unexpected probe: %s %s", r.Method, r.URL.Path)
-			http.NotFound(w, r)
-		}
-	}))
-	defer srv.Close()
-	probe, err := newComfyUISchedulerProbe(config.Backend{URL: srv.URL}, srv.URL, nil,
-		&config.ComfyUILeaseConfig{PollInterval: "100ms"}, srv.Client())
-	if err != nil {
-		t.Fatal(err)
-	}
+	probe := newResidentRecoveryProbe(t, alias, &ready, &busy)
 	var releaseChecks int
 	c := newComfyUICoordinator(func(context.Context) (ComfyUIReleaseResult, error) {
 		releaseChecks++
@@ -234,6 +208,44 @@ func TestUnknownAdmissionRecoversOnlyResidentCompletion(t *testing.T) {
 	}
 	finishSecond()
 	finish()
+	assertResidentRecoveryBlocksOtherRequests(t, request, &busy)
+}
+
+func newResidentRecoveryProbe(t *testing.T, alias string, ready, busy *atomic.Bool) func(context.Context, string) bool {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/running":
+			body := `{"running":[]}`
+			if ready.Load() {
+				body = `{"running":[{"model":"chat-model","state":"ready"}]}`
+			}
+			_, _ = io.WriteString(w, body)
+		case "/queue":
+			running := "[]"
+			if busy.Load() {
+				running = "[[]]"
+			}
+			_, _ = fmt.Fprintf(w, `{"queue_running":%s,"queue_pending":[]}`, running)
+		case "/v1/models":
+			_, _ = io.WriteString(w, `{"data":[{"id":"chat-model","meta":{"llamaswap":{"type":"model","aliases":["`+alias+`"]}}},{"id":"other","meta":{"llamaswap":{"type":"model"}}}]}`)
+		default:
+			t.Errorf("unexpected probe: %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	probe, err := newComfyUISchedulerProbe(config.Backend{URL: srv.URL}, srv.URL, nil,
+		&config.ComfyUILeaseConfig{PollInterval: "100ms"}, srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return probe
+}
+
+func assertResidentRecoveryBlocksOtherRequests(t *testing.T, request func(string, string) (func(), bool), busy *atomic.Bool) {
+	t.Helper()
+	const chat = "/v1/chat/completions"
 	for _, tc := range []struct{ path, body string }{
 		{chat, `{"model":"other"}`},
 		{chat, `{"model":"other","model":"chat-model"}`},
