@@ -298,8 +298,9 @@ func buildBackendAdmission(cfg config.Config, reloaded bool) (func(*http.Request
 		if err != nil {
 			return nil, nil, err
 		}
-		coordinator.startupReady = func(ctx context.Context) bool { return probe(ctx, "") }
-		coordinator.residentReady = probe
+		coordinator.startupReady = func(ctx context.Context) bool { return probe.residentReady(ctx, "") }
+		coordinator.residentReady = probe.residentReady
+		coordinator.schedulerHandoffReady = probe.handoffReady
 	}
 	admission, err := newComfyUIDomainAdmission(coordinator,
 		cfg.Peer.ComfyUILease.AdmissionBackends, cfg.PathRoutes[comfyUIPathPrefix],

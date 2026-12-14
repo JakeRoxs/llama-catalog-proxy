@@ -138,7 +138,7 @@ func assertProbeStartupRejected(t *testing.T, srv *httptest.Server) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if probe(t.Context(), "") {
+	if probe.residentReady(t.Context(), "") {
 		t.Fatal("inconclusive startup evidence accepted")
 	}
 }
@@ -240,7 +240,7 @@ func newResidentRecoveryProbe(t *testing.T, alias string, ready, busy *atomic.Bo
 	if err != nil {
 		t.Fatal(err)
 	}
-	return probe
+	return probe.residentReady
 }
 
 func assertResidentRecoveryBlocksOtherRequests(t *testing.T, request func(string, string) (func(), bool), busy *atomic.Bool) {
@@ -260,4 +260,86 @@ func assertResidentRecoveryBlocksOtherRequests(t *testing.T, request func(string
 	if _, ok := request(chat, `{"model":"chat-model"}`); ok {
 		t.Fatal("resident completion admitted with a busy ComfyUI queue")
 	}
+}
+
+type schedulerHandoffCase struct {
+	name, method, path, queue, snapshot string
+	stopped                             bool
+	want                                int
+}
+
+func TestComfyUIRecoversSchedulerHandoffAfterFailedStart(t *testing.T) {
+	const ready = `{"running":[{"model":"chat-model","state":"ready"}]}`
+	const idle = `{"queue_running":[],"queue_pending":[]}`
+	const prompt = "/comfyui/api/prompt"
+	for _, tc := range []schedulerHandoffCase{
+		{"idle queue", http.MethodPost, prompt, idle, ready, false, http.StatusOK},
+		{"stopped queue", http.MethodPost, prompt, "", ready, true, http.StatusOK},
+		{"cold frontend", http.MethodGet, "/comfyui/", "", ready, true, http.StatusOK},
+		{"explicit scheduler start", http.MethodGet, "/upstream/comfyui_auto/", "", ready, true, http.StatusOK},
+		{"empty scheduler", http.MethodPost, prompt, idle, `{"running":[]}`, false, http.StatusOK},
+		{"busy queue", http.MethodPost, prompt, `{"queue_running":[[]],"queue_pending":[]}`, ready, false, http.StatusServiceUnavailable},
+		{"invalid queue", http.MethodPost, prompt, `{}`, ready, false, http.StatusServiceUnavailable},
+		{"transitional scheduler", http.MethodPost, prompt, idle, `{"running":[{"model":"chat-model","state":"starting"}]}`, false, http.StatusServiceUnavailable},
+		{"ready ComfyUI with unreachable queue", http.MethodPost, prompt, "", `{"running":[{"model":"comfyui_auto","state":"ready"}]}`, true, http.StatusServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) { testSchedulerHandoffRetry(t, tc) })
+	}
+}
+
+func testSchedulerHandoffRetry(t *testing.T, tc schedulerHandoffCase) {
+	t.Helper()
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/queue" {
+			t.Errorf("unexpected ComfyUI call during swap: %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = io.WriteString(w, tc.queue)
+	}))
+	t.Cleanup(origin.Close)
+	if tc.stopped {
+		origin.Close()
+	}
+	var sends atomic.Int32
+	scheduler := newHandoffRetryScheduler(t, tc, &sends)
+	h := newHandler(t, comfyUIAdmissionConfig(scheduler.URL, origin.URL)).(*Handler)
+
+	first := httptest.NewRecorder()
+	h.ServeHTTP(first, httptest.NewRequest(http.MethodPost, "/comfyui/api/prompt", strings.NewReader(`{}`)))
+	if state := h.backendAdmissionStatus(); first.Code != http.StatusBadGateway || state.State != "unknown" || state.LeaseID != "" {
+		t.Fatalf("first scheduler attempt: HTTP %d, state=%+v", first.Code, state)
+	}
+	next := httptest.NewRecorder()
+	h.ServeHTTP(next, httptest.NewRequest(tc.method, tc.path, nil))
+	if next.Code != tc.want {
+		t.Fatalf("retry: HTTP %d, want %d (body %s)", next.Code, tc.want, next.Body.String())
+	}
+	wantSends, wantState := int32(1), "unknown"
+	if tc.want == http.StatusOK {
+		wantSends, wantState = 2, "active"
+	}
+	if state := h.backendAdmissionStatus(); state.State != wantState || sends.Load() != wantSends {
+		t.Fatalf("retry: scheduler sends=%d, state=%+v; want sends=%d state=%s", sends.Load(), state, wantSends, wantState)
+	}
+}
+
+func newHandoffRetryScheduler(t *testing.T, tc schedulerHandoffCase, sends *atomic.Int32) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/running" {
+			_, _ = io.WriteString(w, tc.snapshot)
+			return
+		}
+		if sends.Add(1) == 1 {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		if r.Method != tc.method || r.URL.Path != tc.path {
+			t.Errorf("wrong request reached scheduler: %s %s", r.Method, r.URL.Path)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(server.Close)
+	return server
 }

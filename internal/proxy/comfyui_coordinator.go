@@ -32,9 +32,10 @@ type comfyUICoordinator struct {
 	startupReady func(context.Context) bool
 	// residentReady may permit a resident completion without establishing a
 	// release receipt or reopening general GPU admission.
-	residentReady           func(context.Context, string) bool
-	residentRecoveryBlocked bool
-	residentProbing         bool
+	residentReady            func(context.Context, string) bool
+	schedulerHandoffReady    func(context.Context) bool
+	schedulerRecoveryBlocked bool
+	residentProbing          bool
 
 	verifying        bool
 	cancel           context.CancelFunc
@@ -61,7 +62,7 @@ func newComfyUICoordinator(verify func(context.Context) (ComfyUIReleaseResult, e
 func newReloadedComfyUICoordinator(verify func(context.Context) (ComfyUIReleaseResult, error)) *comfyUICoordinator {
 	return &comfyUICoordinator{
 		status: comfyUICoordinatorStatus{State: "unknown"}, changed: make(chan struct{}),
-		verify: verify, initialReconcile: true, residentRecoveryBlocked: true,
+		verify: verify, initialReconcile: true, schedulerRecoveryBlocked: true,
 	}
 }
 
@@ -79,7 +80,7 @@ func (c *comfyUICoordinator) blockAdmission() {
 	c.status.State, c.status.LeaseID = "unknown", ""
 	c.initialReconcile = false
 	c.initialPrompt = false
-	c.residentRecoveryBlocked = true
+	c.schedulerRecoveryBlocked = true
 	c.receipt = ComfyUIReleaseResult{}
 	if c.cancel != nil {
 		c.cancel()
@@ -202,11 +203,7 @@ func (c *comfyUICoordinator) admitSchedulerPrompt(initialAllowed bool) (string, 
 		!c.verifying && c.status.Submissions == 0 && c.status.Competing == 0 {
 		c.initialReconcile = false
 		c.initialPrompt = false
-		id, err := c.openLeaseLocked()
-		if err != nil {
-			return "", nil, false, err
-		}
-		return id, c.reserveSubmissionLocked(id, true), true, nil
+		return c.startSchedulerPromptLocked()
 	}
 	switch c.status.State {
 	case "released":
@@ -222,6 +219,53 @@ func (c *comfyUICoordinator) admitSchedulerPrompt(initialAllowed bool) (string, 
 		}
 	}
 	return "", nil, false, errComfyUIAdmissionBlocked
+}
+
+// recoverSchedulerHandoff only admits the explicit ComfyUI start request. It
+// never marks the GPU released or permits a competing model to enter.
+func (c *comfyUICoordinator) recoverSchedulerHandoff(ctx context.Context) (string, func(), bool, error) {
+	c.mu.Lock()
+	if !c.canRecoverSchedulerHandoffLocked(ctx) || c.verifying {
+		c.mu.Unlock()
+		return "", nil, false, errComfyUIAdmissionBlocked
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	c.verifying, c.cancel = true, cancel
+	c.mu.Unlock()
+
+	ready := c.schedulerHandoffReady(ctx)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.verifying, c.cancel = false, nil
+	c.signalLocked()
+	if !ready || !c.canRecoverSchedulerHandoffLocked(ctx) {
+		return "", nil, false, errComfyUIAdmissionBlocked
+	}
+	c.initialReconcile = false
+	c.initialPrompt = false
+	return c.startSchedulerPromptLocked()
+}
+
+func (c *comfyUICoordinator) canRecoverSchedulerHandoffLocked(ctx context.Context) bool {
+	return ctx.Err() == nil && c.schedulerHandoffReady != nil && !c.schedulerRecoveryBlocked &&
+		c.status.State == "unknown" && c.status.LeaseID == "" && c.status.Submissions == 0 && c.status.Competing == 0
+}
+
+func (c *comfyUICoordinator) needsSchedulerHandoffRetry() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return !c.initialPrompt && c.status.State == "unknown" &&
+		c.schedulerHandoffReady != nil && !c.schedulerRecoveryBlocked
+}
+
+func (c *comfyUICoordinator) startSchedulerPromptLocked() (string, func(), bool, error) {
+	id, err := c.openLeaseLocked()
+	if err != nil {
+		return "", nil, false, err
+	}
+	return id, c.reserveSubmissionLocked(id, true), true, nil
 }
 
 func (c *comfyUICoordinator) activate(leaseID string) error {
@@ -291,7 +335,7 @@ func (c *comfyUICoordinator) reserveCompeting() (func(), error) {
 // unknown for every operation that could hand off the GPU or change models.
 func (c *comfyUICoordinator) reserveResidentCompletion(ctx context.Context, model string) (func(), bool) {
 	c.mu.Lock()
-	for c.residentProbing && !c.residentRecoveryBlocked {
+	for c.residentProbing && !c.schedulerRecoveryBlocked {
 		changed := c.changed
 		c.mu.Unlock()
 		select {
@@ -301,7 +345,7 @@ func (c *comfyUICoordinator) reserveResidentCompletion(ctx context.Context, mode
 		}
 		c.mu.Lock()
 	}
-	if ctx.Err() != nil || c.residentReady == nil || c.residentRecoveryBlocked ||
+	if ctx.Err() != nil || c.residentReady == nil || c.schedulerRecoveryBlocked ||
 		c.initialPrompt || c.status.State != "unknown" || c.status.LeaseID != "" ||
 		c.verifying || c.status.Submissions != 0 || c.status.Competing >= 128 {
 		c.mu.Unlock()
@@ -318,7 +362,7 @@ func (c *comfyUICoordinator) reserveResidentCompletion(ctx context.Context, mode
 	defer c.mu.Unlock()
 	c.verifying, c.residentProbing, c.cancel = false, false, nil
 	c.signalLocked()
-	if !ready || ctx.Err() != nil || c.residentRecoveryBlocked ||
+	if !ready || ctx.Err() != nil || c.schedulerRecoveryBlocked ||
 		c.status.State != "unknown" || c.status.LeaseID != "" {
 		return nil, false
 	}

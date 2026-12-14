@@ -71,16 +71,16 @@ func admitComfyUIDomainRequest(
 		// Only the verified read-only UI/status allowlist and the exact
 		// non-GPU controls (cancellation, peer refresh, docs MCP) may pass
 		// through without lease transitions.
-		if isLlamaSwapNonGPUControlRoute(req) {
-			return nil, true
-		}
-		return nil, isLlamaSwapReadOnlyRoute(req)
+		return nil, isLlamaSwapNonGPUControlRoute(req) || isLlamaSwapReadOnlyRoute(req)
 	}
 	if !validComfyUIBackend(comfyUIRequest, prompt, req, backendID, promptBackend) {
 		return nil, false
 	}
 	if prompt || isComfyUISchedulerStart(req) {
-		return admitComfyUISchedulerPrompt(coordinator, req, true)
+		return admitComfyUISchedulerPrompt(coordinator, req, true, releaseTimeout)
+	}
+	if isBodylessComfyUIFrontendRoot(req) && coordinator.needsSchedulerHandoffRetry() {
+		return admitComfyUISchedulerPrompt(coordinator, req, false, releaseTimeout)
 	}
 	if release, allowed := tryResidentCompletion(coordinator, req, releaseTimeout, !comfyUIRequest && backendID == promptBackend); allowed {
 		return release, true
@@ -89,7 +89,7 @@ func admitComfyUIDomainRequest(
 		return nil, false
 	}
 	if comfyUIRequest {
-		return admitComfyUISchedulerPrompt(coordinator, req, false)
+		return admitComfyUISchedulerPrompt(coordinator, req, false, 0)
 	}
 	return admitCompetingModelRequest(coordinator, req, releaseTimeout)
 }
@@ -137,11 +137,14 @@ func residentCompletionSelector(req *http.Request) string {
 
 func isComfyUIDomainRoute(req *http.Request) (bool, bool) {
 	// The llama-swap UI starts comfyui_auto through the generic model route.
-	comfyUIRequest := isComfyUISchedulerStart(req) || isComfyUIPathRequest(req) ||
-		(isComfyUIFrontendRoot(req) && req.ContentLength <= 0 &&
-			(req.Body == nil || req.Body == http.NoBody) && len(req.TransferEncoding) == 0)
+	comfyUIRequest := isComfyUISchedulerStart(req) || isComfyUIPathRequest(req)
 	return comfyUIRequest, isLlamaSwapModelRequest(req) || isLlamaSwapProcessControlRoute(req) ||
 		isAudioCppModelRoute(req)
+}
+
+func isBodylessComfyUIFrontendRoot(req *http.Request) bool {
+	return isComfyUIFrontendRoot(req) && req.ContentLength <= 0 &&
+		(req.Body == nil || req.Body == http.NoBody) && len(req.TransferEncoding) == 0
 }
 
 func isComfyUISchedulerStart(req *http.Request) bool {
@@ -177,9 +180,14 @@ func ensureComfyUIAdmissionState(
 }
 
 func admitComfyUISchedulerPrompt(
-	coordinator *comfyUICoordinator, req *http.Request, initialAllowed bool,
+	coordinator *comfyUICoordinator, req *http.Request, initialAllowed bool, recoveryTimeout time.Duration,
 ) (func(), bool) {
 	leaseID, done, firstPrompt, err := coordinator.admitSchedulerPrompt(initialAllowed)
+	if recoveryTimeout > 0 && errors.Is(err, errComfyUIAdmissionBlocked) {
+		ctx, cancel := context.WithTimeout(req.Context(), recoveryTimeout)
+		leaseID, done, firstPrompt, err = coordinator.recoverSchedulerHandoff(ctx)
+		cancel()
+	}
 	if err == nil && firstPrompt {
 		ctx := context.WithValue(req.Context(), comfyUILeaseActivationContextKey{}, comfyUILeaseActivation{
 			coordinator: coordinator, leaseID: leaseID,
