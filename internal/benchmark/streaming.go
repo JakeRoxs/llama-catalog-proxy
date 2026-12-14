@@ -151,10 +151,12 @@ func streamLineEvent(ctx context.Context, acc *streamAccumulator, result *stream
 	return "", false
 }
 
-// endStreamRead classifies the end of the read loop: a clean terminal marker
-// ends it successfully; EOF without a marker is an incomplete stream; any
-// other read error is a transport failure.
+// endStreamRead checks for cancellation during the blocking read before
+// classifying EOF or another read error.
 func endStreamRead(err error, ctx context.Context, acc *streamAccumulator, result *streamCompletion, started time.Time) string {
+	if class := streamContextClass(ctx); class != "" {
+		return class
+	}
 	if err != io.EOF {
 		return "stream_failed"
 	}

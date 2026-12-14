@@ -122,6 +122,46 @@ func TestStreamingCompletionHonorsCanceledContext(t *testing.T) {
 	}
 }
 
+func TestStreamingCompletionClassifiesCancellationDuringRead(t *testing.T) {
+	tests := []struct {
+		name   string
+		cancel bool
+		err    error
+		want   string
+	}{
+		{"canceled transport read", true, io.ErrUnexpectedEOF, "request_canceled"},
+		{"canceled EOF", true, io.EOF, "request_canceled"},
+		{"live transport error", false, io.ErrUnexpectedEOF, "stream_failed"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			body := streamReadError{err: tc.err}
+			if tc.cancel {
+				body.cancel = cancel
+			}
+			started := time.Now()
+			result, class := readStreamingCompletion(ctx, body, started, started, RequestMeasurement{})
+			if class != tc.want || result.Measure.ErrorClass != tc.want {
+				t.Fatalf("class=%q measurement=%q, want %q", class, result.Measure.ErrorClass, tc.want)
+			}
+		})
+	}
+}
+
+type streamReadError struct {
+	err    error
+	cancel context.CancelFunc
+}
+
+func (r streamReadError) Read([]byte) (int, error) {
+	if r.cancel != nil {
+		r.cancel()
+	}
+	return 0, r.err
+}
+
 func TestCompleteUsesSSEOnlyWhenStreamingRequested(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Accept") != "text/event-stream" {
