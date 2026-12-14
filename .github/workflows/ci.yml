@@ -71,7 +71,7 @@ jobs:
           internal/proxy/benchmark_ui/app.test.cjs
 
       - name: Upload coverage reports
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: coverage-report
           path: |
@@ -132,7 +132,7 @@ jobs:
           fetch-depth: 0
 
       - name: Download coverage report
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: coverage-report
 
@@ -147,7 +147,7 @@ jobs:
       # after scanning.
       - name: Restore SonarScanner downloads
         id: sonar-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: .sonar/cache
           key: sonar-downloads-v1-${{ runner.os }}-${{ runner.arch }}-
@@ -172,7 +172,7 @@ jobs:
               format('sonar-downloads-v1-{0}-{1}-{2}', runner.os, runner.arch,
               hashFiles('.sonar/cache/**')) !=
               steps.sonar-cache.outputs.cache-matched-key }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: .sonar/cache
           key: >-
